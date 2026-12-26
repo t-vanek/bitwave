@@ -1,0 +1,585 @@
+use eframe::egui::*;
+
+pub const CARD: Color32 = Color32::from_rgb(30, 36, 52);
+pub const INPUT: Color32 = Color32::from_rgb(18, 23, 35);
+pub const SELECTED: Color32 = Color32::from_rgb(28, 57, 60);
+pub const ACTION: Color32 = Color32::from_rgb(43, 51, 72);
+pub const BG: Color32 = Color32::from_rgb(16, 19, 29);
+pub const PANEL: Color32 = Color32::from_rgb(23, 27, 40);
+pub const FIELD: Color32 = Color32::from_rgb(32, 38, 55);
+pub const BORDER: Color32 = Color32::from_rgb(51, 58, 79);
+pub const TEXT: Color32 = Color32::from_rgb(242, 246, 255);
+pub const SUB: Color32 = Color32::from_rgb(163, 174, 199);
+pub const MINT: Color32 = Color32::from_rgb(102, 235, 199);
+pub const INK: Color32 = Color32::from_rgb(8, 38, 38);
+pub const IRIS: Color32 = Color32::from_rgb(167, 156, 255);
+pub const ROSE: Color32 = Color32::from_rgb(255, 144, 157);
+pub const LILAC: Color32 = Color32::from_rgb(70, 62, 132);
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect::from_min_size(pos2(x, y), vec2(w, h))
+}
+pub fn text(p: &Painter, x: f32, y: f32, s: &str, size: f32, color: Color32) {
+    p.text(
+        pos2(x, y),
+        Align2::LEFT_CENTER,
+        s,
+        FontId::proportional(size),
+        color,
+    );
+}
+pub fn center(p: &Painter, at: Pos2, s: &str, size: f32, color: Color32) {
+    p.text(
+        at,
+        Align2::CENTER_CENTER,
+        s,
+        FontId::proportional(size),
+        color,
+    );
+}
+pub fn panel(p: &Painter, r: Rect, rad: u8, bg: Color32, border: Color32) {
+    p.rect(r, rad, bg, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+}
+
+fn waveform(p: &Painter, at: Pos2, u: f32, c: Color32) {
+    for (i, h) in [5., 12., 20., 10., 6.].iter().enumerate() {
+        let x = at.x + (i as f32 - 2.) * 4.1 * u;
+        p.rect_filled(rect(x - 1.3 * u, at.y - h * u / 2., 2.6 * u, h * u), 30, c);
+    }
+}
+pub fn brand(p: &Painter, x: f32, y: f32) {
+    p.rect_filled(rect(x, y - 16., 32., 32.), 10, MINT);
+    waveform(p, pos2(x + 16., y), 1., INK);
+    text(p, x + 40., y - 1., "BitWave", 18., TEXT);
+}
+pub fn color(id: u32) -> Color32 {
+    [
+        MINT,
+        IRIS,
+        Color32::from_rgb(250, 195, 124),
+        ROSE,
+        Color32::from_rgb(133, 199, 255),
+    ][id as usize % 5]
+}
+pub fn avatar(p: &Painter, at: Pos2, name: &str, id: u32) {
+    let c = color(id);
+    p.circle_filled(at, 17., c.gamma_multiply(0.17));
+    let letter = name
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    center(p, at, &letter, 17., c);
+}
+
+#[derive(Clone, Copy)]
+pub enum Icon {
+    Shield,
+    Speaker,
+    Silent,
+    Keyboard,
+    Bell,
+    Network,
+    Update,
+    Push,
+    Settings,
+    Arrow,
+    Copy,
+    Mic,
+    Mute,
+    Display,
+    Phone,
+    Exit,
+    Image,
+    Smile,
+    Reply,
+    Edit,
+    Trash,
+    Search,
+    Pin,
+    History,
+    Storage,
+    Send,
+    Chat,
+    Stop,
+    Plus,
+    Check,
+    Expand,
+}
+pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
+    let stroke = Stroke::new(1.7_f32, c);
+    let path = |pts: &[(f32, f32)]| {
+        p.add(Shape::line(
+            pts.iter().map(|(x, y)| at + vec2(*x, *y)).collect(),
+            stroke,
+        ));
+    };
+    let outline = |x, y, w, h, r| {
+        p.rect_stroke(
+            rect(at.x + x, at.y + y, w, h),
+            r,
+            stroke,
+            StrokeKind::Middle,
+        );
+    };
+    match kind {
+        Icon::Storage => {
+            outline(-8., -7., 16., 6., 2);
+            outline(-8., 1., 16., 6., 2);
+            for y in [-4., 4.] {
+                p.circle_filled(at + vec2(4., y), 1., c);
+            }
+        }
+        Icon::Shield => {
+            path(&[
+                (0., -8.),
+                (7., -5.),
+                (6., 2.),
+                (4., 5.),
+                (0., 8.),
+                (-4., 5.),
+                (-6., 2.),
+                (-7., -5.),
+                (0., -8.),
+            ]);
+            path(&[(-3., 0.), (-1., 2.), (3., -2.)]);
+        }
+        Icon::Speaker | Icon::Silent => {
+            path(&[
+                (-9., -3.),
+                (-5., -3.),
+                (0., -7.),
+                (0., 7.),
+                (-5., 3.),
+                (-9., 3.),
+                (-9., -3.),
+            ]);
+            if matches!(kind, Icon::Silent) {
+                path(&[(4., -3.), (9., 3.)]);
+                path(&[(9., -3.), (4., 3.)]);
+            } else {
+                path(&[(3., -3.), (4., -1.), (4., 1.), (3., 3.)]);
+                path(&[(6., -6.), (8., -3.), (8., 3.), (6., 6.)]);
+            }
+        }
+        Icon::Push | Icon::Keyboard => {
+            outline(-9., -6., 18., 12., 3);
+            if matches!(kind, Icon::Push) {
+                path(&[(-4., -1.), (-4., 2.), (4., 2.), (4., -1.)]);
+            } else {
+                for x in [-5., -1.6, 1.6, 5.] {
+                    p.circle_filled(at + vec2(x, -2.), 0.95, c);
+                }
+                path(&[(-4., 2.), (4., 2.)]);
+            }
+        }
+        Icon::Bell => {
+            path(&[
+                (-8., 5.),
+                (-6., 2.),
+                (-6., -2.),
+                (-5., -5.),
+                (-3., -7.),
+                (0., -8.),
+                (3., -7.),
+                (5., -5.),
+                (6., -2.),
+                (6., 2.),
+                (8., 5.),
+                (-8., 5.),
+            ]);
+            path(&[(-2., 7.), (0., 8.), (2., 7.)]);
+        }
+        Icon::Update => {
+            path(&[
+                (-7., -1.),
+                (-6., -4.),
+                (-3., -7.),
+                (2., -7.),
+                (7., -3.),
+                (7., -7.),
+            ]);
+            path(&[(7., -3.), (3., -3.)]);
+            path(&[
+                (7., 1.),
+                (6., 4.),
+                (3., 7.),
+                (-2., 7.),
+                (-7., 3.),
+                (-7., 7.),
+            ]);
+            path(&[(-7., 3.), (-3., 3.)]);
+        }
+        Icon::Network => {
+            for (x, y) in [(0., -6.), (-6., 5.), (6., 5.)] {
+                p.circle_stroke(at + vec2(x, y), 2.6, stroke);
+            }
+            path(&[(-1., -3.5), (-5., 2.5)]);
+            path(&[(1., -3.5), (5., 2.5)]);
+            path(&[(-3., 5.), (3., 5.)]);
+        }
+        Icon::Settings => {
+            for (y, x) in [(-6., -3.), (0., 4.), (6., -1.)] {
+                path(&[(-9., y), (x - 2., y)]);
+                path(&[(x + 2., y), (9., y)]);
+                p.circle_stroke(at + vec2(x, y), 2.3, stroke);
+            }
+        }
+        Icon::Arrow => {
+            path(&[(-8., 0.), (8., 0.)]);
+            path(&[(2., -6.), (8., 0.), (2., 6.)]);
+        }
+        Icon::Plus => {
+            path(&[(-7., 0.), (7., 0.)]);
+            path(&[(0., -7.), (0., 7.)]);
+        }
+        Icon::Copy => {
+            outline(-4., -4., 12., 13., 2);
+            path(&[(-7., 4.), (-8., 4.), (-8., -8.), (3., -8.), (3., -7.)]);
+        }
+        Icon::Check => path(&[(-7., 0.), (-2., 5.), (8., -6.)]),
+        Icon::Display => {
+            outline(-9., -7., 18., 12., 2);
+            path(&[(0., 5.), (0., 8.)]);
+            path(&[(-5., 8.), (5., 8.)]);
+        }
+        Icon::Mic | Icon::Mute => {
+            outline(-3., -9., 6., 12., 3);
+            path(&[
+                (-7., -1.),
+                (-6., 3.),
+                (-3., 6.),
+                (3., 6.),
+                (6., 3.),
+                (7., -1.),
+            ]);
+            path(&[(0., 6.), (0., 9.)]);
+            if matches!(kind, Icon::Mute) {
+                path(&[(-9., -9.), (9., 9.)]);
+            }
+        }
+        Icon::Phone => {
+            path(&[
+                (-8., -6.),
+                (-5., -9.),
+                (-1., -4.),
+                (-3., -1.),
+                (1., 3.),
+                (4., 1.),
+                (9., 5.),
+                (6., 8.),
+                (2., 8.),
+                (-4., 4.),
+                (-8., -2.),
+                (-8., -6.),
+            ]);
+        }
+        Icon::Image => {
+            outline(-9., -8., 18., 16., 3);
+            p.circle_filled(at + vec2(-4., -3.), 1.8, c);
+            path(&[(-8., 5.), (-4., 1.), (-1., 4.), (4., -2.), (9., 3.)]);
+        }
+        Icon::History => {
+            p.circle_stroke(at, 8.5, stroke);
+            path(&[(0., -5.), (0., 0.), (4., 2.)]);
+        }
+        Icon::Reply => {
+            path(&[(-2., -7.), (-8., -1.), (-2., 5.)]);
+            path(&[
+                (-8., -1.),
+                (1., -1.),
+                (4., 0.),
+                (6., 2.),
+                (7., 5.),
+                (7., 7.),
+            ]);
+        }
+        Icon::Edit => {
+            path(&[
+                (-7., 7.),
+                (-6., 2.),
+                (4., -8.),
+                (8., -4.),
+                (-2., 6.),
+                (-7., 7.),
+            ]);
+            path(&[(1., -5.), (5., -1.)]);
+        }
+        Icon::Search => {
+            p.circle_stroke(at + vec2(-2., -2.), 6., stroke);
+            path(&[(2.5, 2.5), (8., 8.)]);
+        }
+        Icon::Pin => {
+            path(&[(1., -8.), (8., -1.)]);
+            path(&[
+                (2., -7.),
+                (-3., -2.),
+                (-7., -2.),
+                (2., 7.),
+                (2., 3.),
+                (7., -2.),
+            ]);
+            path(&[(-2.5, 2.5), (-8., 8.)]);
+        }
+        Icon::Trash => {
+            path(&[(-8., -5.), (8., -5.)]);
+            path(&[(-3., -5.), (-2., -8.), (2., -8.), (3., -5.)]);
+            path(&[(-6., -5.), (-5., 7.), (5., 7.), (6., -5.)]);
+            for x in [-2., 2.] {
+                path(&[(x, -2.), (x, 4.)]);
+            }
+        }
+        Icon::Smile => {
+            p.circle_stroke(at, 9., stroke);
+            for x in [-3., 3.] {
+                p.circle_filled(at + vec2(x, -2.), 1.2, c);
+            }
+            path(&[(-4., 2.), (-2., 4.), (0., 4.5), (2., 4.), (4., 2.)]);
+        }
+        Icon::Send => {
+            path(&[(-8., -7.), (9., 0.), (-8., 7.), (-5., 0.), (-8., -7.)]);
+            path(&[(-6., 0.), (2., 0.)]);
+        }
+        Icon::Exit => {
+            path(&[(0., -8.), (-8., -8.), (-8., 8.), (0., 8.)]);
+            path(&[(-3., 0.), (9., 0.)]);
+            path(&[(4., -5.), (9., 0.), (4., 5.)]);
+        }
+        Icon::Chat => {
+            path(&[
+                (-9., -7.),
+                (9., -7.),
+                (9., 5.),
+                (-2., 5.),
+                (-7., 9.),
+                (-7., 5.),
+                (-9., 5.),
+                (-9., -7.),
+            ]);
+            path(&[(-5., -1.), (5., -1.)]);
+        }
+        Icon::Stop => {
+            p.rect_filled(Rect::from_center_size(at, vec2(13., 13.)), 3, c);
+        }
+        Icon::Expand => {
+            path(&[(-8., -1.), (-8., -7.), (-2., -7.)]);
+            path(&[(8., 1.), (8., 7.), (2., 7.)]);
+        }
+    }
+}
+pub fn button(
+    ui: &mut Ui,
+    r: Rect,
+    label: &str,
+    glyph: Option<Icon>,
+    bg: Color32,
+    fg: Color32,
+) -> bool {
+    let response = ui
+        .allocate_rect(r, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter();
+    let fill = if response.is_pointer_button_down_on() {
+        bg.gamma_multiply(0.8)
+    } else if response.hovered() {
+        bg.lerp_to_gamma(Color32::WHITE, 0.09)
+    } else {
+        bg
+    };
+    panel(
+        p,
+        r,
+        10,
+        fill,
+        if response.has_focus() { IRIS } else { fill },
+    );
+    let p = &p.with_clip_rect(r.intersect(ui.clip_rect()));
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(15.), fg);
+    if !label.is_empty() {
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    }
+    let gap = if glyph.is_some() && !label.is_empty() {
+        28.
+    } else {
+        0.
+    };
+    let left = r.center().x - (galley.size().x + gap) / 2.;
+    if let Some(g) = glyph {
+        icon(
+            p,
+            pos2(
+                if label.is_empty() {
+                    r.center().x
+                } else {
+                    left + 9.
+                },
+                r.center().y,
+            ),
+            g,
+            fg,
+        );
+    }
+    p.galley(
+        pos2(left + gap, r.center().y - galley.size().y / 2.),
+        galley,
+        fg,
+    );
+    response.clicked()
+}
+pub fn field(
+    ui: &mut Ui,
+    r: Rect,
+    value: &mut String,
+    hint: &str,
+    limit: usize,
+    secret: bool,
+) -> Response {
+    let id = ui.make_persistent_id(hint);
+    let focus = ui.memory(|m| m.has_focus(id));
+    if hint == "Napiš zprávu…" {
+        let inner = r.shrink2(vec2(14., 0.));
+        let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
+        return crate::emoji::edit(&mut child, value, |edit| {
+            edit.id(id)
+                .frame(false)
+                .margin(0)
+                .desired_width(inner.width())
+                .min_size(inner.size())
+                .vertical_align(Align::Center)
+                .hint_text(RichText::new(hint).color(SUB))
+                .char_limit(limit)
+        });
+    }
+    panel(ui.painter(), r, 9, INPUT, if focus { MINT } else { BORDER });
+    ui.place(
+        r.shrink2(vec2(14., 0.)),
+        TextEdit::singleline(value)
+            .id(id)
+            .frame(false)
+            .font(FontId::proportional(16.))
+            .text_color(TEXT)
+            .password(secret)
+            .margin(0)
+            .desired_width(r.width() - 28.)
+            .vertical_align(Align::Center)
+            .hint_text(RichText::new(hint).color(SUB))
+            .char_limit(limit),
+    )
+}
+
+/// Single-line labels share one truncation rule, including long UTF-8 room names.
+pub fn fit_text(p: &Painter, r: Rect, s: &str, size: f32, color: Color32) {
+    let mut job =
+        epaint::text::LayoutJob::simple_singleline(s.to_owned(), FontId::proportional(size), color);
+    job.wrap.max_width = r.width().max(1.);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = p.layout_job(job);
+    p.with_clip_rect(r.intersect(p.clip_rect())).galley(
+        pos2(r.left(), r.center().y - galley.size().y / 2.),
+        galley,
+        color,
+    );
+}
+
+pub fn hero(p: &Painter, r: Rect) {
+    let p = &p.with_clip_rect(r);
+    let at = r.center() - vec2(0., 42.);
+    let unit = (r.width() / 454.)
+        .min((r.height() - 94.) / 420.)
+        .clamp(0.55, 1.08);
+    let base = INPUT;
+    p.rect_filled(r, 0, base);
+    for n in (1..=90).rev() {
+        let f = n as f32 / 90.;
+        p.circle_filled(
+            at,
+            210. * unit * f,
+            base.lerp_to_gamma(LILAC, (1. - f).powi(2) * 0.66),
+        );
+    }
+    for i in -12..=12 {
+        for j in -9..=9 {
+            let pt = at + vec2(i as f32 * 27., j as f32 * 27.);
+            if (pt - at).length() > 128. * unit {
+                p.circle_filled(pt, 0.9, Color32::from_white_alpha(14));
+            }
+        }
+    }
+    for (i, radius) in [83., 120., 160., 203.].iter().enumerate() {
+        p.circle_stroke(
+            at,
+            radius * unit,
+            Stroke::new(1.0_f32, Color32::from_white_alpha(52 - i as u8 * 10)),
+        );
+    }
+    for (radius, a, size, c) in [
+        (160., 3.68, 8., MINT),
+        (120., 5.73, 11., IRIS),
+        (160., 1.02, 6., MINT),
+        (120., 2.35, 5., IRIS),
+        (203., -1.2, 3., MINT),
+    ] {
+        let pt = at + Vec2::angled(a) * radius * unit;
+        p.circle_filled(pt, (size + 7.) * unit, c.gamma_multiply(0.13));
+        p.circle_filled(pt, size * unit, c);
+    }
+    for j in 0..15 {
+        let points = (0..180)
+            .map(|i| {
+                let x = (i as f32 - 90.) * 3.5;
+                let y = (x / 39. + j as f32 * 0.117).sin() * (14. + (x / 70.).cos().abs() * 21.)
+                    + j as f32 * 2.
+                    - 14.;
+                at + vec2(x, y) * unit
+            })
+            .collect();
+        p.add(Shape::line(
+            points,
+            Stroke::new(
+                1.1_f32,
+                IRIS.lerp_to_gamma(MINT, j as f32 / 14.)
+                    .gamma_multiply(0.53),
+            ),
+        ));
+    }
+    p.circle_filled(at, 67. * unit, Color32::from_rgb(24, 28, 49));
+    p.circle_stroke(at, 67. * unit, Stroke::new(1.5_f32, IRIS));
+    waveform(p, at, 3.55 * unit, MINT);
+    center(p, pos2(at.x, r.bottom() - 55.), "Na jedné vlně", 26., TEXT);
+    center(
+        p,
+        pos2(at.x, r.bottom() - 24.),
+        "Chat, hlas a sdílení obrazovky",
+        16.,
+        SUB,
+    );
+}
+
+pub fn app_icon() -> IconData {
+    let mut rgba = Vec::new();
+    for y in 0..64i32 {
+        for x in 0..64i32 {
+            let dx = ((x - 32).abs() - 18).max(0);
+            let dy = ((y - 32).abs() - 18).max(0);
+            let bar = [10, 24, 40, 20, 12]
+                .iter()
+                .enumerate()
+                .any(|(i, h)| (x - 16 - i as i32 * 8).abs() <= 2 && (y - 32).abs() <= h / 2);
+            let c = if dx * dx + dy * dy > 180 {
+                Color32::TRANSPARENT
+            } else if bar {
+                INK
+            } else {
+                MINT
+            };
+            rgba.extend(c.to_array());
+        }
+    }
+    IconData {
+        rgba,
+        width: 64,
+        height: 64,
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "bitwave-web"
+version = "0.65.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+maud = "0.27"
+sha2 = "0.10.9"
+tokio = { version = "1", features = ["rt", "net", "macros"] }
+tower-http = { version = "0.6", features = ["fs"] }
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true

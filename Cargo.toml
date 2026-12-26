@@ -1,0 +1,52 @@
+[package]
+name = "bitwave"
+version = "0.66.0"
+edition = "2024"
+
+[dependencies]
+nnnoiseless = { version = "=0.5.2", default-features = false }
+unicode-segmentation = "1.14"
+unicode-properties = "0.1.5"
+zeroize = "1"
+chrono = "0.4"
+image = { version = "=0.25.10", default-features = false, features = ["png","jpeg","gif"] }
+raw-window-handle = "0.6.2"
+netdev = "=0.48.1"
+mainline = "8.0.1"
+futures-lite = "2.7"
+socket2 = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Security_Cryptography","Win32_UI_WindowsAndMessaging","Win32_System_SystemInformation","Win32_Storage_FileSystem","Win32_NetworkManagement_IpHelper","Win32_Networking_WinSock"] }
+anyhow = "1"
+base64 = "0.22"
+cpal = { path = "vendor/cpal" }
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "wgpu"] }
+libloading = "0.8"
+ring = "0.17"
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["non-fips","alloc"] }
+serde_json = "1"
+semver = "1"
+tempfile = "3"
+iroh = { version = "=1.7.0", features = ["unstable-custom-transports", "tls-ring-ml-kem"] }
+iroh-base = "=1.7.0"
+noq = { version = "=1.7.0", default-features = false, features = ["rustls"] }
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring"] }
+tokio-rustls = { version = "=0.26.6", default-features = false }
+noq-udp = { version = "=1.7.0", default-features = false }
+n0-watcher = "=1.0.1"
+postcard = { version = "1", features = ["alloc"] }
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "time", "io-util", "net"] }
+windows-core = "0.62.2"
+windows-capture = { path = "vendor/wgc" }
+wasapi = "0.28"
+wgpu = { version = "27", default-features = false, features = ["dx12"] }
+windows58 = { package = "windows", version = "=0.58.0", features = ["Win32_Graphics_Direct3D12"] }
+velopack = "=1.2.161"
+
+[build-dependencies]
+cc = "1"
+
+[profile.release]
+opt-level = 2
+strip = true

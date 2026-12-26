@@ -1,0 +1,1755 @@
+use super::{distribution::Distribution, *};
+use iroh::EndpointId;
+use std::collections::BTreeSet;
+use tokio::time::Instant;
+#[path = "nickname.rs"]
+mod nickname;
+#[path = "reconnect.rs"]
+mod reconnect;
+#[path = "relay.rs"]
+mod relay;
+#[path = "sync_chat.rs"]
+mod sync_chat;
+use super::archive::{Archive, Hash};
+use crate::video::negotiation::{Caps, Offer};
+use sync_chat::{Exchange, Transfers};
+#[path = "video_control.rs"]
+mod video_control;
+use video_control::VideoControl;
+
+// Tagging the existing four-byte prefix leaves voice and relay datagram
+// lengths unchanged. Never use a datagram field as the caller identity.
+fn voice_tag(who: Id, seq: u16) -> Id {
+    who ^ 0x8000_0000 ^ u32::from(seq)
+}
+fn voice_sequence(who: Id, tag: Id) -> Option<u16> {
+    let delta = who ^ tag;
+    (delta >> 16 == 0x8000).then_some(delta as u16)
+}
+
+fn id(device: EndpointId) -> Id {
+    Id::from_be_bytes(device.as_bytes()[..4].try_into().unwrap())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Profile {
+    address: EndpointAddr,
+    name: String,
+    av1: bool,
+    proof: [u8; 32],
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+enum Wire {
+    Joined(Option<(u64, bool)>),
+    Roster(Vec<EndpointAddr>),
+    Call(bool, bool),
+    Request(u64, Vec<Id>),
+    Grant(u64),
+    Busy(u64),
+    Live(u64, bool),
+    Release(u64),
+    Refused(String),
+    Probe(u64, u64, Offer),
+    Support(u64, u64, Caps),
+    Keyframe(u64),
+    History(Vec<Hash>),
+    Signed(Vec<u8>),
+    Photo(Hash),
+    Reaction(Vec<u8>),
+    Heads(Vec<Hash>),
+    Need(Vec<Hash>),
+    Nodes(archive::dag::Batch),
+    GroupNeed(Vec<Hash>),
+    Groups(Vec<archive::dag::groups::Certificate>),
+    Frontier(Vec<Hash>, u64),
+    Pull(u64, u64, Hash),
+    Slice(u64, u64, archive::dag::Batch, bool),
+    Browse(u64, archive::Cursor, bool),
+    Locate(u64, Hash),
+    Offers(u64, Vec<(archive::Cursor, Hash, u32)>, bool),
+    ReserveName(u64, String),
+    NameVote(u64, bool),
+    FinishName(u64, bool),
+    Retired(Box<epoch::Seal>),
+}
+#[path = "quality.rs"]
+mod quality;
+struct Peer {
+    last_seen: Instant,
+    quality: quality::LinkQuality,
+    next_direct: Instant,
+    hybrid_report: Option<(Instant, Vec<EndpointId>)>,
+    nick: nickname::PeerName,
+    social_in: social::Rate,
+    social_out: social::Rate,
+    volunteer: bool,
+    relayed: bool,
+    link: Link<Wire>,
+    address: EndpointAddr,
+    serial: u64,
+    preferred: bool,
+    neighbors: BTreeSet<Id>,
+    joined: bool,
+    chat: Exchange,
+}
+struct Arrival {
+    binding: Vec<u8>,
+    channel: Hash,
+    volunteer: bool,
+    relayed: bool,
+    profile: Profile,
+    link: Link<Wire>,
+    serial: u64,
+    preferred: bool,
+}
+enum Incoming {
+    Browsed(archive::Direction, Vec<(Id, u64, Frame)>, bool, bool),
+    EncoderCaps(u64, u64, Caps),
+    Found(Vec<EndpointAddr>),
+    Ready(Box<Arrival>),
+    Failed(EndpointAddr),
+    Packet(Id, u64, Packet),
+    Left(Id, u64),
+    ReadPost(Id, u64, Vec<Hash>, oneshot::Sender<Option<Frame>>),
+    Fetched(
+        Id,
+        u64,
+        Vec<Hash>,
+        Option<String>,
+        Option<archive::transfer::Rows>,
+    ),
+}
+enum Packet {
+    Control(Wire, ControlExtra),
+    Audio(Id, Vec<u8>),
+    Video(Id, Frame),
+}
+#[derive(Clone)]
+struct Network {
+    media: watch::Receiver<MediaIntent>,
+    fence: Option<epoch::Fence>,
+    chat_key: archive::Credentials,
+    ep: Endpoint,
+    ticket: Arc<Ticket>,
+    name: watch::Sender<String>,
+    bus: mpsc::Sender<Incoming>,
+    directory: dht::Directory,
+    tcp: Option<String>,
+    seeds: bootstrap::Seeds,
+    tcp_routes: Arc<std::sync::Mutex<BTreeMap<Id, (usize, u32)>>>,
+    inner: Option<Endpoint>,
+    traffic: mpsc::Sender<relay::Traffic>,
+}
+
+fn binding(from: EndpointId, to: EndpointId, live_only: bool) -> Vec<u8> {
+    let protocol = if live_only {
+        b"WaveRoom/live-only/1".as_slice()
+    } else {
+        ALPN
+    };
+    [protocol, from.as_bytes(), to.as_bytes()].concat()
+}
+impl Network {
+    async fn handshake(&self, conn: Connection, outgoing: bool, relayed: bool) -> Result<()> {
+        let local = self.ep.id();
+        let remote = conn.remote_id();
+        let who = id(remote);
+        ensure!(who != id(local));
+        let (mut writer, mut reader) = if outgoing {
+            conn.open_bi().await?
+        } else {
+            conn.accept_bi().await?
+        };
+        let (mut send, mut receive_keys) = content::session(&conn, &self.ticket, outgoing)?;
+        let local_profile = Profile {
+            address: self.directory.address(&self.ep),
+            name: self.name.borrow().clone(),
+            av1: crate::av1::available(),
+            proof: continuity::tag(
+                &self.ticket.0,
+                &binding(local, remote, self.ticket.live_only()),
+            ),
+        };
+        let mut channel = [0u8; 32];
+        conn.export_keying_material(
+            &mut channel,
+            b"EXPORTER-BitWave-hybrid-bind-v1",
+            &archive::scope(&self.ticket),
+        )
+        .map_err(|_| anyhow::anyhow!("Chyba vazby identity."))?;
+        let hello =
+            postcard::to_allocvec(&(local_profile, *b"AV18", self.chat_key.bind(local, channel)?))?;
+        send.control.write(&mut writer, hello, CONTROL_MAX).await?;
+        let bytes = receive_keys.control.read(&mut reader, CONTROL_MAX).await?;
+        let ((profile, codec, identity), tail) =
+            postcard::take_from_bytes::<(Profile, [u8; 4], Vec<u8>)>(&bytes)?;
+        ensure!(tail.is_empty() && codec == *b"AV18");
+        continuity::verify(
+            &self.ticket.0,
+            &binding(remote, local, self.ticket.live_only()),
+            &profile.proof,
+        )?;
+        ensure!(profile.address.id == remote && valid_name(&profile.name));
+        ensure!(!self.ticket.direct() || profile.address.relay_urls().next().is_none());
+        if let Some(f) = &self.fence {
+            f.exchange(
+                &mut send.control,
+                &mut writer,
+                &mut receive_keys.control,
+                &mut reader,
+            )
+            .await?;
+        }
+        let serial = rand::random();
+        let arrival = Arrival {
+            binding: identity,
+            channel,
+            volunteer: conn.alpn() == volunteer::TUNNEL,
+            relayed,
+            profile,
+            serial,
+            preferred: outgoing == (local < remote),
+            link: link(conn.clone(), writer, send, self.media.clone()),
+        };
+        let bus = self.bus.clone();
+        let outer = (!relayed && self.inner.is_some()).then(|| self.traffic.clone());
+        let scope = archive::scope(&self.ticket);
+        bus.send(Incoming::Ready(Box::new(arrival)))
+            .await
+            .map_err(|_| anyhow::anyhow!("Odpojeno"))?;
+        tokio::spawn(async move {
+            let post = |p| {
+                bus.try_send(Incoming::Packet(who, serial, p))
+                    .map_err(|_| anyhow::anyhow!("Přetížení"))
+            };
+            let history = receive_keys.history.clone();
+            let traffic = receive(
+                &conn,
+                reader,
+                receive_keys,
+                |m: Wire, supports| async move {
+                    let msg = if matches!(m, Wire::Nodes(_) | Wire::Slice(..)) {
+                        tokio::task::spawn_blocking(move || -> Result<Wire> {
+                            if let Wire::Nodes(ref b) | Wire::Slice(_, _, ref b, _) = m {
+                                b.preverify(scope)?;
+                            }
+                            Ok(m)
+                        })
+                        .await??
+                    } else {
+                        m
+                    };
+                    post(Packet::Control(msg, supports))
+                },
+                |tag, p| {
+                    let _ = post(Packet::Audio(tag, p));
+                },
+                |data| {
+                    if let Some(tx) = &outer
+                        && data.len() <= 1016
+                    {
+                        let _ = tx.try_send(relay::Traffic::Outer(who, serial, data.to_vec()));
+                    }
+                },
+                |source, f| {
+                    let _ = post(Packet::Video(source, f));
+                },
+            );
+            let transfers = crate::updates::serve(&conn, &history, |ids, tx| {
+                let _ = bus.try_send(Incoming::ReadPost(who, serial, ids, tx));
+            });
+            tokio::select! {
+                result=traffic=>if result.is_err(){conn.close(35u32.into(),b"invalid content stream");},
+                _=transfers=>{}
+            }
+            let _ = bus.send(Incoming::Left(who, serial)).await;
+        });
+        Ok(())
+    }
+    fn dial(&self, addr: EndpointAddr) {
+        let net = self.clone();
+        tokio::spawn(async move {
+            let target = addr.clone();
+            net.directory.punch_peer(&addr);
+            let result = timeout(Duration::from_secs(12), async {
+                let conn = net.ep.connect(addr, ALPN).await?;
+                net.handshake(conn, true, false).await
+            })
+            .await;
+            if !matches!(result, Ok(Ok(()))) {
+                let _ = net.bus.send(Incoming::Failed(target)).await;
+            }
+        });
+    }
+}
+struct Proposal {
+    token: u64,
+    sound: bool,
+    grants: BTreeSet<Id>,
+    deadline: Instant,
+}
+
+struct Mesh {
+    net: Network,
+    ui: Ui,
+    room: Room,
+    archive: Archive,
+    transfers: Transfers,
+    me: Id,
+    peers: BTreeMap<Id, Peer>,
+    recovery: reconnect::Recovery,
+    dialing: BTreeSet<Id>,
+    expected: BTreeMap<Id, EndpointAddr>,
+    hints: BTreeMap<Id, (EndpointAddr, Instant)>,
+    published: Option<watch::Sender<Vec<EndpointAddr>>>,
+    advert: Option<nearby::Advert>,
+    sent_names: Option<archive::names::Names>,
+    state_pending: bool,
+    rename: Option<nickname::Request>,
+    proposal: Option<Proposal>,
+    vote: Option<(Id, u64)>,
+    pending: BTreeMap<Id, u64>,
+    distribution: Distribution,
+    video_control: VideoControl,
+    voice_seq: u16,
+    hub: Option<relay::Hub>,
+    #[cfg(test)]
+    blocked: BTreeSet<Id>,
+}
+
+impl Mesh {
+    fn report(&self, e: Event) {
+        self.try_report(e);
+    }
+    fn try_report(&self, e: Event) -> bool {
+        // Update the decoder independently of the bounded UI event channel.
+        // This covers release, peer loss and a restart by the same sender.
+        if let Event::State(room) = &e {
+            self.ui.mixer.ambient.sharing(room.sharing.is_some());
+            let stream = room
+                .sharing
+                .filter(|id| *id != self.me)
+                .map(|id| (id, self.distribution.stream));
+            self.ui.video.set_stream(stream);
+        }
+        let sent = self.ui.events.try_send(Output::Report(e)).is_ok();
+        crate::wake_background();
+        sent
+    }
+    fn tell(&self, to: Id, msg: Wire) {
+        if let Some(peer) = self.peers.get(&to) {
+            peer.link.control(msg);
+        }
+    }
+    fn all(&self, msg: Wire) {
+        for peer in self.peers.values() {
+            peer.link.control(msg.clone());
+        }
+    }
+    // Remote reports are advisory only. Count both ends of a
+    // pair in the current roster. A replacement connection starts empty.
+    fn reported_pairs(&self) -> usize {
+        let reports = |a: &Peer, b: &Peer| {
+            a.hybrid_report.as_ref().is_some_and(|(at, ids)| {
+                at.elapsed() < Duration::from_secs(12) && ids.contains(&b.address.id)
+            })
+        };
+        let mut count = 0;
+        for (i, a) in self.peers.values().enumerate() {
+            for b in self.peers.values().skip(i + 1) {
+                if reports(a, b) && reports(b, a) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+    fn refresh_security(&mut self) -> bool {
+        let reports = self.reported_pairs();
+        let mut changed = self.room.reported_pairs != reports;
+        self.room.reported_pairs = reports;
+        for (&who, member) in &mut self.room.members {
+            let verified = self.peers.get(&who).is_some_and(|p| {
+                let live = |p: &Peer| {
+                    p.link.conn.close_reason().is_none() && security::verified(&p.link.conn)
+                };
+                live(p)
+                    && (!p.relayed
+                        || p.volunteer
+                        || self
+                            .hub
+                            .as_ref()
+                            .and_then(|h| h.verified_via(p.address.id))
+                            .and_then(|via| self.peers.get(&via))
+                            .is_some_and(|hop| !hop.relayed && live(hop)))
+            });
+            changed |= verified != member.hybrid;
+            member.hybrid = verified;
+        }
+        changed
+    }
+    fn state(&mut self) {
+        self.room.members.get_mut(&self.me).unwrap().links = self.peers.len();
+        self.refresh_security();
+        // A transport can exist before Joined confirms membership and
+        // the media paths become usable.
+        self.room.reconnecting = self.recovery.missing() && !self.peers.values().any(|p| p.joined);
+        self.room.forwarded_bytes = self.hub.as_ref().map_or(0, |h| h.forwarded);
+        self.state_pending = !self.try_report(Event::State(self.room.clone()));
+    }
+    fn complete(&self) -> bool {
+        self.peers.values().all(|p| {
+            p.neighbors.len() == self.peers.len()
+                && p.neighbors
+                    .iter()
+                    .all(|other| self.room.members.contains_key(other))
+        })
+    }
+    fn addresses(&self) -> Vec<EndpointAddr> {
+        std::iter::once(self.net.directory.address(&self.net.ep))
+            .chain(self.peers.values().map(|p| p.address.clone()))
+            .collect()
+    }
+    fn publish(&mut self) -> Result<()> {
+        let addresses = self.addresses();
+        if let Some(tx) = &self.published {
+            tx.send_replace(addresses.clone());
+        } else {
+            let (tx, rx) = watch::channel(addresses.clone());
+            self.published = Some(tx);
+            if let Some(room) = self.net.ticket.listing() {
+                self.advert = Some(nearby::Advert::start(
+                    room.clone(),
+                    rx.clone(),
+                    self.net.ep.clone(),
+                    self.net.directory.clone(),
+                    self.ui.events.clone(),
+                ));
+            }
+            if self.net.ticket.direct() && !self.net.ep.bound_sockets().is_empty() {
+                tokio::spawn(self.net.directory.clone().publish(
+                    self.net.ep.clone(),
+                    self.net.ticket.clone(),
+                    rx.clone(),
+                    self.ui.events.clone(),
+                ));
+            }
+            if !self.net.ep.bound_sockets().is_empty() || !self.net.ticket.direct() {
+                tokio::spawn(continuity::advertise(self.net.ticket.clone(), rx));
+            }
+            if self.ui.pair.is_none() {
+                let code = self.net.ticket.code()?;
+                let _ = self.ui.events.try_send(Output::Invite(code));
+            }
+            self.report(Event::Welcome(self.me));
+            self.open_names();
+            for post in std::mem::take(&mut self.archive.restored) {
+                self.show_post(post);
+            }
+        }
+        self.state();
+        self.roster(addresses);
+        Ok(())
+    }
+    fn learn(&mut self, addresses: Vec<EndpointAddr>) {
+        for addr in addresses.into_iter().take(CAPACITY) {
+            let who = id(addr.id);
+            if self.room.members.contains_key(&who)
+                || self.room.members.len() + self.expected.len() >= CAPACITY
+                    && !self.expected.contains_key(&who)
+            {
+                continue;
+            }
+            self.expected.insert(who, addr.clone());
+            if self.dialing.insert(who) {
+                self.net.dial(addr);
+            }
+        }
+    }
+
+    fn attach(&mut self, arrival: Arrival) -> Result<()> {
+        let Arrival {
+            binding,
+            channel,
+            volunteer,
+            relayed,
+            profile,
+            serial,
+            preferred,
+            link,
+        } = arrival;
+        let who = id(profile.address.id);
+        let Ok((author, device)) =
+            self.archive
+                .check_binding(profile.address.id, channel, &binding)
+        else {
+            link.conn.close(35u32.into(), b"identity required");
+            self.chat_error("Nelze ověřit identitu nebo zařízení člena.");
+            return Ok(());
+        };
+        if let Some((_, peer)) = self.ui.pair
+            && (author != peer || self.peers.keys().any(|id| *id != who))
+        {
+            self.dialing.remove(&who);
+            self.expected.remove(&who);
+            link.conn.close(35u32.into(), b"private conversation");
+            return Ok(());
+        }
+        #[cfg(test)]
+        if !relayed && self.blocked.contains(&who) {
+            self.dialing.remove(&who);
+            self.expected.remove(&who);
+            return Ok(());
+        }
+        let via = if relayed && !volunteer {
+            let Some(via) = self
+                .hub
+                .as_ref()
+                .and_then(|h| h.verified_via(profile.address.id))
+            else {
+                return Ok(());
+            };
+            Some(via)
+        } else {
+            None
+        };
+        self.distribution.reset_weights();
+        self.dialing.remove(&who);
+        self.expected.remove(&who);
+        self.hints.remove(&who);
+        let upgrade = volunteer
+            && self.net.tcp_routes.lock().unwrap().contains_key(&who)
+            && self
+                .peers
+                .get(&who)
+                .is_some_and(|p| !p.volunteer && p.quality.ready());
+        if let Some(old) = self.peers.get(&who) {
+            // Simultaneous dials converge on the same connection at both ends.
+            if old.address.id != profile.address.id
+                || (!upgrade
+                    && ((!old.relayed && relayed)
+                        || (old.relayed == relayed && (old.preferred || !preferred))))
+            {
+                return Ok(());
+            }
+        } else {
+            if let Err(reason) = self
+                .available_name(who, &profile.name)
+                .and_then(|name| self.room.join(who, name))
+            {
+                link.control(Wire::Refused(reason.into()));
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    drop(link);
+                });
+                return Ok(());
+            }
+            self.cancel("Složení místnosti se změnilo. Spusť sdílení znovu.");
+        }
+        self.abort_rename("Spojení v místnosti se změnila. Zkus změnit přezdívku znovu.");
+        self.room.members.get_mut(&who).unwrap().profile = None;
+        self.room.members.get_mut(&who).unwrap().av1 = profile.av1;
+        self.room.members.get_mut(&who).unwrap().via = via;
+        self.room.members.get_mut(&who).unwrap().volunteer = volunteer;
+        let neighbors = self
+            .peers
+            .get(&who)
+            .map(|p| p.neighbors.clone())
+            .unwrap_or_default();
+        self.peers.insert(
+            who,
+            Peer {
+                last_seen: Instant::now(),
+                quality: Default::default(),
+                next_direct: Instant::now() + Duration::from_secs(if upgrade { 90 } else { 20 }),
+                hybrid_report: None,
+                nick: Default::default(),
+                social_in: Default::default(),
+                social_out: Default::default(),
+                volunteer,
+                relayed,
+                address: profile.address,
+                serial,
+                preferred,
+                link,
+                neighbors,
+                joined: false,
+                chat: Exchange::verified(author, device),
+            },
+        );
+        let live = (self.room.sharing == Some(self.me)
+            && !media_blocked()
+            && !self.ui.media.borrow().locked)
+            .then_some((self.distribution.stream, self.room.sound));
+        self.tell(who, Wire::Joined(live));
+        // A public search result may be stale or full. Do not save or advertise
+        // a new replica until an existing participant has admitted us.
+        if !self.ui.require_member || self.published.is_some() {
+            self.publish()?;
+        }
+        Ok(())
+    }
+
+    fn lost(&mut self, who: Id) -> Result<()> {
+        if let Some(peer) = self.peers.remove(&who) {
+            self.recovery.lost(&peer);
+        }
+        self.ui.mixer.forget_peer(who);
+        if self.room.sharing == Some(self.me) && !self.peers.values().any(|p| p.joined) {
+            self.ui.metrics.video.suspend();
+        }
+        if self.room.sharing == Some(who) {
+            self.ui.track.clear();
+        }
+        self.abort_rename("Někdo se odpojil. Zkus změnit přezdívku znovu.");
+        if let Some(hub) = self.hub.as_mut() {
+            hub.forget(who);
+        }
+        self.dialing.remove(&who);
+        self.distribution.reset_weights();
+        self.room.leave(who);
+        self.pending.remove(&who);
+        if self.vote.is_some_and(|(id, _)| id == who) {
+            self.vote = None;
+        }
+        self.cancel("Složení místnosti se změnilo. Spusť sdílení znovu.");
+        self.grant_next();
+        if self.ui.require_member && self.published.is_none() {
+            return Ok(());
+        }
+        self.publish()
+    }
+
+    fn incoming(&mut self, input: Incoming) -> Result<()> {
+        match input {
+            Incoming::Browsed(c, posts, more, failed) => self.browsed(c, posts, more, failed),
+            Incoming::ReadPost(who, serial, ids, reply) => {
+                self.serve_history(who, serial, ids, reply)
+            }
+            Incoming::Fetched(who, serial, ids, name, rows) => {
+                self.receive_history(who, serial, ids, name, rows)
+            }
+            Incoming::EncoderCaps(stream, nonce, caps) => {
+                self.video_support(self.me, stream, nonce, caps)
+            }
+            Incoming::Ready(a) => self.attach(*a)?,
+            Incoming::Found(list) => self.learn(list),
+            Incoming::Failed(attempt) => {
+                let who = id(attempt.id);
+                self.dialing.remove(&who);
+                // A fresh roster can arrive while a dial on the old path is pending.
+                if let Some(newer) = self.expected.remove(&who)
+                    && newer != attempt
+                {
+                    self.learn(vec![newer]);
+                }
+            }
+            Incoming::Packet(who, s, p) if self.peers.get(&who).is_some_and(|v| v.serial == s) => {
+                self.peers.get_mut(&who).unwrap().last_seen = Instant::now();
+                match p {
+                    Packet::Control(msg, supports) => self.control(who, msg, supports)?,
+                    _ if !self.peers[&who].joined => {}
+                    Packet::Audio(..) if media_blocked() || self.ui.media.borrow().locked => {}
+                    Packet::Audio(tag, bytes) => {
+                        if bytes.len() == VOICE_BYTES {
+                            if self.room.members[&who].mic && self.room.members[&self.me].listening
+                            {
+                                // The QUIC connection authenticates the speaker. Legacy
+                                // clients send their id here and ignore the field on input.
+                                let seq = voice_sequence(who, tag);
+                                self.ui.mixer.push(who, seq, &bytes);
+                            }
+                        } else if self.room.sharing == Some(who) && self.room.sound {
+                            self.ui.track.push(&bytes);
+                        }
+                    }
+                    Packet::Video(source, frame) => self.video_in(who, source, frame),
+                }
+            }
+            Incoming::Left(who, s) if self.peers.get(&who).is_some_and(|v| v.serial == s) => {
+                self.lost(who)?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn control(&mut self, who: Id, msg: Wire, extra: ControlExtra) -> Result<()> {
+        if !self.peers[&who].joined {
+            match msg {
+                Wire::Joined(live) => {
+                    if self.published.is_none() {
+                        self.publish()?;
+                    }
+                    self.recovery.restored(who);
+                    self.start_chat(who);
+                    if let Some((token, sound)) = live {
+                        self.live(who, token, sound);
+                    } else if self.room.sharing == Some(who) {
+                        // A replacement transport can supersede an old link
+                        // before its final Release reaches us.
+                        self.release_share(who, self.distribution.stream);
+                    }
+                    self.resume_media(Some(who));
+                }
+                // A failed attempt to repair one edge must not tear down the
+                // other connections. Keep first-time admission errors terminal.
+                Wire::Refused(reason)
+                    if self.published.is_some()
+                        && (self.ui.persistent
+                            || self.recovery.interrupted
+                            || self.peers.values().any(|p| p.joined)) =>
+                {
+                    self.recovery.restored(who);
+                    self.report(Event::Notice(reason));
+                    self.lost(who)?;
+                }
+                Wire::Refused(reason) => bail!("{reason}"),
+                _ => {}
+            }
+            return Ok(());
+        }
+        match msg {
+            Wire::Joined(_) | Wire::Refused(_) => {}
+            Wire::Retired(seal) => {
+                if epoch::retire(&self.net.ticket, &seal).context(
+                    "Přístup byl zrušen, ale změnu nelze zapsat. Nepoužívej starou pozvánku.",
+                )? {
+                    bail!(
+                        "Vlastník změnil přístup. Vyžádej si novou pozvánku a heslo. Dosavadní historie zůstává v počítači."
+                    );
+                }
+            }
+            Wire::ReserveName(token, name) => self.reserve_name(who, token, name),
+            Wire::NameVote(token, ok) => self.name_vote(who, token, ok),
+            Wire::FinishName(token, commit) => self.finish_name(who, token, commit),
+            Wire::Roster(list) if list.is_empty() => match extra {
+                Some(Extension::Social(signal)) => self.receive_social(who, signal),
+                Some(Extension::Quality(report)) => {
+                    self.peers.get_mut(&who).unwrap().quality.receive(report)
+                }
+                Some(Extension::Hybrid(ids)) => {
+                    self.peers.get_mut(&who).unwrap().hybrid_report = Some((Instant::now(), ids));
+                    if self.room.reported_pairs != self.reported_pairs() {
+                        self.state();
+                    }
+                }
+                Some(Extension::Avatar(record)) => {
+                    self.receive_avatar(who, Arc::unwrap_or_clone(record))
+                }
+                _ => {}
+            },
+            Wire::Roster(list) => {
+                if list.len() > CAPACITY
+                    || (self.net.ticket.direct()
+                        && list.iter().any(|a| a.relay_urls().next().is_some()))
+                    || list.first().map(|a| a.id) != Some(self.peers[&who].address.id)
+                {
+                    return Ok(());
+                }
+                match extra {
+                    Some(Extension::Name(name)) => self.roster_name(who, name),
+                    Some(Extension::Names(names)) => self.receive_names(who, names),
+                    _ => {}
+                }
+                let neighbors: BTreeSet<_> = list.iter().skip(1).map(|a| id(a.id)).collect();
+                let peer = self.peers.get_mut(&who).unwrap();
+                peer.address = list[0].clone();
+                let changed = peer.neighbors != neighbors;
+                peer.neighbors = neighbors;
+                self.room.members.get_mut(&who).unwrap().links = peer.neighbors.len();
+                // The joining peer dials the entire initial list itself.
+                // Repair only missing edges after a grace period. The lower
+                // ID always dials, avoiding a second link replacing one that
+                // has already delivered its first messages.
+                for addr in list.into_iter().skip(1) {
+                    let other = id(addr.id);
+                    if !self.room.members.contains_key(&other)
+                        && !self.expected.contains_key(&other)
+                        && !self.hints.contains_key(&other)
+                    {
+                        self.net.directory.punch_peer(&addr);
+                    }
+                    if self.me < other
+                        && !self.room.members.contains_key(&other)
+                        && self.hints.len() < CAPACITY
+                    {
+                        self.hints
+                            .entry(other)
+                            .or_insert((addr, Instant::now() + Duration::from_millis(650)));
+                    }
+                }
+                if changed {
+                    self.state();
+                }
+            }
+            Wire::Probe(stream, nonce, offer) => self.probe_video(who, stream, nonce, offer),
+            Wire::Support(stream, nonce, caps) => self.video_support(who, stream, nonce, caps),
+            Wire::Keyframe(stream) => self.refresh_video(who, stream),
+            Wire::Reaction(data) => self.direct_reaction(who, data),
+            Wire::Heads(ids) => self.graph_heads(who, ids, None),
+            Wire::Browse(token, c, forward) => self.offer_page(who, token, c, forward, None),
+            Wire::Locate(token, id) => self.offer_page(who, token, (0, id), false, Some(id)),
+            Wire::Offers(token, page, more) => self.offers(who, token, page, more),
+            Wire::Frontier(ids, n) => self.graph_heads(who, ids, Some(n)),
+            Wire::Pull(token, start, prefix) => self.send_range(who, token, start, prefix),
+            Wire::Slice(token, start, nodes, last) => {
+                if let Some(nodes) = self.open_batch(who, nodes) {
+                    self.accept_range(who, token, start, nodes, last)
+                }
+            }
+            Wire::GroupNeed(ids) => self.send_groups(who, ids),
+            Wire::Groups(certs) => self.receive_groups(who, certs),
+            Wire::Need(ids) => self.graph_request(who, ids),
+            Wire::Nodes(nodes) => {
+                if let Some(nodes) = self.open_batch(who, nodes) {
+                    self.graph_nodes(who, nodes)
+                }
+            }
+            Wire::History(ids) => self.inventory(who, ids),
+            Wire::Signed(raw) => self.direct_text(who, raw),
+            Wire::Photo(hash) => self.photo_offer(who, hash),
+            Wire::Call(listening, mic) => self.apply(who, Action::Call { listening, mic }),
+            Wire::Request(token, group) => self.request(who, token, group),
+            Wire::Grant(token) => {
+                if let Some(proposal) = &mut self.proposal
+                    && proposal.token == token
+                {
+                    proposal.grants.insert(who);
+                    self.commit();
+                }
+            }
+            Wire::Busy(token) => {
+                if self.proposal.as_ref().is_some_and(|p| p.token == token) {
+                    self.cancel("Sdílení obsadil jiný člen nebo se mění spojení.");
+                }
+            }
+            Wire::Live(token, sound) => {
+                if self.vote == Some((who, token)) {
+                    self.live(who, token, sound);
+                }
+            }
+            Wire::Release(token) => self.release_share(who, token),
+        }
+        Ok(())
+    }
+
+    fn release_share(&mut self, who: Id, token: u64) {
+        if self.pending.get(&who) == Some(&token) {
+            self.pending.remove(&who);
+        }
+        if self.vote == Some((who, token)) {
+            self.vote = None;
+        }
+        if self.room.sharing == Some(who) && self.distribution.stream == token {
+            self.ui.track.clear();
+            self.apply(who, Action::Share(false));
+        }
+        self.grant_next();
+    }
+
+    fn apply(&mut self, who: Id, action: Action) {
+        match self.room.apply(who, action) {
+            Ok(e @ Event::State(_)) => self.state_pending = !self.try_report(e),
+            Ok(e) => self.report(e),
+            Err(msg) if who == self.me => self.report(Event::Notice(msg.into())),
+            _ => {}
+        }
+    }
+}
+
+// Distributed mutual exclusion. A voter can only have one outstanding
+// grant. Competing applicants yield to the smaller authenticated ID.
+// A membership change cancels an uncommitted request.
+impl Mesh {
+    fn cancel(&mut self, reason: &str) {
+        if let Some(p) = self.proposal.take() {
+            self.all(Wire::Release(p.token));
+            self.report(Event::Notice(reason.into()));
+        }
+    }
+    fn grant_next(&mut self) {
+        if self.vote.is_none()
+            && self.proposal.is_none()
+            && self.room.sharing.is_none()
+            && let Some((who, token)) = self.pending.pop_first()
+        {
+            self.vote = Some((who, token));
+            self.tell(who, Wire::Grant(token));
+        }
+    }
+    fn request(&mut self, who: Id, token: u64, group: Vec<Id>) {
+        if self.room.sharing.is_some()
+            || !self.room.members.keys().copied().eq(group)
+            || (self.proposal.is_some() && self.me < who)
+        {
+            self.tell(who, Wire::Busy(token));
+            return;
+        }
+        self.cancel("Jiný člen požádal o sdílení současně.");
+        self.pending.insert(who, token);
+        self.grant_next();
+    }
+    fn propose(&mut self, sound: bool) {
+        if self.vote.is_some() || self.room.sharing.is_some() || self.proposal.is_some() {
+            self.report(Event::Notice("Obrazovku už sdílí někdo jiný.".into()));
+            return;
+        }
+        if !self.complete() {
+            self.report(Event::Notice(
+                "Počkej na propojení všech členů a zkus to znovu.".into(),
+            ));
+            return;
+        }
+        let token = rand::random();
+        self.proposal = Some(Proposal {
+            token,
+            sound,
+            grants: Default::default(),
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        self.all(Wire::Request(
+            token,
+            self.room.members.keys().copied().collect(),
+        ));
+        self.commit();
+    }
+    fn commit(&mut self) {
+        if media_blocked() || self.ui.media.borrow().locked {
+            self.cancel("BitWave je uzamčený.");
+            return;
+        }
+        if self
+            .proposal
+            .as_ref()
+            .is_some_and(|p| p.grants.len() == self.peers.len())
+        {
+            let p = self.proposal.take().unwrap();
+            self.video_control = Default::default();
+            self.ui.metrics.video.clear();
+            if !self.peers.values().any(|p| p.joined) {
+                self.ui.metrics.video.suspend();
+            }
+            self.distribution = Distribution::new(p.token);
+            self.all(Wire::Live(p.token, p.sound));
+            self.apply(
+                self.me,
+                if p.sound {
+                    Action::ShareWithSound
+                } else {
+                    Action::Share(true)
+                },
+            );
+        }
+    }
+    fn live(&mut self, who: Id, token: u64, sound: bool) {
+        if let Some(owner) = self.room.sharing {
+            if owner == who && self.distribution.stream == token {
+                return;
+            }
+            if owner < who {
+                return;
+            }
+            if owner == self.me {
+                self.all(Wire::Release(self.distribution.stream));
+            }
+            self.ui.track.clear();
+            self.room.leave_share();
+        }
+        self.cancel("Sdílení právě začal jiný člen.");
+        for (other, t) in std::mem::take(&mut self.pending) {
+            self.tell(other, Wire::Busy(t));
+        }
+        self.vote = Some((who, token));
+        self.video_control = Default::default();
+        self.distribution = Distribution::new(token);
+        self.apply(
+            who,
+            if sound {
+                Action::ShareWithSound
+            } else {
+                Action::Share(true)
+            },
+        );
+    }
+    fn video_out(&mut self, frame: Frame) {
+        let current = *self.ui.media.borrow();
+        let epoch = Some(current.lock_epoch);
+        if current.locked
+            || media_blocked()
+            || self.room.sharing != Some(self.me)
+            || !self.peers.values().any(|p| p.joined)
+            || !(6..=MAX_FRAME).contains(&frame.len())
+            || frame[4] & 2 == 0
+        {
+            return;
+        }
+        let candidates: Vec<_> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| {
+                peer.joined
+                    && peer.neighbors.len() == self.peers.len()
+                    && peer
+                        .neighbors
+                        .iter()
+                        .all(|other| self.room.members.contains_key(other))
+                    && peer.link.video.capacity() > 0
+            })
+            .map(|(&id, peer)| (id, peer.quality.weight(self.distribution.stream)))
+            .collect();
+        if self.peers.len() > 1
+            && let Some(who) = self.distribution.route(&candidates, frame.len())
+        {
+            let packet = self
+                .distribution
+                .pack(self.net.ep.secret_key(), &frame, true);
+            if self.peers[&who]
+                .link
+                .video
+                .try_send((self.me, packet, epoch))
+                .is_err()
+            {
+                self.ui.metrics.skip();
+            }
+        } else {
+            let packet = self
+                .distribution
+                .pack(self.net.ep.secret_key(), &frame, false);
+            for peer in self.peers.values().filter(|p| p.joined) {
+                if peer
+                    .link
+                    .video
+                    .try_send((self.me, packet.clone(), epoch))
+                    .is_err()
+                {
+                    self.ui.metrics.skip();
+                }
+            }
+        }
+    }
+    fn video_in(&mut self, from: Id, source: Id, packet: Frame) {
+        if self.room.sharing != Some(source) || source == self.me {
+            return;
+        }
+        let sender = self.peers[&source].address.id;
+        if !self.distribution.accept(sender, &packet) {
+            return;
+        }
+        if source == from && packet[0] == 1 {
+            for (&other, peer) in &self.peers {
+                if other == source || !peer.joined {
+                    continue;
+                }
+                if peer
+                    .link
+                    .video
+                    .try_send((source, packet.clone(), None))
+                    .is_ok()
+                {
+                    self.distribution.forwarded += packet.len() as u64;
+                } else {
+                    self.ui.metrics.skip();
+                }
+            }
+        }
+        while let Some(frame) = self.distribution.pop() {
+            if media_blocked() || self.ui.media.borrow().locked {
+                continue;
+            }
+            if self.ui.video.try_send((source, frame)).is_err() {
+                self.ui.metrics.skip();
+                self.ui.metrics.video.request_repair(source);
+            }
+        }
+    }
+    fn receive_social(&mut self, who: Id, signal: social::Signal) {
+        // The current serial and Joined were checked before dispatch. Take
+        // the signer from the verified device binding, never from a roster.
+        let peer = self.peers.get_mut(&who).unwrap();
+        if peer.social_in.allow(&signal, std::time::Instant::now())
+            && !self.archive.is_blocked(peer.chat.key, peer.chat.device)
+            && self
+                .ui
+                .events
+                .try_send(Output::Social(peer.chat.key, signal))
+                .is_ok()
+        {
+            crate::wake_background();
+        }
+    }
+
+    fn send_social(&mut self, target: Option<social::Profile>, signal: social::Signal) {
+        if !signal.valid() || (target.is_none() && !matches!(signal, social::Signal::Typing(_))) {
+            return;
+        }
+        let now = std::time::Instant::now();
+        for peer in self.peers.values_mut() {
+            if peer.joined
+                && target.is_none_or(|key| key == peer.chat.key)
+                && peer.social_out.allow(&signal, now)
+                && !self.archive.is_blocked(peer.chat.key, peer.chat.device)
+            {
+                // Optional controls must not disconnect a slow peer. A legacy
+                // client sees only an empty roster and ignores the trailing tag.
+                let _ = peer.link.ctrl.try_send((
+                    Wire::Roster(Vec::new()),
+                    Some(Extension::Social(signal.clone())),
+                ));
+            }
+        }
+    }
+
+    fn input(&mut self, input: Input) {
+        if input.starts_or_carries_media() && (media_blocked() || self.ui.media.borrow().locked) {
+            return;
+        }
+        match input {
+            Input::Social(target, signal) => self.send_social(target, signal),
+            #[cfg(test)]
+            Input::DamageGraph(path) => {
+                self.archive.test_damage(&path).unwrap();
+                self.sync_history();
+            }
+            #[cfg(test)]
+            Input::AgeAttachments => {
+                let ids = self.archive.test_cleanup().unwrap();
+                self.ui.events.try_send(Output::Evicted(ids)).unwrap();
+            }
+            #[cfg(test)]
+            Input::PruneTest(path) => {
+                self.archive.test_compact(&path).unwrap();
+                self.sync_history();
+            }
+            #[cfg(test)]
+            Input::SeedGraph(n) => {
+                self.archive.seed(n);
+                self.sync_history();
+            }
+            Input::Revoke(key) => {
+                if let Err(err) = self.archive.revoke(key) {
+                    self.chat_error(&err.to_string());
+                } else {
+                    self.sync_history();
+                }
+            }
+            Input::Forward(enabled) => {
+                if let Some(h) = self.hub.as_mut() {
+                    h.enable(enabled);
+                }
+            }
+            #[cfg(test)]
+            Input::RouteChanged => self.route_changed(Instant::now()),
+            #[cfg(test)]
+            Input::BlockDirect(who, true) => {
+                self.blocked.insert(who);
+                if self.peers.get(&who).is_some_and(|p| !p.relayed) {
+                    self.lost(who).unwrap();
+                }
+            }
+            #[cfg(test)]
+            Input::BlockDirect(who, false) => {
+                self.blocked.remove(&who);
+            }
+            Input::Rotate(_) => unreachable!("rotation is a session boundary"),
+            Input::Rename(name) => self.rename(name),
+            Input::Avatar(pixels) => self.set_avatar(pixels),
+            Input::Browse(dir) => self.browse(dir, None),
+            Input::Scan(scan) => {
+                let selection = self.archive.select(scan.direction());
+                tokio::task::spawn_blocking(move || scan.complete(selection.read()));
+            }
+            Input::Optimize => {
+                self.archive.optimize();
+                self.sync_history();
+            }
+            Input::Attachment(id) => {
+                if let Some(c) = self.archive.missing_at(id) {
+                    self.browse(archive::Direction::Latest, Some(c));
+                }
+            }
+            Input::Change(change) => {
+                if let Err(err) = self.change(change) {
+                    self.chat_error(&err.to_string());
+                }
+            }
+            Input::Image(text, bytes) => self.post(
+                self.room.members[&self.me].name.clone(),
+                text.trim().to_owned(),
+                &bytes,
+                None,
+            ),
+            Input::Do(Action::Chat(text)) => match self.room.apply(self.me, Action::Chat(text)) {
+                Ok(Event::Message(_, name, text)) => {
+                    self.post(name, text, &[], None);
+                }
+                Err(msg) => self.report(Event::Notice(msg.into())),
+                _ => {}
+            },
+            Input::Do(Action::Call { listening, mic }) => {
+                self.apply(self.me, Action::Call { listening, mic });
+                self.all(Wire::Call(listening, mic));
+            }
+            Input::Do(Action::Share(true)) => self.propose(false),
+            Input::Do(Action::ShareWithSound) => self.propose(true),
+            Input::Do(Action::Share(false)) => {
+                if self.room.sharing == Some(self.me) {
+                    self.all(Wire::Release(self.distribution.stream));
+                    self.apply(self.me, Action::Share(false));
+                }
+                self.cancel("Požadavek na sdílení zrušen.");
+            }
+            Input::Voice(p) if self.room.members[&self.me].mic && p.len() == VOICE_BYTES => {
+                self.ui.mixer.observe(self.me, &p);
+                let tag = voice_tag(self.me, self.voice_seq);
+                self.voice_seq = self.voice_seq.wrapping_add(1);
+                for (&other, peer) in &mut self.peers {
+                    if peer.joined && self.room.members[&other].listening {
+                        peer.link.voice(tag, &p);
+                    }
+                }
+            }
+            Input::Sound(p)
+                if self.room.sharing == Some(self.me)
+                    && self.room.sound
+                    && p.len() == crate::app_sound::BYTES =>
+            {
+                for peer in self.peers.values_mut().filter(|p| p.joined) {
+                    peer.link.voice(self.me, &p);
+                }
+            }
+            Input::Screen(frame) => self.video_out(frame),
+            Input::Fetch => {
+                let connections = self.peers.values().map(|p| p.link.conn.clone()).collect();
+                let events = self.ui.events.clone();
+                tokio::spawn(async move {
+                    let result = crate::updates::fetch_best(connections)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = events.try_send(Output::Update(result));
+                });
+            }
+            #[cfg(test)]
+            Input::Stats(tx) => {
+                let _ = tx.send((self.peers.len(), self.distribution.forwarded));
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) async fn run(
+    name: String,
+    (ticket, joining): (Ticket, bool),
+    hint: Option<EndpointAddr>,
+    ui: Ui,
+    mut cmd: Commands,
+    mut stop: oneshot::Receiver<()>,
+    storage_guard: stdq::Sender<()>,
+) -> Result<()> {
+    let ticket = Arc::new(ticket);
+    let public_network = ticket.direct() && !matches!(ui.fallback, volunteer::Fallback::Off);
+    let tcp = match &ui.fallback {
+        volunteer::Fallback::Tcp(raw) if ticket.direct() => Some(raw.clone()),
+        _ => None,
+    };
+    let fixed = tcp.is_some();
+    let mut seeds = ui.seeds.clone();
+    if public_network && !fixed {
+        seeds.prepare(&ticket, !joining, ui.remember);
+    }
+    let seeded = seeds.initial.validate().is_ok();
+    if let Some(raw) = tcp.as_deref() {
+        ensure!(
+            volunteer::valid_target(raw),
+            "Zkontroluj adresy TCP uzlů v Nastavení → Síť uzlů."
+        );
+    }
+    let mut directory = ui.directory.clone();
+    let (traffic, mut packets) = mpsc::channel(1024);
+    let mut memory_hub = None;
+    if let Route::Relay(url) = &ticket.1 {
+        ensure!(
+            iroh::RelayMode::Default.relay_map().contains(url),
+            "Neznámý relay."
+        );
+    }
+    let mut monitor = autonet::Monitor::start();
+    let mut delay = 1u64;
+    let ep = loop {
+        let binding = async {
+            if ticket.direct() {
+                directory.bind().await
+            } else {
+                Ok(security::endpoint(presets::N0)
+                    .alpns(vec![ALPN.to_vec()])
+                    .bind()
+                    .await?)
+            }
+        };
+        let result = tokio::select! {
+            _=&mut stop => return Ok(()),
+            result=binding => result,
+        };
+        match result {
+            Ok(ep) => break ep,
+            Err(error) if ui.reopening && !fixed && !seeded && reconnect::retry_bind(&error) => {
+                let _ = ui.events.try_send(Output::Volunteer(
+                    "Čekám na síť. Připojení obnovím automaticky…".into(),
+                ));
+                tokio::select! {
+                    _=&mut stop => return Ok(()),
+                    _=monitor.changed() => delay = 1,
+                    _=tokio::time::sleep(Duration::from_secs(delay)) => delay = (delay * 2).min(30),
+                }
+            }
+            Err(error) if !public_network => return Err(error),
+            Err(_) => {
+                let _ = ui.events.try_send(Output::Nat(if fixed || seeded {
+                    "UDP není dostupné · zkouším TCP.".into()
+                } else {
+                    "Chybí první TCP kontakt. Požádej člena o novou pozvánku s TCP uzlem.".into()
+                }));
+                directory = dht::Directory::default();
+                let key = iroh::SecretKey::from_bytes(&rand::random());
+                let (ep, hub) = relay::bind_protocol(key, traffic.clone(), relay::ALPN).await?;
+                memory_hub = Some(hub);
+                ensure!(ep.bound_sockets().is_empty());
+                break ep;
+            }
+        }
+    };
+    let udp = !ep.bound_sockets().is_empty();
+    let (end_mapping, mapping_stop) = oneshot::channel();
+    let mapping = if ticket.direct()
+        && udp
+        && autonet::options().mapping
+        && std::env::var_os("OZVENA_PUBLIC_ADDR").is_none()
+    {
+        Some(tokio::spawn(mapping::run(
+            ep.clone(),
+            ui.metrics.clone(),
+            mapping_stop,
+        )))
+    } else {
+        None
+    };
+    let me = id(ep.id());
+    let mut room = Room::default();
+    room.join(me, name.clone()).map_err(anyhow::Error::msg)?;
+    let (bus, mut rx) = mpsc::channel(256);
+    let (inner, hub) = if let Some(hub) = memory_hub {
+        (Some(ep.clone()), Some(hub))
+    } else if ticket.direct() {
+        let (inner, hub) = relay::bind(&ep, traffic.clone()).await?;
+        (Some(inner), Some(hub))
+    } else {
+        (None, None)
+    };
+    let mut archive = Archive::new(&ticket);
+    if ui.remember {
+        archive
+            .persist(&ticket, ui.events.clone())
+            .context("Nelze načíst identitu nebo archiv. Původní data zůstala zachována.")?;
+    } else {
+        archive.use_profile()?;
+    }
+    #[cfg(test)]
+    if let Some(signer) = &ui.pair_signer {
+        archive.set_test_profile(signer.clone());
+    }
+    if let Some((owner, _)) = ui.pair {
+        ensure!(
+            archive.public() == owner,
+            "Soukromý chat patří jiné identitě."
+        );
+    }
+    room.members.get_mut(&me).unwrap().profile = Some(archive.public());
+    let net = Network {
+        media: ui.media.clone(),
+        fence: archive.graph.fence.clone(),
+        chat_key: archive.credentials()?,
+        inner: inner.clone(),
+        traffic,
+        ep: ep.clone(),
+        ticket: ticket.clone(),
+        name: watch::channel(name).0,
+        directory,
+        tcp,
+        seeds,
+        tcp_routes: Default::default(),
+        bus,
+    };
+    let mut mesh = Mesh {
+        archive,
+        transfers: Default::default(),
+        net,
+        hub,
+
+        #[cfg(test)]
+        blocked: Default::default(),
+        ui,
+        room,
+        me,
+        peers: Default::default(),
+        recovery: Default::default(),
+        dialing: Default::default(),
+        expected: Default::default(),
+        hints: Default::default(),
+        published: None,
+        advert: None,
+        sent_names: None,
+        state_pending: false,
+        rename: None,
+        proposal: None,
+        vote: None,
+        pending: Default::default(),
+        distribution: Default::default(),
+        video_control: Default::default(),
+        voice_seq: 0,
+    };
+    // Publish locally even if every other replica is offline. The room secret
+    // remains the invitation. A public lookup never carries room contents.
+    let persistent = mesh.ui.persistent && ticket.direct();
+    let reopen_legacy = mesh.ui.reopening && !ticket.direct();
+    if persistent && !mesh.ui.require_member {
+        mesh.publish()?;
+        if udp && let Some(addr) = hint {
+            let probe = mesh.net.clone();
+            tokio::spawn(async move {
+                if let Ok(Ok(list)) = timeout(
+                    Duration::from_secs(3),
+                    dht::Directory::verify_contact(&probe.ep, &probe.ticket.0, addr),
+                )
+                .await
+                {
+                    let _ = probe.bus.send(Incoming::Found(list)).await;
+                }
+            });
+        }
+    } else if joining && udp && !reopen_legacy {
+        let probe = mesh.net.clone();
+        let discover = async move {
+            let ep = probe.ep;
+            // The isolated test has all clients on one PC. Suppress the LAN shortcut.
+            #[cfg(test)]
+            if public_network {
+                bail!("Test bez přímé trasy");
+            }
+            if ticket.direct() {
+                if let Some(addr) = hint
+                    && let Ok(Ok(list)) = timeout(
+                        Duration::from_secs(3),
+                        dht::Directory::verify_contact(&ep, &ticket.0, addr),
+                    )
+                    .await
+                {
+                    return Ok(list);
+                }
+                if public_network {
+                    return probe.directory.find(&ep, ticket, true).await;
+                }
+                let mut changes = autonet::Monitor::start();
+                loop {
+                    tokio::select! {
+                        result=probe.directory.find(&ep,ticket.clone(),true)=>return result,
+                        _=changes.changed()=>{
+                            probe.directory.refresh();
+                            ep.network_change().await;
+                        }
+                    }
+                }
+            } else {
+                continuity::discover(&ep, ticket).await
+            }
+        };
+        if public_network {
+            let bus = mesh.net.bus.clone();
+            tokio::spawn(async move {
+                if let Ok(list) = discover.await {
+                    let _ = bus.send(Incoming::Found(list)).await;
+                }
+            });
+        } else {
+            let list = tokio::select! {_=&mut stop=>return Ok(()),list=discover=>list?};
+            mesh.learn(list);
+        }
+    } else if !joining {
+        mesh.publish()?;
+    }
+    let mut video_tick = tokio::time::interval(Duration::from_millis(16));
+    video_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut lookup: Option<tokio::task::JoinHandle<()>> = None;
+    let mut seek = Instant::now() + Duration::from_millis(if cfg!(test) { 600 } else { 0 });
+    let mut last_count = 0;
+    let mut refresh = Instant::now() + Duration::from_secs(4);
+    let mut deadline = Instant::now() + Duration::from_secs(if public_network { 65 } else { 15 });
+    let mut rescan = false;
+    let mut job: Option<tokio::task::JoinHandle<Result<()>>> = None;
+    let mut groups: Option<tokio::task::JoinHandle<Result<()>>> = None;
+    let (available, group_ready) = watch::channel(false);
+    let mut next = Instant::now()
+        + Duration::from_secs(if joining && udp && (fixed || !cfg!(test)) {
+            if fixed || seeded { 5 } else { 10 }
+        } else {
+            0
+        });
+    let mut group_start = next;
+    if public_network && !fixed {
+        next += Duration::from_secs(if cfg!(test) { 5 } else { 16 });
+    }
+    let (connected, active) = watch::channel(BTreeSet::new());
+    let mut resume = None;
+    let mut last_forwarded = 0;
+    let mut last_skips = 0;
+    let mut measured = Instant::now();
+    let mut rotated = false;
+    let mut applied = MediaIntent::default();
+    let mut stale_inputs = 0usize;
+    loop {
+        let desired = *mesh.ui.media.borrow_and_update();
+        if desired != applied {
+            // A lock may have been cleared before this worker ran. Discard
+            // pre-lock media from the bounded FIFO even if a new call starts
+            // immediately. Still process chat and storage work in sequence.
+            if desired.lock_epoch != applied.lock_epoch || desired.locked != applied.locked {
+                stale_inputs = cmd.len();
+            }
+            mesh.apply_media(applied, desired);
+            applied = desired;
+        }
+        tokio::select! {
+            _=&mut stop=>break,
+            Ok(())=mesh.ui.media.changed()=>{},
+            _=monitor.changed()=>{
+                // Preserve authenticated connections, media, room identity and
+                // the archive. Re-evaluate only address-dependent operations.
+                let now = Instant::now();
+                mesh.route_changed(now);
+                if let Some(task) = lookup.take() { task.abort(); }
+                if !fixed && !mesh.peers.values().any(|p|p.volunteer) && let Some(task)=job.take(){task.abort();}
+                rescan = true;
+                seek = now + Duration::from_millis(rand::random_range(300..1100));
+                refresh = now;
+                next = now + Duration::from_secs(3);
+                group_start = now;
+                if mesh.published.is_none() {
+                    deadline = now + Duration::from_secs(if public_network {65} else {36});
+                }
+            }
+            Some(incoming)=ep.accept(), if udp || !mesh.net.ticket.direct()=>{
+                let net=mesh.net.clone();
+                let roster=mesh.published.as_ref().map(|tx|tx.subscribe());
+                let server=mesh.advert.as_ref().map(|a|a.server.clone());
+                tokio::spawn(async move{
+                    let _=timeout(Duration::from_secs(10),async {
+                        let conn=incoming.await?;
+                        if conn.alpn()==gossip::PROTOCOL {
+                            return server.context("Soukromá místnost")?.answer(conn).await;
+                        }
+                        if conn.alpn()==dht::PROTOCOL {
+                            let list=roster.context("Neaktivní místnost")?.borrow().clone();
+                            return continuity::answer(conn,net.ticket.0,list).await;
+                        }
+                        net.handshake(conn,false,false).await
+                    }).await;
+                });
+            }
+            Some(incoming)=async{match &inner{Some(e)=>e.accept().await,None=>std::future::pending().await}}=>{
+                let net=mesh.net.clone();
+                tokio::spawn(async move{
+                    let _=timeout(Duration::from_secs(8),async{
+                        net.handshake(incoming.await?,false,true).await
+                    }).await;
+                });
+            }
+            Some(item)=packets.recv()=>{
+                if let Some(h)=mesh.hub.as_mut(){h.traffic(mesh.me,&mesh.peers,item);}
+            }
+            Some(input)=cmd.recv()=>{
+                let stale = stale_inputs != 0;
+                stale_inputs = stale_inputs.saturating_sub(1);
+                if input.starts_or_carries_media() &&
+                    (stale || applied.locked || mesh.ui.media.borrow().lock_epoch != applied.lock_epoch) {
+                    continue;
+                }
+                match input {
+                    Input::Rotate(request)=>{
+                        ensure!(mesh.ui.remember||cfg!(test),"Nejdřív ulož místnost.");
+                        if let Some(new)=request.transfer {
+                            ensure!(mesh.peers.values().any(|p|p.joined && p.chat.key==new.ed) &&
+                                hybrid::fingerprint(&new.ed)==Some(new.fp),"Nový vlastník již není připojený.");
+                        }
+                        ensure!(!mesh.peers.values().any(|p|p.chat.synchronizing()),"Nejdřív dokonči synchronizaci historie.");
+                        cmd.close();
+                        let (next,seal)=epoch::rotate(&mesh.net.ticket,&mut mesh.archive,request)?;
+                        rotated=true;
+                        if mesh.net.ticket.access().is_some(){
+                            mesh.all(Wire::Retired(Box::new(seal)));
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                        }
+                        let _=mesh.ui.events.try_send(Output::Rotated(next.code()?));
+                        crate::wake_background();
+                        break;
+                    }
+                    other=>mesh.input(other),
+                }
+            },
+            _=video_tick.tick(),if mesh.room.sharing.is_some()=> mesh.video_tick(),
+            Some(data)=rx.recv()=>mesh.incoming(data)?,
+            _=tick.tick()=>{
+                mesh.expire_names();
+                mesh.flush_names();
+                mesh.flush_avatars();
+                if mesh.state_pending || mesh.refresh_security() {mesh.state();}
+                let direct = mesh.net.ticket.direct();
+                mesh.recover_links(Instant::now(), udp || !direct)?;
+                let discover = reopen_legacy || ((persistent || mesh.recovery.interrupted) && mesh.published.is_some());
+                if mesh.peers.len() < last_count && discover {
+                    if let Some(task) = lookup.take() { task.abort(); }
+                    seek = Instant::now() + Duration::from_millis(rand::random_range(0..600));
+                }
+                last_count = mesh.peers.len();
+                if (udp || !direct) && (discover || rescan) && (mesh.ui.pair.is_none() || mesh.peers.is_empty()) && mesh.peers.len()+1<CAPACITY {
+                    let now=Instant::now();
+                    if now>=seek && lookup.as_ref().is_none_or(|t|t.is_finished()) {
+                        rescan=false;
+                        let probe=mesh.net.clone();
+                        let known:Vec<_>=mesh.addresses().into_iter().map(|a|a.id).collect();
+                        let full=mesh.peers.is_empty() || mesh.recovery.missing();
+                        seek=now+Duration::from_secs(if cfg!(test){1}else if full{14+rand::random_range(0..8)}else{60+rand::random_range(0..30)});
+                        lookup=Some(tokio::spawn(async move{
+                            let find = async {
+                                if direct {
+                                    probe.directory.find_other(&probe.ep,probe.ticket.clone(),full,&known).await
+                                } else {
+                                    continuity::discover(&probe.ep,probe.ticket.clone()).await
+                                }
+                            };
+                            if let Ok(Ok(list))=timeout(Duration::from_secs(if cfg!(test){2}else{36}),find).await{
+                                let _=probe.bus.send(Incoming::Found(list)).await;
+                            }
+                        }));
+                    }
+                }
+                mesh.relay_tick()?;
+                mesh.sync_history();
+                mesh.download();
+                if measured.elapsed()>=Duration::from_secs(1){
+                    mesh.sample_links(measured.elapsed(),&mut last_forwarded,&mut last_skips);
+                    measured=Instant::now();
+                }
+                if public_network{
+                    connected.send_replace(mesh.peers.iter().filter(|(_,peer)|peer.volunteer || !peer.quality.ready()).map(|(&id,_)|id).collect());
+                    if groups.as_ref().is_some_and(|g|g.is_finished()){
+                        let _=groups.take().unwrap().await;
+                        available.send_replace(false);
+                        group_start=Instant::now()+Duration::from_secs(5);
+                        let _=mesh.ui.events.try_send(Output::Volunteer("Skupinový přenos se přerušil. Obnovuji spojení…".into()));
+                    }
+                    if groups.is_none() && Instant::now()>=group_start{
+                        groups=Some(tokio::spawn(relay::tcp_run(mesh.net.clone(),mesh.ui.events.clone(),active.clone(),available.clone())));
+                    }
+                    if job.as_ref().is_some_and(|j|j.is_finished()){
+                        let _=job.take().unwrap().await;
+                        next=Instant::now()+Duration::from_secs(if cfg!(test){1}else{5});
+                    }
+                    if !mesh.peers.is_empty() {
+                        if mesh.peers.values().any(|p|p.volunteer){
+                            resume=Some(Instant::now()+Duration::from_secs(35));
+                        }else{
+                            if let Some(task)=job.take(){task.abort();}
+                            resume=None;
+                        }
+                    }else if *group_ready.borrow(){
+                        if let Some(task)=job.take(){task.abort();}
+                    }else if udp && !fixed && job.is_none() && Instant::now()>=next{
+                        let guest=if persistent && mesh.published.is_some() {rand::random::<bool>()}else{joining && (mesh.published.is_none() || resume.is_some_and(|t|t>Instant::now()))};
+                        let events=mesh.ui.events.clone();
+                        let _=events.try_send(Output::Volunteer(if guest{"Hledám připravenou cestu přes dobrovolný uzel…"}else{"Hledám dobrovolný uzel v DHT…"}.into()));
+                        job=Some(tokio::spawn(relay::tunnel(mesh.net.clone(),guest,events)));
+                    }
+                }
+                let mut missing=Vec::new();
+                mesh.hints.retain(|_,(addr,after)| {
+                    if *after>Instant::now(){true}else{missing.push(addr.clone());false}
+                });
+                missing.retain(|a|mesh.peers.values().any(|p|p.neighbors.contains(&id(a.id))));
+                mesh.learn(missing);
+                if !reopen_legacy && mesh.published.is_none() && Instant::now()>deadline{
+                    if fixed{bail!("Připojení se nezdařilo. Zkontroluj stejnou adresu TCP uzlu BitWave 0.44.0 nebo novějšího u obou členů a dostupnost portu.");}
+                    if public_network{bail!("Člen není dosažitelný. Při blokovaném UDP požádej člena o čerstvou pozvánku s funkčním TCP uzlem.");}
+                    bail!("Členy místnosti se nepodařilo kontaktovat. Všichni členové potřebují BitWave 0.40.0 nebo novější se šifrováním obsahu.");
+                }
+                if mesh.proposal.as_ref().is_some_and(|p|p.deadline<Instant::now()){
+                    mesh.cancel("Nepodařilo se potvrdit sdílení u všech členů.");
+                    mesh.grant_next();
+                }
+                if Instant::now()>=refresh && let Some(tx)=&mesh.published{
+                    let list=mesh.addresses();
+                    tx.send_replace(list.clone());
+                    mesh.roster(list);
+                    if mesh.hub.as_ref().is_some_and(|h|h.forwarded!=mesh.room.forwarded_bytes){mesh.state();}
+                    refresh=Instant::now()+Duration::from_secs(4);
+                }
+            }
+        }
+    }
+    // A close can race the last input already accepted by the UI.
+    cmd.close();
+    while let Ok(input) = cmd.try_recv() {
+        if !rotated
+            && mesh.archive.writable()
+            && matches!(
+                input,
+                Input::Do(Action::Chat(_))
+                    | Input::Change(_)
+                    | Input::Image(_, _)
+                    | Input::Avatar(_)
+                    | Input::Revoke(_)
+            )
+        {
+            mesh.input(input);
+        }
+    }
+    if let Some(task) = lookup {
+        task.abort();
+    }
+    if let Some(task) = groups {
+        task.abort();
+    }
+    if let Some(task) = job {
+        task.abort();
+    }
+    if let Some(mut ad) = mesh.advert.take() {
+        ad.withdraw().await;
+    }
+    let _ = end_mapping.send(());
+    if let Some(task) = mapping {
+        let _ = timeout(Duration::from_millis(300), task).await;
+    }
+    drop(mesh.archive);
+    drop(storage_guard);
+    for peer in mesh.peers.values() {
+        peer.link.conn.close(0u32.into(), b"left");
+    }
+    if let Some(inner) = inner
+        && udp
+    {
+        inner.close().await;
+    }
+    ep.close().await;
+    Ok(())
+}
+#[test]
+fn voice_sequence_is_distinct_from_legacy_sender() {
+    for id in [0, 1, 0x80000000, u32::MAX] {
+        assert_eq!(voice_sequence(id, id), None);
+        for n in [0, 1, 844, u16::MAX] {
+            assert_eq!(voice_sequence(id, voice_tag(id, n)), Some(n));
+        }
+    }
+}

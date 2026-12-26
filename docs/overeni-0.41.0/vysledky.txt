@@ -1,0 +1,191 @@
+BitWave 0.41.0 · Windows x64 · release
+cargo fmt --check a Clippy s -D warnings prošly.
+147 běžných testů a 6 samostatně spuštěných testů prošlo. 14 dalších zůstalo vynecháno.
+
+Běžná sada
+test app::alerts::message_excerpt_is_one_short_line ... ok
+test app::alerts::only_other_people_generate_chat_alerts ... ok
+test app::alerts::private_preview_and_quiet_mode_preserve_unread ... ok
+test app::bubbles::bubbles_have_opposite_edges ... ok
+test app::history::tests::history_scroll_loads_once_and_preserves_anchor ... ok
+test app::alerts::settings::settings_survive_replacement_and_partial_config ... ok
+test app::interaction::edit_quality_with_pointer ... ok
+test app::alerts::presence_alerts_track_changes_only ... ok
+test app::interaction::sound_dialog_changes_filters_without_opening_a_mic ... ok
+test app::interaction::viewer_fullscreen_and_share_end ... ok
+test app::media::restored_posts_are_silent_and_room_local ... ok
+test app::interaction::switch_tabs_and_restart ... ok
+test app::portraits::avatar_picker_discards_previous_draft_on_bad_file ... ok
+test app::preferences::tests::source_size_does_not_replace_preferred_height ... ok
+test app::shortcuts::tests::chords_and_duplicates ... ok
+test app::shortcuts::tests::output_toggle_preserves_volume_and_mic ... ok
+test app::shortcuts::tests::scope_and_missing_push_key ... ok
+test audio::playout::multiple_speakers_and_rebuffer ... ok
+test audio::playout::reorder_wrap_loss_and_recovery ... ok
+test audio::tests::activity_requires_sound_and_expires ... ok
+test app::preferences::tests::restart_restores_media_without_opening_streams ... ok
+test audio::tests::clicks_limiting_and_dry_bypass ... ok
+test audio::tests::contention_does_not_silence_prefetched_voice ... ok
+test audio::tests::echo_and_room_reflection ... ok
+test audio::tests::fan_and_local_speech ... ok
+test audio::tests::gain_mute_and_peak_protection ... ok
+test audio::tests::push_to_talk_drops_blocks_immediately_on_release ... ok
+test audio::tests::rate_conversion_and_alias_rejection ... ok
+test audio::tests::settings_round_trip ... ok
+test audio::trial::private_recording_is_bounded_and_replays_received_levels ... ok
+test audio::trial::windows_devices_and_local_playback ... ignored, requires a Windows output device, plays silence, never opens a microphone
+test av1::preview_sizes ... ok
+test emoji::windows_color_and_clusters ... ok
+test live_tests::capture_test_window_and_its_audio ... ignored, run only with the dedicated BitWave synthetic window fixture
+test live_tests::capture_uhd_window ... ignored, requires dedicated BitWave controlled media fixture at 3840x2160
+test metrics::rate_responds_to_congestion_then_recovers ... ok
+test audio::tests::filtered_voice_over_local_call ... ok
+test net::archive::backup::tests::verify_release_restore ... ignored, Uses a separate release executable and disposable application profiles
+test app::interaction::create_join_chat_and_leave_by_clicking ... ok
+test net::archive::dag::groups::inclusion::tests::assurance_reference_tree_all_paths ... ok
+test net::archive::dag::groups::inclusion::tests::inclusion_all_slots_and_dictionary ... ok
+test net::archive::dag::groups::tests::exact_boundaries_and_signed_membership ... ok
+test net::archive::content::tests::large_history_lazy_pages_cold_edits_and_cleanup ... ok
+test net::archive::dag::groups::tests::independent_order_revocation_and_fork ... ok
+test net::archive::dag::groups::tests::interleaved_authors_different_journal_positions ... ok
+test net::archive::dag::groups::tests::migrate_restart_corruption_and_recovery ... ok
+test net::archive::dag::tests::branches_missing_parents_and_revocation ... ok
+test net::archive::dag::tests::migration_preserves_classic_id_and_prevents_unsigned_extension ... ok
+test net::archive::dag::tests::signature_room_replay_and_fork ... ok
+test net::archive::names::tests::avatars_are_room_bound_signed_and_removal_wins ... ok
+test net::archive::names::tests::profile_is_room_bound_replay_safe_and_covers_legacy_authors ... ok
+test net::archive::names::tests::rename_keeps_documents_ids_dag_and_cold_pages ... ok
+test net::archive::reactions::tests::vote_proof_reuses_exact_dag_node_and_checks_target_and_version ... ok
+test net::archive::revisions::legacy_dpapi_record_keeps_ownership_without_edit_rights ... ok
+test net::archive::revisions::offline_merge_survives_restart_and_old_copies ... ok
+test net::archive::backup::tests::encrypted_room_backup_roundtrip ... ok
+test net::archive::segments::prune::assurance::detached_photo_survives_conversion_and_page_refetch ... ok
+test net::archive::segments::prune::assurance::different_journal_orders_converge_before_and_after_pruning ... ok
+test net::archive::segments::prune::assurance::first_mirror_and_locked_primary ... ok
+test net::archive::segments::prune::assurance::measure_full_segment_conversion ... ignored, Timing and file sizes on a synthetic, closed room
+test net::archive::segments::prune::assurance::policy_is_explicit_for_new_and_existing_profiles ... ok
+test net::archive::segments::prune::assurance::disk_pressure_and_interrupted_publication_preserve_history ... ok
+test net::archive::segments::prune::assurance::revoked_device_is_retained_while_active_device_is_converted ... ok
+test net::archive::segments::prune::assurance::two_generations_keep_replies_tombstones_votes_and_every_id ... ok
+test net::archive::segments::prune::tests::interrupted_switch_preserves_replay ... ok
+test net::archive::segments::prune::tests::permanent_messages_reactions_and_reopen ... ok
+test net::archive::segments::prune::assurance::process_exit_and_writer_policy ... ok
+test net::archive::segments::repair::tests::exact_repair_then_full_replay ... ok
+test net::archive::segments::tests::failed_checkpoint_prevents_reuse_and_keeps_committed_history ... ok
+test net::archive::segments::tests::archived_fork_tombstone_revocation_and_offline_branch ... ok
+test net::archive::segments::tests::hybrid_checkpoint_covers_every_byte_and_room ... ok
+test net::archive::segments::tests::interrupted_switch_mirror_and_rollback ... ok
+test net::archive::segments::tests::migrate_v4_posts_and_graph ... ok
+test net::archive::dag::groups::tests::group_spanning_sealed_segment_and_tail ... ok
+test net::archive::segments::tests::signed_100k ... ignored, long signed history stress test
+test net::archive::storage::tests::automatic_worker_checkpoints_before_retirement ... ok
+test net::archive::storage::tests::eviction_keeps_votes_and_receipt_across_restart_and_refetch ... ok
+test net::archive::storage::tests::limits_are_inclusive_and_never_target_local_or_legacy_images ... ok
+test net::archive::segments::tests::missing_corrupt_and_wrong_room_segments_fail_closed ... ok
+test net::archive::storage::tests::one_proof_binds_text_file_and_node_and_links_after_catchup ... ok
+test net::archive::storage::tests::linked_message_survives_segment_rotation ... ok
+test net::archive::tests::closing_writer_flushes_latest_snapshot ... ok
+test net::archive::tests::hybrid_binding_and_history_are_channel_and_scope_bound ... ok
+test net::archive::tests::migrated_author_can_only_revise_own_old_posts ... ok
+test net::archive::tests::missing_tombstone_drops_old_copy_and_concurrent_edits_resolve ... ok
+test net::archive::tests::offline_sync_progress_survives_writer_shutdown ... ok
+test net::archive::tests::pre_upgrade_document_can_be_read_and_revised_but_not_sent_live ... ok
+test net::archive::tests::signatures_scope_and_ownership ... ok
+test net::archive::transfer::tests::archived_classical_slot_requires_trust_even_on_a_signed_page ... ok
+test net::archive::transfer::tests::one_manifest_binds_order_room_witness_and_every_object ... ok
+test net::archive::transfer::tests::transfer_caps_large_pages_and_marks_unavailable_slots ... ok
+test net::content::tests::encrypted_audio_allows_reordering_without_replay ... ok
+test net::content::tests::encrypted_control_and_screen_are_bound_to_session_direction_and_purpose ... ok
+test net::content::tests::encrypted_history_uses_distinct_request_reply_and_stream_keys ... ok
+test net::archive::tests::bounded_and_encrypted ... ok
+test net::continuity::saved_over_relay_only ... ignored, uses the public iroh relay with temporary test identities
+test net::dht::nat_tests::public_stun_only ... ignored, STUN Binding only, no room or DHT write
+test net::content::tests::encrypted_room_rejects_old_protocol_before_profile ... ok
+test net::dht::tests::bep44_to_direct_quic_without_lan_or_relay ... ok
+test net::dht::tests::invitation_preserves_legacy_route ... ok
+test net::dht::tests::protected_and_fresh ... ok
+test net::dht::tests::public_bootstrap_only ... ignored, read-only connectivity check against public Mainline nodes
+test net::distribution::tests::early_key_repairs_small_gap ... ok
+test net::distribution::tests::helpers_share_bytes ... ok
+test net::distribution::tests::reorder_reject_modified_and_stale ... ok
+test net::history::tests::encrypted_roundtrip_and_forget ... ok
+test net::history::tests::migrate_ten_rooms_without_eviction ... ok
+test net::history::tests::previous_index_keeps_auto_nickname_and_new_visits_are_per_room ... ok
+test net::hybrid::tests::both_required_and_substitution_is_rejected ... ok
+test net::hybrid::tests::dpapi_pin_survives_cold_reads_and_fails_closed ... ok
+test net::identity::tests::encrypted_identity_restore_and_collision ... ok
+test net::identity::tests::migrate_old_room_keys_and_keep_public_key ... ok
+test net::identity::tests::v2_to_v3_does_not_replace_an_existing_pair ... ok
+test net::mesh::relay::tests::bounded_packets_do_not_overlap_audio ... ok
+test net::mesh::sync_chat::tests::offers_are_per_connection_and_superseded_by_edits ... ok
+test net::mesh::voice_sequence_is_distinct_from_legacy_sender ... ok
+test net::nearby::tests::public_advert_does_not_contain_invitation ... ok
+test net::security::tests::hybrid_compatible_defaults ... ok
+test net::security::tests::hybrid_reconnect_loopback_timing ... ok
+test net::security::tests::hybrid_required_both_directions ... ok
+test net::volunteer::tests::reject_unknown_pair_and_invalid_sizes ... ok
+test net::archive::segments::tests::former_limit_disk_replay_and_ordered_catchup ... ok
+test net::volunteer::tests::volunteer_rejects_changed_pin_before_pairing ... ok
+test net::volunteer::tls::tests::relay_tls_rejects_classical_before_pairing ... ok
+test network_tests::avatar_replacement_and_removal_converge_during_call ... ok
+test network_tests::detached_gif_reloads_from_another_member ... ok
+test network_tests::discovery_private_saved_lan_and_consent ... ignored, requires permission to use multicast on the Windows loopback interface
+test network_tests::edits_replies_reactions_and_deletion_converge ... ok
+test network_tests::full_mesh_media_and_same_invite ... ok
+test network_tests::hardware_av1_repair_over_mesh ... ignored, AV1 D3D12 encode and decode hardware
+test network_tests::history_page_uses_one_measured_transfer ... ok
+test network_tests::hybrid_status_three_members_and_departure ... ok
+test network_tests::live_nickname_signed_chat_late_join_and_conflict ... ok
+test net::dht::nat_tests::restricted_nat_dht_to_quic ... ok
+test network_tests::live_only_excludes_old_text_edits_and_photos ... ok
+test network_tests::mesh_17k_ordered_catchup ... ignored, large local QUIC catch-up
+test network_tests::nickname_offline_and_simultaneous_claims ... ok
+test network_tests::older_pages_over_mesh_after_scroll ... ok
+test network_tests::merkle_groups_forwarded_after_author_leaves ... ok
+test net::volunteer::tests::volunteer_dht_two_clients_no_direct_link ... ok
+test network_tests::permanent_proofs_across_three_peers ... ok
+test network_tests::permanent_room_cold_start_and_offline_branches ... ok
+test network_tests::repair_from_online_member ... ignored, full segment recovery over local QUIC
+test network_tests::signed_chat_after_author_leaves ... ok
+test network_tests::signed_graph_converges_after_founder_leaves ... ok
+test network_tests::signed_name_reaches_late_reader_after_author_left ... ok
+test network_tests::simultaneous_shares_converge ... ok
+test network_tests::ten_members_all_to_all ... ok
+test network_tests::transfer_signed_update ... ignored, requires OZ_TEST_RELEASE and isolated OZ_TEST_CACHE
+test picture::raster_limits_and_animation ... ok
+test picture::round_avatar_has_fixed_size_and_uses_only_the_first_frame ... ok
+test room::tests::exclusive_share_and_disconnect ... ok
+test room::tests::validate_speech_and_chat ... ok
+test updates::tests::check_signed_release ... ignored, requires a packaged release in OZ_TEST_RELEASE
+test updates::tests::rejects_unsigned_or_older ... ok
+test video::bitrate_changes_quantizer ... ok
+test video::hardware_av1_async_ring ... ignored, AV1 HDR hardware, fill both DX12 rings and cancel outstanding work
+test video::hardware_av1_color_switch ... ignored, AV1 10-bit D3D12 encode and decode hardware
+test video::hardware_av1_large_keyframe_retry ... ignored, AV1 4K high entropy GPU fixture
+test video::hardware_av1_rejects_bad_headers_and_recovers ... ignored, AV1 D3D12 encode and decode hardware
+test video::hardware_av1_with_padding ... ignored, AV1 D3D12 encode and decode hardware
+test video::negotiation::tests::intersect_exact_formats_and_rates ... ok
+test video::pipeline_depth_stays_bounded ... ok
+test video::profiles_and_native_aspect ... ok
+test video::stream_change_flushes_full_inbox ... ok
+test network_tests::relay_blocked_pair_failover_and_recovery ... ok
+test network_tests::relay_requires_a_willing_common_member ... ok
+test result: ok. 147 passed; 0 failed; 20 ignored; 0 measured; 0 filtered out; finished in 81.44s
+
+Velká historie a síť
+test net::archive::segments::prune::assurance::measure_full_segment_conversion ... ok
+test network_tests::mesh_17k_ordered_catchup ... ok
+test network_tests::repair_from_online_member ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 164 filtered out; finished in 75.59s
+4097 nodes / 128 groups, 15697552 -> 2738752 B. Conversion 10.6541788s, reopen 1.2110331s
+
+Obnova s programem z přenosné verze
+test net::archive::backup::tests::verify_release_restore ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 166 filtered out; finished in 4.80s
+Cold profile + restart: 46 records, 50 events, 0 permanent groups
+Cold profile + restart: 46 records, 50 events, 1 permanent groups
+
+Aktualizace z 0.40.0 a přenos P2P
+test network_tests::transfer_signed_update ... ok
+test updates::tests::check_signed_release ... Velopack staged 0.41.0 in isolated test installation
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 165 filtered out; finished in 0.68s

@@ -1,0 +1,790 @@
+use super::*;
+use crate::net::archive::storage::{self, Policy};
+use crate::{
+    audio::{Routing, Settings},
+    video::Quality,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
+use windows_capture::monitor::Monitor;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tab {
+    Voice,
+    Sharing,
+    Notifications,
+    Shortcuts,
+    Network,
+    // Separate modal sharing the desktop focus and dismissal state.
+    Room,
+    Updates,
+    Identity,
+    Storage,
+    Security,
+    Look,
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    pub tab: Option<Tab>,
+    pub editor: personal::Editor,
+    pub look: personal::Look,
+    pub auto_pip: bool,
+    pub auto_listen: bool,
+    pub(super) protection: endpoint_settings::Draft,
+    disk: Option<std::sync::mpsc::Receiver<anyhow::Result<storage::Footprint>>>,
+    measured: Option<storage::Footprint>,
+    measure_failed: bool,
+    storage: Policy,
+    path: Option<PathBuf>,
+    error: Option<String>,
+    dirty: bool,
+    pub native: Option<(u32, u32)>,
+}
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Media {
+    volunteer_fallback: bool,
+    tcp_relay: String,
+    network: crate::net::autonet::Options,
+    storage: Policy,
+    shortcuts: shortcuts::Config,
+    ports: Routing,
+    microphone: u8,
+    volume: u8,
+    filters: Settings,
+    mix: crate::audio::MixSettings,
+    look: personal::Look,
+    auto_pip: bool,
+    auto_listen: bool,
+    quality: Quality,
+}
+impl Default for Media {
+    fn default() -> Self {
+        Self {
+            volunteer_fallback: false,
+            tcp_relay: String::new(),
+            network: Default::default(),
+            storage: Policy::default(),
+            shortcuts: Default::default(),
+            ports: Default::default(),
+            microphone: 100,
+            volume: 100,
+            filters: Default::default(),
+            mix: Default::default(),
+            look: Default::default(),
+            auto_pip: false,
+            auto_listen: false,
+            quality: Default::default(),
+        }
+    }
+}
+impl Media {
+    fn snapshot(app: &BitWave) -> Self {
+        Self {
+            volunteer_fallback: app.nodes.enabled,
+            tcp_relay: app.nodes.tcp.clone(),
+            network: app.nodes.options.clone(),
+            storage: app.preferences.storage,
+            shortcuts: app.keys.config,
+            ports: app.ports.clone(),
+            microphone: app.voice_settings.microphone.load(Ordering::Relaxed),
+            volume: app.voice_settings.volume.load(Ordering::Relaxed),
+            filters: app.voice_settings.get(),
+            mix: app.voice_settings.mix.lock().unwrap().clone(),
+            look: app.preferences.look,
+            auto_pip: app.preferences.auto_pip,
+            auto_listen: app.preferences.auto_listen,
+            quality: app.quality,
+        }
+    }
+    fn restore(self, app: &mut BitWave) {
+        app.nodes.enabled = self.volunteer_fallback;
+        app.nodes.tcp = self.tcp_relay;
+        app.nodes.options = self.network;
+        crate::net::autonet::configure(&app.nodes.options);
+        app.preferences.storage = self.storage.valid();
+        storage::configure(app.preferences.storage);
+        app.keys.config = self.shortcuts.sanitized();
+        app.ports = self.ports;
+        app.voice_settings
+            .microphone
+            .store(self.microphone.min(200), Ordering::Relaxed);
+        app.voice_settings
+            .volume
+            .store(self.volume.min(100), Ordering::Relaxed);
+        app.voice_settings.set(self.filters);
+        let mut mix = self.mix;
+        mix.normalize();
+        *app.voice_settings.mix.lock().unwrap() = mix;
+        app.preferences.look = self.look.resolve(Default::default());
+        app.preferences.auto_pip = self.auto_pip;
+        app.preferences.auto_listen = self.auto_listen;
+        app.quality = if self.quality.validate().is_ok() {
+            self.quality
+        } else {
+            Quality::default()
+        };
+    }
+    fn write(&self, path: &Path) -> anyhow::Result<()> {
+        let dir = path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Chybí složka nastavení."))?;
+        std::fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer_pretty(file.as_file_mut(), self)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
+impl BitWave {
+    pub(super) fn load_media_preferences(&mut self) {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty()) {
+            self.read_media(PathBuf::from(dir).join("OzvenaP2P").join("media.json"));
+        } else {
+            self.preferences.error =
+                Some("Chybí složka LOCALAPPDATA. Změny vydrží jen do ukončení.".into());
+        }
+    }
+    pub(super) fn read_media(&mut self, path: PathBuf) {
+        let data = std::fs::read(&path);
+        self.preferences.path = Some(path);
+        match data {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => self.preferences.error = Some(format!("Nastavení nelze načíst. {e}")),
+            Ok(bytes) => match serde_json::from_slice::<Media>(&bytes) {
+                Ok(media) => media.restore(self),
+                Err(_) => {
+                    self.preferences.error =
+                        Some("Poškozené nastavení zvuku a videa. Používám výchozí hodnoty.".into())
+                }
+            },
+        }
+    }
+    fn flush_media(&mut self) {
+        if !self.preferences.dirty {
+            return;
+        }
+        self.preferences.dirty = false;
+        storage::configure(self.preferences.storage);
+        crate::net::autonet::configure(&self.nodes.options);
+        if let Some(path) = &self.preferences.path {
+            self.preferences.error = Media::snapshot(self)
+                .write(path)
+                .err()
+                .map(|e| format!("Uložení selhalo. {e}"));
+        }
+    }
+    pub(super) fn close_tabs(&mut self) {
+        if self.preferences.tab.take().is_some() {
+            self.preferences.editor = Default::default();
+            self.nodes.monitor = None;
+            self.identity = Default::default();
+            self.access.edit = Default::default();
+            self.cancel_record();
+            self.voice = Default::default();
+            self.effects.preview = false;
+            self.effects.global = false;
+            if let Some(h) = &mut self.find.history {
+                h.ambiences.flush();
+            }
+            self.alerts.stop_preview();
+            self.alerts.flush_alerts();
+            self.flush_media();
+        }
+    }
+    pub(super) fn open_tab(&mut self, tab: Tab) {
+        if self.preferences.tab == Some(tab) {
+            return;
+        }
+        self.close_tabs();
+        self.preferences.tab = Some(tab);
+        match tab {
+            Tab::Identity => self.identity.reload(),
+            Tab::Security => {
+                self.preferences.protection = endpoint_settings::Draft::new(self.endpoint.policy())
+            }
+            Tab::Voice => self.scan_audio(),
+            Tab::Sharing => {
+                self.draft_quality = self.quality;
+                self.scan_room_video();
+            }
+            Tab::Notifications => self.alerts.options(),
+            Tab::Shortcuts | Tab::Network | Tab::Look => (),
+            Tab::Storage => {
+                self.preferences.measured = None;
+                self.preferences.disk = None;
+                self.preferences.measure_failed = false;
+            }
+            Tab::Room => {
+                self.prepare_room();
+                self.scan_room_video();
+            }
+            Tab::Updates => self.refresh_updates(),
+        }
+    }
+    pub(super) fn scan_room_video(&mut self) {
+        self.preferences.native = Monitor::enumerate()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| Some((m.width().ok()?, m.height().ok()?)))
+            .max_by_key(|(_, h)| *h);
+    }
+    pub(super) fn valid_output(w: u32, h: u32) -> bool {
+        (16..=8192).contains(&w) && (1080..=8192).contains(&h) && w * h <= 8192 * 4320
+    }
+
+    fn share_options(&mut self, ui: &mut Ui) {
+        let live = self.sharing.is_some();
+        let native = if let Some(share) = &self.sharing {
+            *share.video.native.lock().unwrap()
+        } else if let Some(g) = &self.gallery {
+            g.native()
+        } else {
+            self.preferences.native
+        };
+        if self.local.quality(self.quality) != self.quality {
+            settings_ui::hint(
+                ui,
+                "Některé volby přebírá video z nastavení místnosti. Tady měníš základ pro všechny místnosti.",
+            );
+        }
+        let valid = settings_ui::card(ui, |ui| {
+            settings_ui::heading(
+                ui,
+                if live {
+                    "Probíhající sdílení"
+                } else {
+                    "Kvalita obrazu"
+                },
+            );
+            Self::quality_ui(ui, &mut self.draft_quality, native)
+        });
+        if let Some((_, h)) = native
+            && h < self.draft_quality.height
+            && h >= 1080
+        {
+            ui.label(
+                RichText::new(format!(
+                    "Uloženo {}p. Tento zdroj umožňuje nejvýše {}p.",
+                    self.draft_quality.height,
+                    h & !1
+                ))
+                .color(SUB),
+            );
+        } else if !live && self.gallery.is_none() && native.is_some() {
+            ui.label(RichText::new("Rozsah určuje nejvyšší připojený monitor. Menší okno omezí jen výsledný obraz.").color(SUB));
+        }
+        if live {
+            if ui
+                .add_enabled(
+                    valid && self.draft_quality != self.quality,
+                    Button::new("Použít změny").fill(FIELD),
+                )
+                .clicked()
+            {
+                if let Some(share) = &self.sharing {
+                    share.configure(self.local.quality(self.draft_quality));
+                }
+                self.quality = self.draft_quality;
+            }
+        } else {
+            self.quality = self.draft_quality;
+        }
+        settings_ui::card(ui, |ui| {
+            settings_ui::switch(
+                ui,
+                &mut self.preferences.auto_pip,
+                "Obraz v obraze při minimalizaci",
+            );
+            settings_ui::hint(
+                ui,
+                "Otevře právě sledovaný přenos nad ostatními okny. Při skrytí do oznamovací oblasti se zavře.",
+            );
+        });
+    }
+
+    fn storage_options(&mut self, ui: &mut Ui) {
+        fn size(bytes: u64) -> String {
+            if bytes < 1024 {
+                format!("{bytes} B")
+            } else if bytes >= storage::GIB {
+                format!("{:.2} GiB", bytes as f64 / storage::GIB as f64)
+            } else if bytes >= 1 << 20 {
+                format!("{:.1} MiB", bytes as f64 / 1048576.)
+            } else {
+                format!("{:.1} KiB", bytes as f64 / 1024.)
+            }
+        }
+        let prefs = &mut self.preferences;
+        let policy = &mut prefs.storage;
+        use settings_ui::{card, heading, hint, switch};
+        card(ui, |ui| {
+            heading(ui, "Přijaté přílohy");
+            switch(ui, &mut policy.automatic, "Automaticky uvolňovat místo");
+            ui.horizontal(|ui| {
+                ui.add_sized([142., 26.], Label::new("Doba uchování"));
+                ui.add(
+                    Slider::new(&mut policy.days, 1..=3650)
+                        .logarithmic(true)
+                        .suffix(" dní"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized([142., 26.], Label::new("Limit na místnost"));
+                ui.add(
+                    Slider::new(&mut policy.gib, 1..=1000)
+                        .logarithmic(true)
+                        .suffix(" GiB"),
+                );
+            });
+            hint(
+                ui,
+                "Úklid odstraní staré přijaté přílohy. Při překročení limitu začne od nejstarších. Tvoje přílohy, zprávy a podpisy zůstanou uložené.",
+            );
+            ui.colored_label(
+                IRIS,
+                "Pro opětovné stažení musí být online někdo s kopií přílohy.",
+            );
+        });
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                heading(ui, "Autorské podpisy");
+                ui.colored_label(ROSE, "Experimentální");
+            });
+            hint(
+                ui,
+                "Při zavření místnosti nahradí BitWave každých 32 podpisů ML-DSA-65 podepsaným kořenem a důkazy. Funkce nemá nezávislý audit.",
+            );
+            ui.colored_label(
+                ROSE,
+                "Odstranění originálů je nevratné. Nejdřív si ulož zálohu místnosti.",
+            );
+            switch(
+                ui,
+                &mut policy.permanent_groups,
+                "Trvale komprimovat podpisy ve všech uložených místnostech",
+            );
+        });
+        if self.session.is_some() {
+            ui.collapsing("Statistiky přenosu historie",|ui|{
+            let t = self.ledger.storage.traffic;
+            if t.batches > 0 {
+                ui.label(format!(
+                    "{} záznamů ve {} dávkách   ·   Ověřená data {}   ·   Průměr {:.1} ms na dávku",
+                    t.objects,
+                    t.batches,
+                    size(t.bytes),
+                    t.elapsed.as_secs_f64() * 1000. / t.batches as f64
+                ));
+                ui.label(RichText::new(format!("Úspora na podpisech odesílatele historie  {}",size(t.avoided))).color(SUB)).on_hover_text("Porovnání s jedním podpisem a veřejným klíčem na každý záznam. Nezahrnuje režii přenosu. Čas zahrnuje stažení a ověření.");
+            } else {
+                ui.label("Zatím nebyla přijata žádná dávka historie.");
+            }
+            });
+        }
+        if self.session.is_none() || !self.ledger.persistent {
+            ui.label("Přehled využití se zobrazí po otevření uložené místnosti.");
+            return;
+        }
+        if let Some(rx) = &prefs.disk {
+            match rx.try_recv() {
+                Ok(Ok(measured)) => {
+                    prefs.measured = Some(measured);
+                    prefs.disk = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ui
+                    .ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100)),
+                _ => {
+                    prefs.measure_failed = true;
+                    prefs.disk = None;
+                }
+            }
+        }
+        let u = &self.ledger.storage;
+        ui.label(RichText::new("Aktuální místnost").size(17.).color(TEXT));
+        ui.label(format!(
+            "Přijaté přílohy  {}   ·   Vlastní  {}   ·   K opětovnému stažení  {}",
+            size(u.received),
+            size(u.owned),
+            u.missing
+        ));
+        ui.horizontal_wrapped(|ui| {
+            if let Some(d) = &prefs.measured {
+                ui.label(format!(
+                    "Soubory celkem {}   ·   Zprávy {}   ·   Segmenty {}   ·   Obnova {}   ·   Kontrolní body {}",
+                    size(d.posts + d.dag + d.checkpoints),
+                    size(d.posts),
+                    size(d.dag-d.recovery),size(d.recovery),
+                    size(d.checkpoints)
+                ));
+            } else if prefs.measure_failed {
+                ui.label("Velikost souborů nelze načíst.");
+            } else {
+                ui.label("Počítám velikost souborů…");
+            }
+            if prefs.disk.is_none()
+                && ((!prefs.measure_failed && prefs.measured.is_none())
+                    || ui.small_button("Přeměřit").clicked())
+            {
+                let room = self.ticket.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                prefs.disk = Some(rx);
+                prefs.measure_failed = false;
+                std::thread::spawn(move || {
+                    let _ = tx.send(storage::Footprint::measure(&room));
+                });
+                ui.ctx().request_repaint();
+            }
+        });
+        if let Some((free, estimate)) = prefs.measured.as_ref().and_then(|d| d.disk) {
+            ui.label(format!(
+                "Volné místo   {}   ·   odhad pro trvalou kompakci   {}",
+                size(free),
+                size(estimate)
+            ));
+            if policy.permanent_groups && free < estimate {
+                ui.colored_label(ROSE, "Kompakce se odloží. Uvolni místo a zvol Přeměřit.");
+            }
+        }
+        if prefs.measured.as_ref().is_some_and(|s| s.postponed) {
+            ui.colored_label(ROSE,"Poslední trvalá kompakce se nedokončila. Zkontroluj místo na disku a přístup k souborům místnosti.");
+        }
+        if let Some((before, after)) = prefs.measured.as_ref().and_then(|d| d.last_compaction) {
+            ui.label(format!("Poslední trvalá kompakce   {} → {}   ·   uvolněno {}",size(before),size(after),size(before.saturating_sub(after))))
+                .on_hover_text("Velikost souborů archivu před a po dokončení kompakce, včetně obnovovacích kopií. Nezahrnuje zálohy .wrroom.");
+        }
+        ui.collapsing("Podrobnosti o podpisech a Merkle DAG",|ui|{
+        ui.label(format!("Podpisy v DAG  {}   ·   ML-DSA-65  {}   ·   Ed25519  {}",size(u.ml_bytes+u.ed_bytes),size(u.ml_bytes),size(u.ed_bytes)))
+            .on_hover_text("Každou událost počítáme jednou. Veřejné klíče, kopie a podpisy kontrolních bodů jsou mimo tento údaj.");
+        ui.label(format!(
+            "Merkle skupiny po 32 událostech   {} ověřeno   ·   {} čeká na podpis",
+            u.groups, u.waiting
+        ));
+        ui.label(format!("Trvale seskupeno   {}   ·   ML-DSA-65 po seskupení   {}   ·   úspora podpisů   {}",u.permanent,size(u.active_ml),size(u.ml_bytes-u.active_ml)))
+            .on_hover_text("Rozdíl vůči individuálním podpisům ML-DSA-65 bez započtení metadat a obnovovacích kopií. Skutečnou velikost souborů zobrazí Přeměřit.");
+        ui.label(format!("Záznamy reakcí s podpisem uzlu DAG  {}",u.vote_proofs))
+            .on_hover_text("Počet nejnovějších podepsaných sad reakcí v uložených zprávách. Zahrnuje i odebrání poslední reakce.");
+        });
+        let fraction = u.received as f32 / (policy.gib as u64 * storage::GIB) as f32;
+        ui.add(
+            eframe::egui::ProgressBar::new(fraction.min(1.))
+                .fill(MINT)
+                .desired_height(6.),
+        );
+        ui.label(
+            RichText::new(format!(
+                "Zprávy včetně příloh před kompakcí  {}   ·   Události v DAG  {}",
+                size(u.bodies),
+                self.ledger.events
+            ))
+            .color(SUB),
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !u.cleaning && !self.ledger.failed && self.ledger.repairing.is_none(),
+                    Button::new("Optimalizovat podle limitů"),
+                )
+                .clicked()
+            {
+                storage::configure(*policy);
+                if let Some(s) = &self.session
+                    && s.tx.try_send(Input::Optimize).is_err()
+                {
+                    prefs.error = Some("Úklid se nepodařilo spustit.".into());
+                }
+            }
+            if u.cleaning {
+                ui.label("Probíhá úklid…");
+            } else if u.runs > 0 {
+                ui.label(format!(
+                    "Uvolněné přílohy při poslední kontrole  {}",
+                    size(u.released)
+                ));
+            }
+        });
+    }
+    pub(super) fn settings_window(&mut self, ctx: &Context) {
+        let Some(mut tab) = self.preferences.tab else {
+            return;
+        };
+        let room = tab == Tab::Room;
+        if room
+            && self.preferences.editor.detached.is_none()
+            && !self
+                .me
+                .is_some_and(|id| self.room.members.contains_key(&id))
+        {
+            self.close_tabs();
+            return;
+        }
+        let before = (!room).then(|| Media::snapshot(self));
+        let id = if room {
+            Id::new((
+                "room-settings",
+                self.tab_id,
+                self.preferences
+                    .editor
+                    .detached
+                    .as_ref()
+                    .map(|(key, _)| *key),
+            ))
+        } else {
+            Id::new("settings")
+        };
+        let mut close = false;
+        let modal = Modal::new(id)
+            .frame(
+                Frame::new()
+                    .fill(PANEL)
+                    .corner_radius(16)
+                    .stroke(Stroke::new(1_f32, BORDER)),
+            )
+            .show(ctx, |ui| {
+                let (body, footer, dismissed) = if room {
+                    let editor = &mut self.preferences.editor;
+                    let title = editor
+                        .detached
+                        .as_ref()
+                        .map_or(self.find.title.as_str(), |(_, name)| name);
+                    let (mut body, footer, close) = settings_ui::room_shell(ui, title);
+                    let mut nav =
+                        ui.new_child(UiBuilder::new().max_rect(body.with_max_y(body.top() + 36.)));
+                    editor.tabs(&mut nav);
+                    body.min.y += 46.;
+                    (body, footer, close)
+                } else {
+                    settings_ui::app_shell(ui, &mut tab)
+                };
+                close = dismissed;
+                self.open_tab(tab);
+                let mut page = ui.new_child(UiBuilder::new().max_rect(body).id_salt((
+                    "settings",
+                    tab as u8,
+                    self.preferences.editor.section as u8,
+                )));
+                if self.alerts.prefs.reduced_motion {
+                    page.style_mut().animation_time = 0.;
+                }
+                ScrollArea::vertical()
+                    .id_salt("content")
+                    .max_height(body.height())
+                    .auto_shrink([false, false])
+                    .show(&mut page, |ui| {
+                        ui.set_width(body.width() - 10.);
+                        match tab {
+                            Tab::Identity => self.identity_ui(ui),
+                            Tab::Security => self.endpoint_options(ui),
+                            Tab::Storage => self.storage_options(ui),
+                            Tab::Voice => self.with_owner(|a| a.voice_options(ui)),
+                            Tab::Sharing => self.with_owner(|a| a.share_options(ui)),
+                            Tab::Notifications => self.notification_options(ui),
+                            Tab::Shortcuts => self.with_owner(|a| a.shortcuts_ui(ui)),
+                            Tab::Network => self.node_options(ui),
+                            Tab::Room => self.personal_options(ui),
+                            Tab::Look => personal::defaults(ui, &mut self.preferences.look),
+                            Tab::Updates => self.updates_ui(ui),
+                        }
+                    });
+                let mut footer_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(footer)
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                footer_ui.scope(|ui| {
+                    if room {
+                        if let Some(error) = &self.preferences.editor.error {
+                            ui.add_sized(
+                                [footer.width() - 285., 32.],
+                                Label::new(RichText::new(error).color(ROSE)).truncate(),
+                            )
+                            .on_hover_text(error);
+                        } else {
+                            settings_ui::hint(
+                                ui,
+                                if self.preferences.editor.detached.is_some() {
+                                    "Osobní volby · bez připojení"
+                                } else if self.find.ephemeral {
+                                    "Jen pro tuto návštěvu"
+                                } else {
+                                    "Změny potvrď tlačítkem Uložit."
+                                },
+                            );
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            self.room_actions(ui)
+                        });
+                        return;
+                    }
+                    if tab == Tab::Security {
+                        close |= self.endpoint_actions(ui);
+                        return;
+                    }
+                    if let Some(e) = &self.preferences.error {
+                        ui.add_sized(
+                            [footer.width() - 275., 32.],
+                            Label::new(RichText::new(e).color(ROSE)).truncate(),
+                        )
+                        .on_hover_text(e);
+                        if self.preferences.path.is_some() && ui.button("Uložit znovu").clicked() {
+                            self.preferences.dirty = true;
+                        }
+                    } else {
+                        let hint = match tab {
+                            Tab::Identity => "Soukromé klíče chrání Windows.",
+                            Tab::Network => "Síťové volby se ukládají automaticky.",
+                            Tab::Updates => "BitWave pro Windows 11",
+                            Tab::Sharing if self.sharing.is_some() => {
+                                "Změny potvrď tlačítkem Použít změny."
+                            }
+                            _ => "Změny se ukládají automaticky.",
+                        };
+                        settings_ui::hint(ui, hint);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close |= ui
+                            .add_sized(
+                                [144., 36.],
+                                Button::new(
+                                    RichText::new(if self.confirm {
+                                        "Zpět k výběru"
+                                    } else {
+                                        "Hotovo"
+                                    })
+                                    .color(INK)
+                                    .size(15.),
+                                )
+                                .fill(MINT)
+                                .corner_radius(9),
+                            )
+                            .clicked();
+                    });
+                });
+            });
+        if let Some(before) = before {
+            self.preferences.dirty |= before != Media::snapshot(self);
+            if !ctx.input(|i| i.pointer.primary_down()) {
+                self.flush_media();
+            }
+        }
+        if close || modal.should_close() {
+            self.close_tabs();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{audio::Noise, video::Color};
+    #[test]
+    fn restart_restores_media_without_opening_streams() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("prefs/media.json");
+        let mut first = BitWave::default();
+        first.read_media(path.clone());
+        first.preferences.look.compact = true;
+        first.preferences.auto_pip = true;
+        first.ports = serde_json::from_str(
+            r#"{"mic":{"id":"input-7","label":"USB"},"speaker":{"id":"output-3","label":"USB"}}"#,
+        )?;
+        first.keys.config.codes[0] = 0x241;
+        first.nodes.enabled = true;
+        first.nodes.tcp = "tcp.example.org:42541,second.example.org".into();
+        first.nodes.options.mapping = true;
+        first.nodes.options.bootstrap = "192.168.1.3:42542".into();
+        first.nodes.options.stun = "stun.example.org:3478".into();
+        first.keys.config.ptt = true;
+        first.voice_settings.volume.store(42, Ordering::Relaxed);
+        first
+            .voice_settings
+            .microphone
+            .store(137, Ordering::Relaxed);
+        first.voice_settings.set(Settings {
+            echo: false,
+            peaks: true,
+            noise: Noise::Neural,
+        });
+        let custom = crate::audio::Placement {
+            volume: 63,
+            pan: -72,
+            distance: 32,
+        };
+        {
+            let mut mix = first.voice_settings.mix.lock().unwrap();
+            mix.automatic = false;
+            mix.spatial = true;
+            mix.set(&[9; 32], custom);
+        }
+        first.quality = Quality {
+            height: 2160,
+            fps: 60,
+            kbps: 45000,
+            color: Color::Hdr10,
+            adaptive: false,
+        };
+        first.preferences.storage = Policy {
+            automatic: true,
+            days: 60,
+            gib: 12,
+            permanent_groups: true,
+        };
+        first.preferences.tab = Some(Tab::Voice);
+        first.preferences.dirty = true;
+        first.close_tabs();
+        assert!(first.preferences.error.is_none());
+        let expected = Media::snapshot(&first);
+        drop(first);
+        let mut second = BitWave::default();
+        second.read_media(path.clone());
+        assert_eq!(Media::snapshot(&second), expected);
+        assert!(second.call.is_none() && second.sharing.is_none() && second.session.is_none());
+        assert_eq!(
+            second.voice_settings.mix.lock().unwrap().get(&[9; 32]),
+            custom
+        );
+        assert_eq!(second.voice_settings.get().noise, Noise::Neural);
+        second.reset(String::new());
+        assert_eq!(Media::snapshot(&second), expected);
+        std::fs::write(
+            &path,
+            br#"{"volume":255,"microphone":250,"quality":{"height":1079,"fps":0}}"#,
+        )?;
+        second.read_media(path.clone());
+        assert_eq!(second.voice_settings.volume.load(Ordering::Relaxed), 100);
+        assert_eq!(
+            second.voice_settings.microphone.load(Ordering::Relaxed),
+            200
+        );
+        assert_eq!(second.quality, Quality::default());
+        assert_eq!(
+            *second.voice_settings.mix.lock().unwrap(),
+            crate::audio::MixSettings::default()
+        );
+        assert!(!second.nodes.enabled);
+        std::fs::write(&path, b"{bad")?;
+        second.read_media(path);
+        assert!(second.preferences.error.is_some());
+        Ok(())
+    }
+    #[test]
+    fn source_size_does_not_replace_preferred_height() {
+        let ctx = Context::default();
+        let mut q = Quality {
+            height: 2160,
+            ..Default::default()
+        };
+        let _ = ctx.run(Default::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                assert!(BitWave::quality_ui(ui, &mut q, Some((1920, 1080))));
+            });
+        });
+        assert_eq!(q.height, 2160);
+    }
+}
