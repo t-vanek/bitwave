@@ -1,0 +1,15 @@
+/target/
+/.serena/
+*.pdb
+*.exe
+*.dpapi
+*.bwupdate
+*.ozupdate
+/Releases/
+/.tools/
+/web/.openai/
+*.pfx
+*.p12
+*.key
+.env
+.env.local
