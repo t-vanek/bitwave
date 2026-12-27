@@ -20,6 +20,7 @@ pub(super) struct Window {
     anchor: Option<(Hash, f32)>,
     visible: Option<(Hash, f32)>,
     previous: f32,
+    width: f32,
     error: String,
     latest: bool,
 }
@@ -162,6 +163,18 @@ pub(super) fn show(
     let last = lines.iter().rev().find_map(cursor);
     let mut shift = None;
     let mut visible: Option<(Hash, f32)> = None;
+    // Reflow can move the first visible message by many rows when the roster
+    // opens. Preserve its position unless we are following the latest message.
+    if me.is_some()
+        && window.width != width
+        && !media.at_end
+        && !jump
+        && media.seek.is_none()
+        && media.jump.is_none()
+    {
+        window.anchor = window.anchor.or(window.visible);
+    }
+    window.width = width;
     let anchor = window.anchor.take();
     let latest = std::mem::take(&mut window.latest);
     let mut jump = jump || latest;

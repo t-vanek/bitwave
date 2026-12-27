@@ -528,8 +528,7 @@ impl BitWave {
         }
     }
 
-    pub(super) fn room_settings(&mut self, ui: &mut Ui) {
-        let area = rect(138., 18., 110., 36.);
+    pub(super) fn room_settings(&mut self, ui: &mut Ui, area: Rect) {
         if button(
             ui,
             area,

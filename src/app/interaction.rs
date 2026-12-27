@@ -17,6 +17,7 @@ fn render(ctx: &Context, app: &mut BitWave, events: Vec<E>) -> FullOutput {
             if let Some(me) = app.me
                 && app.room.members.contains_key(&me)
             {
+                let r = app.room_bar(ui, r);
                 app.room_ui(ui, r, me);
             } else {
                 app.lobby(ui, r);
@@ -25,6 +26,14 @@ fn render(ctx: &Context, app: &mut BitWave, events: Vec<E>) -> FullOutput {
         app.room_dialogs(ctx);
         app.settings_window(ctx);
     })
+}
+
+fn header() -> room_layout::Header {
+    let layout = room_layout::RoomLayout::new(rect(0., 0., 1040., 628.), false);
+    room_layout::Header::new(layout.main, false)
+}
+fn click_control(ctx: &Context, app: &mut BitWave, area: Rect) {
+    click(ctx, app, area.center().x, area.center().y);
 }
 
 fn click_label(ctx: &Context, app: &mut BitWave, label: &str) {
@@ -133,11 +142,17 @@ fn create_join_chat_and_leave_by_clicking() {
     until(&a, &mut host, |h| !h.room.members.is_empty());
     assert_eq!(host.room.hybrid_links(host.me.unwrap()), (0, 0));
     assert_eq!(host.find.title, "Herní večery");
-    click(&a, &mut host, 392., 50.);
+    let out = render(&a, &mut host, vec![]);
+    assert!(has_label(&out, "Soukromá"));
+    click_label(&a, &mut host, "Soukromá");
+    assert_eq!(host.preferences.tab, Some(Tab::Room));
+    host.close_tabs();
+    paint(&a, &mut host, vec![]);
+    click_control(&a, &mut host, header().security);
     assert!(matches!(host.preferences.tab, Some(Tab::Room)));
     host.close_tabs();
     paint(&a, &mut host, vec![]);
-    click(&a, &mut host, 916., 38.);
+    click_control(&a, &mut host, header().invite);
     assert!(host.copied.is_some());
 
     paint(&b, &mut guest, vec![]);
@@ -152,9 +167,9 @@ fn create_join_chat_and_leave_by_clicking() {
     click(&b, &mut guest, 740., 504.);
     until(&b, &mut guest, |g| g.room.members.len() == 2);
     assert_eq!(guest.room.hybrid_links(guest.me.unwrap()), (1, 1));
-    click(&b, &mut guest, 600., 631.);
+    click(&b, &mut guest, 450., 580.);
     paint(&b, &mut guest, vec![E::Text("Zkouška spojení".into())]);
-    click(&b, &mut guest, 990., 632.);
+    click(&b, &mut guest, 748., 580.);
     until(&a, &mut host, |h| {
         h.chat.iter().any(|m| m.body == "Zkouška spojení")
     });
@@ -168,7 +183,7 @@ fn create_join_chat_and_leave_by_clicking() {
         .unwrap()
         .details
         .id;
-    click(&a, &mut host, 597., 36.);
+    click_control(&a, &mut host, header().search);
     assert!(host.media.search.open);
     paint(&a, &mut host, vec![]);
     paint(&a, &mut host, vec![E::Text("SPOJENÍ".into())]);
@@ -226,16 +241,16 @@ fn create_join_chat_and_leave_by_clicking() {
         host.chat.iter().any(|m| m.body == "Zkouška spojení"
             && m.author.as_ref().is_some_and(|(_, n)| n == "Eliška"))
     );
-    click(&b, &mut guest, 934., 632.);
+    click(&b, &mut guest, 692., 580.);
     paint(&b, &mut guest, vec![]);
     click(&b, &mut guest, 351., 269.);
     assert_eq!(guest.draft, "😀");
     paint(&b, &mut guest, vec![]);
     paint(&b, &mut guest, vec![]);
-    click(&b, &mut guest, 990., 632.);
+    click(&b, &mut guest, 748., 580.);
     assert!(guest.draft.is_empty());
     until(&a, &mut host, |h| h.chat.iter().any(|m| m.body == "😀"));
-    click(&b, &mut guest, 128., 560.);
+    click(&b, &mut guest, 32., 486.);
     assert!(guest.confirm && guest.sharing.is_none() && guest.gallery.is_some());
     assert!(host.room.sharing.is_none());
     paint(
@@ -252,10 +267,10 @@ fn create_join_chat_and_leave_by_clicking() {
     assert!(!guest.confirm && guest.gallery.is_none());
     paint(&b, &mut guest, vec![]);
     assert_eq!(host.ticket, guest.ticket);
-    click(&b, &mut guest, 916., 38.);
+    click_control(&b, &mut guest, header().invite);
     assert!(guest.copied.is_some());
     assert!(guest.endpoint.clipboard.is_some());
-    click(&a, &mut host, 128., 641.);
+    click(&a, &mut host, 32., 596.);
     assert!(host.session.is_none());
     until(&b, &mut guest, |g| {
         g.room.members.len() == 1 && g.room.members.contains_key(&g.me.unwrap())
@@ -268,7 +283,7 @@ fn create_join_chat_and_leave_by_clicking() {
     click(&a, &mut host, 810., 397.);
     until(&a, &mut host, |h| h.room.members.len() == 2);
     assert_eq!(host.ticket, guest.ticket);
-    click(&a, &mut host, 128., 641.);
+    click(&a, &mut host, 32., 596.);
     paint(&a, &mut host, vec![]);
     click(&a, &mut host, 911., 397.);
     assert_eq!(host.find.saved().entries.len(), 1);
@@ -280,9 +295,100 @@ fn create_join_chat_and_leave_by_clicking() {
     paint(&a, &mut host, vec![]);
     click(&a, &mut host, 448., 377.);
     assert!(host.find.saved().entries.is_empty());
-    click(&b, &mut guest, 128., 641.);
+    click(&b, &mut guest, 32., 596.);
     assert!(guest.session.is_none());
 }
+#[test]
+fn roster_tracks_members_and_keeps_composer_focus() {
+    let ctx = Context::default();
+    let mut app = BitWave {
+        me: Some(1),
+        ..Default::default()
+    };
+    app.find.ephemeral = true;
+    app.room.join(1, "Eva".into()).unwrap();
+    app.room.join(2, "Ilona".into()).unwrap();
+    app.room.members.get_mut(&2).unwrap().listening = true;
+    let out = render(&ctx, &mut app, vec![]);
+    for label in ["Členové", "2 / 10", "Eva  ·  Ty", "Ilona", "Ztlumeno"] {
+        assert!(has_label(&out, label), "Missing {label}");
+    }
+    click(&ctx, &mut app, 350., 632.);
+    paint(&ctx, &mut app, vec![E::Text("Rozepsáno".into())]);
+    click_control(&ctx, &mut app, header().toggle);
+    assert!(app.hub.members_hidden);
+    let out = render(&ctx, &mut app, vec![E::Text("!".into())]);
+    assert_eq!(app.draft, "Rozepsáno!");
+    assert!(!has_label(&out, "Členové") && !has_label(&out, "Ilona"));
+    app.room.leave(2);
+    let wide = room_layout::RoomLayout::new(rect(0., 0., 1040., 680.), true);
+    click_control(
+        &ctx,
+        &mut app,
+        room_layout::Header::new(wide.main, false).toggle,
+    );
+    let out = render(&ctx, &mut app, vec![]);
+    assert!(has_label(&out, "1 / 10") && !has_label(&out, "Ilona"));
+    click(&ctx, &mut app, 1012., 36.);
+    assert!(app.hub.members_hidden);
+    assert_eq!(app.draft, "Rozepsáno!");
+    assert!(app.room.members.contains_key(&1));
+}
+
+#[test]
+fn full_roster_fits_beside_shared_video_with_audio() {
+    let ctx = Context::default();
+    let mut app = BitWave {
+        me: Some(1),
+        ..Default::default()
+    };
+    app.find.ephemeral = true;
+    app.find.title = "Dlouhý název pro zkoušku".into();
+    for id in 1..=10 {
+        app.room.join(id, format!("Člen číslo {id}")).unwrap();
+    }
+    app.room.sharing = Some(2);
+    app.room.sound = true;
+    app.alerts.unread = 999;
+    for (width, height) in [(860., 590.), (1040., 680.), (1440., 900.)] {
+        let screen = rect(0., 0., width, height);
+        let area = screen.with_max_y(height - 52.);
+        let layout = room_layout::RoomLayout::new(area, false);
+        let out = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    app.room_ui(ui, area, 1);
+                });
+            },
+        );
+        let fits = |label: &str, area: Rect| {
+            out.shapes.iter().any(|entry| {
+                if let Shape::Text(t) = &entry.shape
+                    && t.galley.text() == label
+                {
+                    let bounds = Rect::from_min_size(t.pos, t.galley.size());
+                    return area
+                        .intersect(entry.clip_rect)
+                        .expand(1.)
+                        .contains_rect(bounds);
+                }
+                false
+            })
+        };
+        let panel = layout.members.unwrap();
+        for label in ["Členové", "10 / 10", "Sdílí obrazovku", "Člen číslo 10"] {
+            assert!(fits(label, panel), "{width} · {label}");
+        }
+        for label in ["Celá obrazovka", "Zapnout zvuk"] {
+            assert!(fits(label, layout.main), "{width} · {label}");
+        }
+    }
+}
+
 #[test]
 fn viewer_fullscreen_and_share_end() {
     let ctx = Context::default();
@@ -295,7 +401,7 @@ fn viewer_fullscreen_and_share_end() {
     app.room.sharing = Some(2);
     app.texture = Some(crate::av1::Texture::stub());
     paint(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, 890., 105.);
+    click(&ctx, &mut app, 654., 105.);
     assert!(app.view.fullscreen);
     let mut next = app.room.clone();
     next.sharing = None;
@@ -312,7 +418,7 @@ fn sound_dialog_changes_filters_without_opening_a_mic() {
     };
     app.room.join(1, "Eva".into()).unwrap();
     paint(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, 208., 462.);
+    click(&ctx, &mut app, 32., 442.);
     assert_eq!(app.preferences.tab, Some(Tab::Voice));
     for _ in 0..4 {
         paint(&ctx, &mut app, vec![]);
@@ -383,7 +489,7 @@ fn switch_tabs_and_restart() -> anyhow::Result<()> {
     app.read_media(path.clone());
     app.room.join(1, "Eva".into()).unwrap();
     paint(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, 740., 36.);
+    click_control(&ctx, &mut app, header().settings);
     assert_eq!(app.preferences.tab, Some(Tab::Voice));
     for _ in 0..4 {
         paint(&ctx, &mut app, vec![]);
@@ -439,7 +545,7 @@ fn room_settings_have_their_own_window_and_actions() {
     app.find.title = "Deskové hry".into();
     app.find.ephemeral = true;
     paint(&ctx, &mut app, vec![]);
-    click_label(&ctx, &mut app, "Soukromá");
+    click_control(&ctx, &mut app, header().gear);
     assert_eq!(app.preferences.tab, Some(Tab::Room));
     for _ in 0..3 {
         paint(&ctx, &mut app, vec![]);
@@ -468,7 +574,7 @@ fn room_settings_have_their_own_window_and_actions() {
     click_label(&ctx, &mut app, "Uložit");
     assert!(app.preferences.tab.is_none());
     paint(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, 740., 36.);
+    click_control(&ctx, &mut app, header().settings);
     for _ in 0..3 {
         paint(&ctx, &mut app, vec![]);
     }
@@ -584,7 +690,7 @@ fn compact_lobby_and_chat_keep_controls_accessible() {
                 CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                     let r = ui.max_rect();
                     if let Some(me) = app.me {
-                        app.room_ui(ui, r, me);
+                        app.room_ui(ui, r.with_max_y(r.bottom() - 52.), me);
                     } else {
                         app.lobby(ui, r);
                     }
@@ -623,7 +729,9 @@ fn compact_lobby_and_chat_keep_controls_accessible() {
     for n in 1..=10 {
         app.room.join(n, format!("Člen číslo {n}")).unwrap();
     }
-    activate(&mut app, pos2(618., 35.));
+    let layout = room_layout::RoomLayout::new(rect(0., 0., 860., 538.), false);
+    let controls = room_layout::Header::new(layout.main, false);
+    activate(&mut app, controls.settings.center());
     assert_eq!(app.preferences.tab, Some(Tab::Voice));
     app.close_tabs();
 }
@@ -788,7 +896,7 @@ fn personal_editor_gear_and_each_section_fit_and_reset() {
     a.find.ephemeral = true;
     a.find.title = "Deskové hry".into();
     paint(&ctx, &mut a, vec![]);
-    click(&ctx, &mut a, 548., 21.);
+    click_control(&ctx, &mut a, header().gear);
     assert_eq!(a.preferences.tab, Some(Tab::Room));
     for _ in 0..3 {
         paint(&ctx, &mut a, vec![]);

@@ -736,64 +736,87 @@ impl BitWave {
             self.open_tab(Tab::Network);
         }
     }
-    pub(super) fn pinned_strip(&mut self, ui: &mut Ui, x: f32, w: f32) -> f32 {
-        if self.find.ephemeral
-            || !self
-                .find
-                .saved()
-                .entries
-                .iter()
-                .any(|e| e.pinned && e.code != self.ticket)
-        {
-            return 0.;
+    pub(super) fn pinned_strip(&mut self, ui: &mut Ui, area: Rect) {
+        if self.find.ephemeral || area.height() < 1. {
+            return;
         }
-        let mut list = ui.new_child(UiBuilder::new().max_rect(rect(x, 89., w, 45.)));
+        let mut list = ui.new_child(UiBuilder::new().max_rect(area));
+        list.set_clip_rect(area.intersect(ui.clip_rect()));
         let mut switch = None;
         let mut settings = None;
-        ScrollArea::horizontal()
+        ScrollArea::vertical()
             .id_salt("pinned")
+            .auto_shrink([false, false])
             .show(&mut list, |ui| {
-                ui.horizontal(|ui| {
-                    let saved = self.find.saved();
-                    for e in saved.entries.iter().filter(|e| e.pinned) {
-                        let selected = e.code == self.ticket;
-                        let count = e.tag().map_or(0, |t| saved.reads.count(t));
-                        let mut label = badge(e);
-                        if count > 0 {
-                            label.push_str(&format!(
-                                "  ·  {}",
-                                if count > 999 {
-                                    "999+".to_owned()
-                                } else {
-                                    count.to_string()
-                                }
-                            ));
-                        }
-                        let response = ui
-                            .add_sized(
-                                [if count > 0 { 76. } else { 40. }, 35.],
-                                Button::new(RichText::new(label).color(if selected || count > 0 {
-                                    MINT
-                                } else {
-                                    TEXT
-                                }))
-                                .fill(if selected { SELECTED } else { FIELD })
-                                .corner_radius(12),
-                            )
-                            .on_hover_text(if count > 0 {
-                                format!("{} · Nepřečtené zprávy · {count}", e.title)
-                            } else {
-                                e.title.clone()
-                            });
-                        let (gear, _) = ui.allocate_exact_size(vec2(26., 34.), Sense::hover());
-                        if personal::gear(ui, gear, &e.code, &e.title) {
-                            settings = Some(e.clone());
-                        }
-                        if response.clicked() && !selected {
-                            switch = Some(e.clone());
-                        }
+                let saved = self.find.saved();
+                ui.spacing_mut().item_spacing.y = 8.;
+                for e in saved.entries.iter().filter(|e| e.pinned) {
+                    let selected = e.code == self.ticket;
+                    let count = e.tag().map_or(0, |t| saved.reads.count(t));
+                    let size = vec2(ui.available_width(), if count > 0 { 58. } else { 40. });
+                    let (tile, _) = ui.allocate_exact_size(size, Sense::hover());
+                    if !ui.is_rect_visible(tile) {
+                        continue;
                     }
-                });
+                    let gear = tile
+                        .with_min_x(tile.right() - 22.)
+                        .with_max_y(tile.top() + 40.);
+                    let hit = ui
+                        .interact(
+                            tile.with_max_x(gear.left()),
+                            ui.id().with(("pin", &e.code)),
+                            Sense::click(),
+                        )
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(if count > 0 {
+                            format!("{} · Nepřečtené zprávy · {count}", e.title)
+                        } else {
+                            e.title.clone()
+                        });
+                    hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &e.title));
+                    let bg = if selected {
+                        SELECTED
+                    } else if hit.hovered() {
+                        ACTION
+                    } else {
+                        FIELD
+                    };
+                    panel(
+                        ui.painter(),
+                        tile,
+                        10,
+                        bg,
+                        if hit.has_focus() { IRIS } else { bg },
+                    );
+                    let label = badge(e);
+                    center(
+                        ui.painter(),
+                        hit.rect.with_max_y(gear.bottom()).center(),
+                        &label,
+                        if label.chars().count() > 2 { 11. } else { 15. },
+                        if selected || count > 0 { MINT } else { TEXT },
+                    );
+                    if count > 0 {
+                        let label = if count > 999 {
+                            "999+".to_owned()
+                        } else {
+                            count.to_string()
+                        };
+                        center(
+                            ui.painter(),
+                            pos2(tile.center().x, tile.bottom() - 12.),
+                            &label,
+                            12.,
+                            MINT,
+                        );
+                    }
+                    if personal::gear(ui, gear, &e.code, &e.title) {
+                        settings = Some(e.clone());
+                    }
+                    if hit.clicked() && !selected {
+                        switch = Some(e.clone());
+                    }
+                }
             });
         if let Some(e) = settings {
             self.edit_saved(&e);
@@ -801,7 +824,6 @@ impl BitWave {
         if let Some(e) = switch {
             self.find.rooms.next = Some(e);
         }
-        44.
     }
     pub(super) fn room_dialogs(&mut self, ctx: &Context) {
         if let Some(mut editor) = self.find.rooms.folders.take() {

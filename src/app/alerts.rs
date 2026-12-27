@@ -281,7 +281,7 @@ impl Alerts {
             });
         }
     }
-    fn overlay(&mut self, ctx: &Context) -> bool {
+    fn overlay(&mut self, ctx: &Context, right_inset: f32) -> bool {
         let Some(t) = &self.toast else { return false };
         let age = t.since.elapsed().as_secs_f32();
         if age >= 3.6 {
@@ -298,7 +298,7 @@ impl Alerts {
         Area::new(Id::new("notice"))
             .order(Order::Foreground)
             .movable(false)
-            .anchor(Align2::RIGHT_TOP, vec2(-24., 78.))
+            .anchor(Align2::RIGHT_TOP, vec2(-24. - right_inset, 78.))
             .show(ctx, |ui| {
                 let color = match t.kind {
                     Kind::Message => MINT,
@@ -439,7 +439,14 @@ impl BitWave {
             self.alerts.toast = None;
         }
         let target = self.alerts.toast.as_ref().map(|t| t.target);
-        if self.alerts.overlay(ctx) {
+        let right_inset = if self.in_room() && !self.view.fullscreen {
+            room_layout::RoomLayout::new(ctx.content_rect(), self.hub.members_hidden)
+                .members
+                .map_or(0., |r| r.width())
+        } else {
+            0.
+        };
+        if self.alerts.overlay(ctx, right_inset) {
             match target {
                 Some(Target::Friends) => self.alerts.social_jump = true,
                 Some(Target::Room(id)) if id != self.tab_id => self.hub.jump(id),

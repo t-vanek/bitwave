@@ -2,6 +2,13 @@
 
 Aplikace pro Windows 11 24H2 (sestavení 26100) nebo novější, x64, v Rustu a egui. V každé místnosti může až 10 účastníků psát do společného chatu, mluvit a sledovat jeden sdílený zdroj obrazu. Novou instalaci spustíš souborem BitWave-win-Setup.exe.
 
+## Rozložení místnosti
+
+- **Vpravo** najdeš členy otevřené místnosti, jejich avatary a stav hovoru. Zelený rámeček ukazuje, kdo mluví. Křížkem seznam skryješ. Tlačítko s postavami a počtem členů v záhlaví ho znovu otevře. Volba platí pro všechny karty do ukončení aplikace.
+- **Vlevo** přepínáš oblíbené místnosti a ovládáš zvuk, mikrofon a sdílení obrazovky. Najetím na ikonu zobrazíš její funkci. Zeleným sluchátkem se připojíš k hovoru s vypnutým mikrofonem. Červeným sluchátkem zavěsíš. Tlačítko pod oddělovací čárou slouží k opuštění místnosti.
+- **Dole** zůstávají otevřené karty a Přátelé. Pokud voláš nebo sdílíš v jiné místnosti, najdeš tu ovládání původního přenosu. Seznam vpravo vždy odpovídá otevřenému chatu.
+- **V záhlaví** najdeš hledání, připnuté zprávy, nastavení a kopírování pozvánky. V užším okně se některá tlačítka zobrazí jen jako ikony.
+
 ## Osobní nastavení místností v 0.66.0
 
 Klikni na ozubené kolečko vedle názvu chatu, na kartě v dolní liště, v oblíbených nebo v seznamu **Moje místnosti**. Uložené místnosti můžeš nastavit i bez připojení. U již připojené místnosti se otevře její chat. Probíhající hovor a sdílení zůstanou v původní místnosti.
@@ -491,7 +498,7 @@ Při opravě segmentu používá klient ověřený index ID. Pokud jsou dostupn�
 
 Na úvodní obrazovce je **Nastavení** vlevo dole. V místnosti ho najdeš nahoře vedle pozvánky. Stejné okno otevřeš pravým tlačítkem na ikoně u hodin přes **Nastavení BitWave**. Tlačítka v místnosti otevřou přímo příslušnou záložku.
 
-**Nastavení místnosti** má samostatné okno. Otevřeš ho ozubeným kolečkem u typu místnosti vlevo nahoře nebo štítem pod názvem chatu. V záhlaví vidíš název právě upravované místnosti. Najdeš tu svůj profil v místnosti, místní název, správu přístupu, obnovení připojení a přeposílání dat.
+**Nastavení místnosti** má samostatné okno. Otevřeš ho ikonou nastavení vedle názvu chatu, štítem pod názvem nebo tlačítkem s typem místnosti ve spodní liště. V záhlaví vidíš název právě upravované místnosti. Najdeš tu svůj profil v místnosti, místní název, správu přístupu, obnovení připojení a přeposílání dat.
 
 | Záložka nastavení aplikace | Co v ní najdeš |
 | --- | --- |

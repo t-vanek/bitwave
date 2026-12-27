@@ -13,6 +13,7 @@ enum TabAction {
 
 #[derive(Default)]
 pub(super) struct Hub {
+    pub(super) members_hidden: bool,
     rooms: Vec<Slot>,
     pub(super) pip: Option<pip::Pinned>,
     pub background: bool,
@@ -626,6 +627,30 @@ impl BitWave {
             end -= 116.;
             self.social_button(ui, b(end, 116.));
             end -= 8.;
+            // A background call always gets priority over the connection summary.
+            if self.hub.owner().is_none() {
+                end -= 110.;
+                self.room_settings(ui, b(end, 110.));
+                let (short, full, color) = self.connection_status();
+                let width = (p
+                    .layout_no_wrap(short.into(), FontId::proportional(13.), color)
+                    .size()
+                    .x
+                    + 32.)
+                    .min(200.);
+                end -= width;
+                let status = b(end, width);
+                p.circle_filled(status.left_center() + vec2(10., 0.), 3.8, color);
+                fit_text(
+                    &p,
+                    status.shrink2(vec2(8., 0.)).with_min_x(end + 21.),
+                    short,
+                    13.,
+                    color,
+                );
+                ui.allocate_rect(status, Sense::hover()).on_hover_text(full);
+                end -= 8.;
+            }
         }
         let current = self.in_room();
         let mut add = false;
@@ -807,6 +832,45 @@ mod tests {
         a.close_tabs();
         assert!(a.requesting);
     }
+    #[test]
+    fn roster_follows_selected_chat_while_share_stays_with_owner() {
+        let ctx = Context::default();
+        let mut a = BitWave::default();
+        a.me = Some(1);
+        a.room.join(1, "Alice".into()).unwrap();
+        a.room.join(2, "Bob".into()).unwrap();
+        a.room.sharing = a.me;
+        let original = a.tab_id;
+        a.park();
+        a.me = Some(1);
+        a.room.join(1, "Eva".into()).unwrap();
+        a.room.join(2, "Lukáš".into()).unwrap();
+        let roster = |a: &mut BitWave| {
+            let out = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    a.members_panel(ui, rect(20., 20., 240., 538.), 1);
+                });
+            });
+            out.shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let names = roster(&mut a);
+        assert!(names.iter().any(|name| name == "Lukáš"));
+        assert!(!names.iter().any(|name| name == "Bob"));
+        assert_eq!(a.hub.owner(), Some(0));
+        assert!(a.room.sharing.is_none());
+        a.activate(original);
+        let names = roster(&mut a);
+        assert!(names.iter().any(|name| name == "Bob"));
+        assert!(!names.iter().any(|name| name == "Lukáš"));
+        assert_eq!(a.room.sharing, a.me);
+    }
+
     fn parked_pip() -> (BitWave, u64) {
         let mut a = BitWave::default();
         let original = a.tab_id;

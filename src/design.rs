@@ -47,9 +47,12 @@ fn waveform(p: &Painter, at: Pos2, u: f32, c: Color32) {
         p.rect_filled(rect(x - 1.3 * u, at.y - h * u / 2., 2.6 * u, h * u), 30, c);
     }
 }
-pub fn brand(p: &Painter, x: f32, y: f32) {
+pub fn brand_mark(p: &Painter, x: f32, y: f32) {
     p.rect_filled(rect(x, y - 16., 32., 32.), 10, MINT);
     waveform(p, pos2(x + 16., y), 1., INK);
+}
+pub fn brand(p: &Painter, x: f32, y: f32) {
+    brand_mark(p, x, y);
     text(p, x + 40., y - 1., "BitWave", 18., TEXT);
 }
 pub fn color(id: u32) -> Color32 {
@@ -75,6 +78,8 @@ pub fn avatar(p: &Painter, at: Pos2, name: &str, id: u32) {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Members,
+    Close,
     Shield,
     Speaker,
     Silent,
@@ -124,6 +129,23 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
         );
     };
     match kind {
+        Icon::Members => {
+            p.circle_stroke(at + vec2(-3., -4.), 3.2, stroke);
+            path(&[
+                (-9., 7.),
+                (-9., 5.),
+                (-7., 2.),
+                (1., 2.),
+                (3., 5.),
+                (3., 7.),
+            ]);
+            path(&[(4., -7.), (6., -6.), (7., -4.), (6., -2.), (4., -1.)]);
+            path(&[(6., 2.), (8., 4.), (9., 7.)]);
+        }
+        Icon::Close => {
+            path(&[(-5., -5.), (5., 5.)]);
+            path(&[(-5., 5.), (5., -5.)]);
+        }
         Icon::Storage => {
             outline(-8., -7., 16., 6., 2);
             outline(-8., 1., 16., 6., 2);
@@ -376,6 +398,34 @@ pub fn button(
     bg: Color32,
     fg: Color32,
 ) -> bool {
+    let response = button_response(ui, r, label, glyph, bg, fg);
+    if !label.is_empty() {
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+    }
+    response.clicked()
+}
+
+pub fn icon_button(
+    ui: &mut Ui,
+    r: Rect,
+    glyph: Icon,
+    hint: &str,
+    bg: Color32,
+    fg: Color32,
+) -> bool {
+    let response = button_response(ui, r, "", Some(glyph), bg, fg);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
+    response.on_hover_text(hint).clicked()
+}
+
+pub fn button_response(
+    ui: &mut Ui,
+    r: Rect,
+    label: &str,
+    glyph: Option<Icon>,
+    bg: Color32,
+    fg: Color32,
+) -> Response {
     let response = ui
         .allocate_rect(r, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
@@ -396,9 +446,6 @@ pub fn button(
     );
     let p = &p.with_clip_rect(r.intersect(ui.clip_rect()));
     let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(15.), fg);
-    if !label.is_empty() {
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    }
     let gap = if glyph.is_some() && !label.is_empty() {
         28.
     } else {
@@ -425,7 +472,7 @@ pub fn button(
         galley,
         fg,
     );
-    response.clicked()
+    response
 }
 pub fn field(
     ui: &mut Ui,
