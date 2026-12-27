@@ -257,7 +257,7 @@ impl BitWave {
         (16..=8192).contains(&w) && (1080..=8192).contains(&h) && w * h <= 8192 * 4320
     }
 
-    fn share_options(&mut self, ui: &mut Ui) {
+    fn share_options(&mut self, ui: &mut Ui) -> bool {
         let live = self.sharing.is_some();
         let native = if let Some(share) = &self.sharing {
             *share.video.native.lock().unwrap()
@@ -289,7 +289,7 @@ impl BitWave {
         {
             ui.label(
                 RichText::new(format!(
-                    "Uloženo {}p. Tento zdroj umožňuje nejvýše {}p.",
+                    "Zvoleno {}p. Tento zdroj umožňuje nejvýše {}p.",
                     self.draft_quality.height,
                     h & !1
                 ))
@@ -325,6 +325,7 @@ impl BitWave {
                 "Otevře právě sledovaný přenos nad ostatními okny. Při skrytí do oznamovací oblasti se zavře.",
             );
         });
+        live
     }
 
     fn storage_options(&mut self, ui: &mut Ui) {
@@ -591,6 +592,8 @@ impl BitWave {
                 if self.alerts.prefs.reduced_motion {
                     page.style_mut().animation_time = 0.;
                 }
+                // Read the mode before with_owner returns to the selected chat.
+                let mut live_share = false;
                 ScrollArea::vertical()
                     .id_salt("content")
                     .max_height(body.height())
@@ -602,7 +605,7 @@ impl BitWave {
                             Tab::Security => self.endpoint_options(ui),
                             Tab::Storage => self.storage_options(ui),
                             Tab::Voice => self.with_owner(|a| a.voice_options(ui)),
-                            Tab::Sharing => self.with_owner(|a| a.share_options(ui)),
+                            Tab::Sharing => self.with_owner(|a| live_share = a.share_options(ui)),
                             Tab::Notifications => self.notification_options(ui),
                             Tab::Shortcuts => self.with_owner(|a| a.shortcuts_ui(ui)),
                             Tab::Network => self.node_options(ui),
@@ -659,9 +662,7 @@ impl BitWave {
                             Tab::Identity => "Soukromé klíče chrání Windows.",
                             Tab::Network => "Síťové volby se ukládají automaticky.",
                             Tab::Updates => "BitWave pro Windows 11",
-                            Tab::Sharing if self.sharing.is_some() => {
-                                "Změny potvrď tlačítkem Použít změny."
-                            }
+                            Tab::Sharing if live_share => "Kvalitu potvrď tlačítkem Použít změny.",
                             _ => "Změny se ukládají automaticky.",
                         };
                         settings_ui::hint(ui, hint);

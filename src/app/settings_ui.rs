@@ -131,7 +131,7 @@ pub(super) fn app_shell(ui: &mut Ui, tab: &mut Tab) -> (Rect, Rect, bool) {
     );
     p.vline(side.right(), side.y_range(), Stroke::new(1_f32, BORDER));
     let x = side.left() + 24.;
-    icon(&p, pos2(x + 7., side.top() + 36.), Icon::Settings, MINT);
+    icon(&p, pos2(x + 7., side.top() + 36.), Icon::AppSettings, MINT);
     text(&p, x + 27., side.top() + 35., "Nastavení", 20., TEXT);
     let mut y = side.top() + 77.;
     let spacing = ((size.y - 177.) / PAGES.len() as f32).clamp(34., 45.);

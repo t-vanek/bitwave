@@ -85,6 +85,7 @@ pub enum Icon {
     Update,
     Push,
     Settings,
+    AppSettings,
     Arrow,
     Copy,
     Mic,
@@ -240,6 +241,14 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
             path(&[(-1., -3.5), (-5., 2.5)]);
             path(&[(1., -3.5), (5., 2.5)]);
             path(&[(-3., 5.), (3., 5.)]);
+        }
+        Icon::AppSettings => {
+            p.circle_stroke(at, 6.4, stroke);
+            p.circle_stroke(at, 2.5, stroke);
+            for i in 0..8 {
+                let ray = Vec2::angled(i as f32 * std::f32::consts::FRAC_PI_4);
+                p.line_segment([at + ray * 6.5, at + ray * 9.8], Stroke::new(2.6_f32, c));
+            }
         }
         Icon::Settings => {
             for (y, x) in [(-6., -3.), (0., 4.), (6., -1.)] {

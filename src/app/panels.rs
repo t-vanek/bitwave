@@ -143,7 +143,14 @@ impl BitWave {
                     } else {
                         format!("Propojuji · {}/{}", m.links, count - 1)
                     };
-                    member.on_hover_text(format!("{} · {route}", m.name));
+                    let microphone = if !m.listening {
+                        "Mimo hovor"
+                    } else if m.mic {
+                        "Mikrofon zapnutý"
+                    } else {
+                        "Mikrofon ztlumený"
+                    };
+                    member.on_hover_text(format!("{} · {microphone}\n{route}", m.name));
                     let name = rect(
                         x + 46.,
                         cy - 20.,

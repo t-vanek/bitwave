@@ -6,6 +6,8 @@ use tabs::Online;
 #[derive(Default)]
 pub(in crate::app) struct Sidebar {
     pub collapsed: bool,
+    // "/" can reveal a collapsed list without changing the saved preference.
+    temporary: bool,
     pub drawer: bool,
     query: String,
     filter: RoomFilter,
@@ -18,6 +20,10 @@ pub(in crate::app) struct Sidebar {
 }
 
 impl Sidebar {
+    pub fn is_collapsed(&self) -> bool {
+        self.collapsed && !self.temporary
+    }
+
     fn expand(&mut self, can_dock: bool) {
         // A temporary drawer must not change the preferred desktop layout.
         if can_dock {
@@ -29,6 +35,7 @@ impl Sidebar {
 
     pub fn clear(&mut self) {
         self.query.clear();
+        self.temporary = false;
         self.kinds.clear();
         self.revealed = None;
         self.drawer = false;
@@ -387,6 +394,9 @@ impl Sidebar {
         let mut list = ui.new_child(UiBuilder::new().max_rect(view));
         list.set_clip_rect(view.intersect(ui.clip_rect()));
         if rows.is_empty() {
+            if enter {
+                ui.memory_mut(|m| m.request_focus(Id::new("sidebar-room-query")));
+            }
             center(
                 &p,
                 view.center() - vec2(0., 20.),
@@ -643,19 +653,12 @@ impl BitWave {
         let ctx = ui.ctx();
         let mut nav = std::mem::take(&mut self.hub.sidebar);
         if layout.can_dock {
+            nav.temporary |= nav.drawer && nav.collapsed;
             nav.drawer = false;
+        } else if nav.temporary {
+            nav.drawer = true;
         }
-        if ctx.memory(|m| m.top_modal_layer().is_none())
-            && self.preferences.tab.is_none()
-            && !self.social.open
-            && !self.confirm
-            && !self.media.search.open
-            && !self.media.preview_open()
-            && self.media.menu.is_none()
-            && self.media.reaction.is_none()
-            && self.find.rooms.folders.is_none()
-            && !Popup::is_any_open(ctx)
-        {
+        if self.room_shortcuts_enabled(ctx) {
             if !ctx.wants_keyboard_input()
                 && ctx.input_mut(|i| {
                     let shortcut = i.consume_key(Modifiers::NONE, Key::Slash);
@@ -666,9 +669,12 @@ impl BitWave {
                     shortcut || before != i.events.len()
                 })
             {
-                nav.expand(layout.can_dock);
+                nav.temporary = nav.collapsed;
+                nav.drawer = !layout.can_dock;
+                nav.focus = true;
             }
             if (nav.drawer
+                || nav.temporary
                 || ctx.memory(|m| m.has_focus(Id::new("sidebar-room-query")))
                 || (!ctx.wants_keyboard_input()
                     && (!nav.query.is_empty() || nav.filter != RoomFilter::All)))
@@ -832,12 +838,24 @@ mod tests {
                         let layout = room_layout::RoomLayout::new(
                             area,
                             app.hub.members_hidden,
-                            app.hub.sidebar.collapsed,
+                            app.hub.sidebar.is_collapsed(),
                         );
                         app.room_sidebar(ui, &layout);
                     });
                 },
             )
+        };
+        let key = |key| {
+            [true, false]
+                .into_iter()
+                .map(|pressed| E::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                })
+                .collect()
         };
         let click = |app: &mut BitWave, width, x, y| {
             let pos = pos2(x, y);
@@ -863,7 +881,10 @@ mod tests {
         for _ in 0..3 {
             frame(&mut a, 860., vec![]);
         }
-        frame(&mut a, 860., vec![E::Text("vypravy".into())]);
+        frame(&mut a, 860., vec![E::Text("vypravyy".into())]);
+        frame(&mut a, 860., key(Key::Enter));
+        assert!(a.hub.sidebar.drawer);
+        frame(&mut a, 860., key(Key::Backspace));
         assert_eq!(a.hub.sidebar.query, "vypravy");
         click(&mut a, 860., 500., 230.);
         assert!(!a.hub.sidebar.drawer && a.hub.sidebar.query.is_empty());
@@ -881,7 +902,11 @@ mod tests {
         assert!(!a.hub.sidebar.drawer && a.hub.sidebar.collapsed);
         frame(&mut a, 1040., vec![]);
         frame(&mut a, 1040., vec![E::Text("/".into())]);
-        assert!(!a.hub.sidebar.collapsed && !a.hub.sidebar.drawer);
+        assert!(a.hub.sidebar.collapsed && !a.hub.sidebar.is_collapsed());
+        assert!(!a.hub.sidebar.drawer);
+        frame(&mut a, 1040., vec![]);
+        frame(&mut a, 1040., key(Key::Escape));
+        assert!(a.hub.sidebar.is_collapsed());
         assert_eq!(a.draft, "Koncept");
     }
 }

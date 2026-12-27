@@ -409,19 +409,13 @@ impl BitWave {
 
     // Reading older pages can advance the cursor without reaching the end.
     pub(super) fn chat_visible(&self) -> bool {
-        !self.social.open
+        !self.room_dialog_open()
             && !self.hub.sidebar.drawer
             && !self.hub.background
-            && self.find.rooms.next.is_none()
             && self.alerts.focused
             && !self.alerts.hidden
             && !self.expanded
             && !self.view.fullscreen
-            && !self.confirm
-            && self.preferences.tab.is_none()
-            && !self.media.search.open
-            && self.media.menu.is_none()
-            && !self.media.preview_open()
     }
     pub(super) fn track_unread(&mut self, cursor: Cursor) {
         if !self.reading_chat() {

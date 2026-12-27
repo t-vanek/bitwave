@@ -1247,10 +1247,31 @@ impl BitWave {
         self.room_typing(&draft);
     }
 
+    fn room_dialog_open(&self) -> bool {
+        self.find.rooms.blocks_chat()
+            || self.social.open
+            || self.preferences.tab.is_some()
+            || self.confirm
+            || self.media.search.open
+            || self.media.menu.is_some()
+            || self.media.reaction.is_some()
+            || self.media.preview_open()
+    }
+
+    // Raw key events can still reach a Ui underneath an egui modal.
+    fn room_shortcuts_enabled(&self, ctx: &Context) -> bool {
+        !self.room_dialog_open()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && !Popup::is_any_open(ctx)
+    }
+
     fn room_ui(&mut self, ui: &mut Ui, r: Rect, me: Peer) {
         let p = ui.painter().clone();
-        let layout =
-            room_layout::RoomLayout::new(r, self.hub.members_hidden, self.hub.sidebar.collapsed);
+        let layout = room_layout::RoomLayout::new(
+            r,
+            self.hub.members_hidden,
+            self.hub.sidebar.is_collapsed(),
+        );
         let was_covered = self.hub.sidebar.drawer;
         if self.room_sidebar(ui, &layout) {
             self.add_room();
@@ -1289,18 +1310,15 @@ impl BitWave {
             self.open_tab(Tab::Room);
         }
         self.security_indicator(ui, me, h.security);
-        if unread
-            && button(
-                ui,
-                h.unread,
-                &self.alerts.unread.min(999).to_string(),
-                None,
-                MINT,
-                INK,
-            )
-        {
-            self.alerts.jump = true;
-            self.expanded = false;
+        if unread {
+            let count = self.alerts.unread;
+            let hint = format!("Nepřečtené zprávy · {count}\nPřejít na první nepřečtenou zprávu");
+            let jump = button_response(ui, h.unread, &rooms::unread_label(count), None, MINT, INK);
+            jump.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &hint));
+            if jump.on_hover_text(hint).clicked() {
+                self.alerts.jump = true;
+                self.expanded = false;
+            }
         }
         let visible = layout.members.is_some();
         let toggle = button_response(
@@ -1374,26 +1392,22 @@ impl BitWave {
                 self.copied = Some((Instant::now(), no_tcp));
             }
         }
-        let settings = if h.settings.width() <= 40. {
-            icon_button(
-                ui,
-                h.settings,
-                Icon::Settings,
-                "Nastavení aplikace",
-                FIELD,
-                TEXT,
-            )
-        } else {
-            button(
-                ui,
-                h.settings,
-                "Nastavení",
-                Some(Icon::Settings),
-                FIELD,
-                TEXT,
-            )
-        };
-        if settings {
+        let settings = button_response(
+            ui,
+            h.settings,
+            if h.settings.width() <= 40. {
+                ""
+            } else {
+                "Nastavení"
+            },
+            Some(Icon::AppSettings),
+            FIELD,
+            TEXT,
+        );
+        settings.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Nastavení aplikace")
+        });
+        if settings.on_hover_text("Nastavení aplikace").clicked() {
             self.open_tab(Tab::Voice);
         }
         for (area, glyph, label, pins) in [
@@ -1410,13 +1424,9 @@ impl BitWave {
                 self.expanded = false;
             }
         }
-        if self.preferences.tab.is_none()
-            && ui.is_enabled()
-            && !self.confirm
-            && self.media.menu.is_none()
-            && !self.media.search.open
-            && !self.media.preview_open()
+        if ui.is_enabled()
             && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::F))
+            && self.room_shortcuts_enabled(ui.ctx())
         {
             self.media.search.begin(false);
             self.expanded = false;
@@ -1615,7 +1625,9 @@ impl BitWave {
                     None,
                     FIELD,
                     TEXT,
-                ) || (ui.is_enabled() && ui.input(|i| i.key_pressed(Key::F11)))
+                ) || (ui.is_enabled()
+                    && ui.input(|i| i.key_pressed(Key::F11))
+                    && self.room_shortcuts_enabled(ui.ctx()))
                 {
                     self.view.fullscreen = self.texture.is_some() && !self.view.fullscreen;
                 }

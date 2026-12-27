@@ -612,6 +612,9 @@ impl BitWave {
                     .char_limit(24)
                     .desired_width(400.),
             );
+            if !valid_name(&self.find.edit) {
+                ui.colored_label(ROSE, "Zadej název místnosti o délce 1 až 24 znaků.");
+            }
             self.badge_settings(ui);
         });
         settings_ui::card(ui, |ui| {
@@ -687,43 +690,47 @@ impl BitWave {
             self.preferences.editor.error = Some(format!("Nastavení se nepodařilo uložit. {e}"));
             return;
         }
+        if let Err(e) = self.commit_room_profile() {
+            self.preferences.editor.error = Some(format!("{e} Část změn už může být uložená."));
+            return;
+        }
+        self.close_tabs();
+    }
+
+    fn commit_room_profile(&mut self) -> anyhow::Result<()> {
         if self.preferences.editor.detached.is_some()
             || (self.find.edit.trim() == self.find.title
                 && self.find.forward != self.find.disable_forward
                 && !self.profile_changed())
         {
-            self.close_tabs();
-            return;
+            return Ok(());
         }
-        self.find.title = self.find.edit.trim().to_owned();
         if self.ticket.starts_with("oz5-")
             && self.find.forward == self.find.disable_forward
             && let Some(s) = &self.session
         {
             if s.tx.try_send(Input::Forward(self.find.forward)).is_err() {
-                self.error = "Změnu přeposílání se nepodařilo odeslat.".into();
-                return;
+                anyhow::bail!("Změnu přeposílání se nepodařilo odeslat.");
             }
             self.find.disable_forward = !self.find.forward;
         }
+        let title = self.find.edit.trim().to_owned();
         if !self.find.ephemeral {
-            let title = self.find.title.clone();
-            self.find
-                .saved()
-                .remember(self.ticket.clone(), Some(title), None);
-            if let Err(e) = self.save_badge() {
-                self.error = e.to_string();
-                return;
+            let saved = self.find.saved();
+            saved.remember(self.ticket.clone(), Some(title.clone()), None);
+            if let Some(error) = &saved.error {
+                anyhow::bail!("{error}");
             }
+            self.save_badge()?;
         }
+        self.find.title = title;
         if let Some(pixels) = &self.find.rooms.portrait.change {
             if !self
                 .session
                 .as_ref()
                 .is_some_and(|s| s.tx.try_send(Input::Avatar(pixels.clone())).is_ok())
             {
-                self.error = "Profilový obrázek se nepodařilo odeslat.".into();
-                return;
+                anyhow::bail!("Profilový obrázek se nepodařilo odeslat.");
             }
             self.find.rooms.portrait = Default::default();
         }
@@ -734,9 +741,8 @@ impl BitWave {
                 .as_ref()
                 .is_some_and(|s| s.tx.try_send(Input::Rename(nick.to_owned())).is_ok())
         {
-            self.error = "Změnu přezdívky se nepodařilo odeslat.".into();
-            return;
+            anyhow::bail!("Změnu přezdívky se nepodařilo odeslat.");
         }
-        self.close_tabs();
+        Ok(())
     }
 }

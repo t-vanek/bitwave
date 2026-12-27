@@ -22,6 +22,12 @@ pub(super) struct Panel {
     folders: Option<FolderEditor>,
 }
 
+impl Panel {
+    pub(super) fn blocks_chat(&self) -> bool {
+        self.next.is_some() || self.folders.is_some() || self.transfer.is_some()
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Hash)]
 enum RoomFilter {
     #[default]
@@ -268,15 +274,19 @@ fn badge(e: &Saved) -> String {
         e.icon.clone()
     }
 }
+pub(super) fn unread_label(count: u32) -> String {
+    if count > 999 {
+        "999+".into()
+    } else {
+        count.to_string()
+    }
+}
+
 pub(super) fn unread_badge(ui: &Ui, right: f32, y: f32, count: u32) -> f32 {
     if count == 0 {
         return 0.;
     }
-    let label = if count > 999 {
-        "999+".to_owned()
-    } else {
-        count.to_string()
-    };
+    let label = unread_label(count);
     let width = (label.len() as f32 * 8. + 14.).max(24.);
     let r = rect(right - width, y - 11., width, 22.);
     ui.painter().rect_filled(r, 11, MINT);
@@ -825,6 +835,29 @@ impl BitWave {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_editor_blocks_reading_and_room_shortcuts() {
+        let ctx = Context::default();
+        let mut app = BitWave::default();
+        app.alerts.focused = true;
+        app.media.at_end = true;
+        assert!(app.reading_chat() && app.room_shortcuts_enabled(&ctx));
+        app.find.rooms.folders = Some(FolderEditor::default());
+        let msg = (1, [1; 32]);
+        app.track_unread(msg);
+        assert_eq!(app.media.unread, Some(msg));
+        assert!(!app.chat_visible() && !app.room_shortcuts_enabled(&ctx));
+        app.find.rooms.folders = None;
+        assert!(app.reading_chat() && app.room_shortcuts_enabled(&ctx));
+    }
+
+    #[test]
+    fn unread_badge_marks_overflow_only_above_the_limit() {
+        assert_eq!(unread_label(999), "999");
+        assert_eq!(unread_label(1000), "999+");
+        assert_eq!(unread_label(u32::MAX), "999+");
+    }
 
     #[test]
     fn folder_editor_fits_the_minimum_window_with_many_rooms() {

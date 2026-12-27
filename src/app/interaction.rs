@@ -413,7 +413,7 @@ fn full_roster_fits_beside_shared_video_with_audio() {
     }
     app.room.sharing = Some(2);
     app.room.sound = true;
-    app.alerts.unread = 999;
+    app.alerts.unread = 1234;
     for (width, height) in [(860., 590.), (1040., 680.), (1440., 900.)] {
         let screen = rect(0., 0., width, height);
         let area = screen.with_max_y(height - 52.);
@@ -444,6 +444,8 @@ fn full_roster_fits_beside_shared_video_with_audio() {
             })
         };
         let panel = layout.members.unwrap();
+        let header = room_layout::Header::new(layout.main, true);
+        assert!(fits("999+", header.unread), "{width} · unread badge");
         for label in ["Členové", "10 / 10", "Sdílí obrazovku", "Člen číslo 10"] {
             assert!(fits(label, panel), "{width} · {label}");
         }
@@ -451,6 +453,77 @@ fn full_roster_fits_beside_shared_video_with_audio() {
             assert!(fits(label, layout.main), "{width} · {label}");
         }
     }
+}
+
+#[test]
+fn dialogs_block_room_keys_during_remote_video() {
+    let ctx = Context::default();
+    let mut app = BitWave {
+        me: Some(1),
+        ..Default::default()
+    };
+    app.find.ephemeral = true;
+    app.room.join(1, "Eva".into()).unwrap();
+    app.room.join(2, "Jan".into()).unwrap();
+    app.room.sharing = Some(2);
+    app.texture = Some(crate::av1::Texture::stub());
+    for (friends, settings) in [(true, None), (false, Some(Tab::Voice)), (false, None)] {
+        app.social.open = friends;
+        app.preferences.tab = settings;
+        for (key, modifiers) in [(Key::F11, Modifiers::NONE), (Key::F, Modifiers::CTRL)] {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(rect(0., 0., 1040., 680.)),
+                    modifiers,
+                    events: [true, false]
+                        .into_iter()
+                        .map(|pressed| E::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        app.room_ui(ui, ui.max_rect(), 1);
+                    });
+                },
+            );
+        }
+        let allowed = !friends && settings.is_none();
+        assert_eq!(app.view.fullscreen, allowed);
+        assert_eq!(app.media.search.open, allowed);
+    }
+}
+
+#[test]
+fn failed_rename_keeps_error_and_draft_in_room_settings() {
+    let mut app = BitWave::default();
+    app.name = "Eva".into();
+    app.find.ephemeral = true;
+    app.find.title = "Klub".into();
+    app.preferences.tab = Some(Tab::Room);
+    app.prepare_room();
+    app.find.rooms.nickname = "Ema".into();
+    // With no session the rename cannot be queued.
+    app.save_room_options();
+    assert_eq!(app.preferences.tab, Some(Tab::Room));
+    assert_eq!(app.find.rooms.nickname, "Ema");
+    assert!(
+        app.preferences
+            .editor
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("přezdívky")
+    );
+    assert!(app.error.is_empty());
+    app.prepare_room();
+    assert!(app.preferences.editor.error.is_none());
 }
 
 #[test]

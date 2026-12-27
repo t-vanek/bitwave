@@ -69,7 +69,7 @@ impl Header {
         let badge = if compact {
             icon
         } else {
-            Rect::from_min_size(pos2(end - 38., top + 10.), vec2(38., 24.))
+            Rect::from_min_size(pos2(end - 46., top + 10.), vec2(46., 24.))
         };
         let gear_right = if unread && !compact {
             badge.left() - 6.

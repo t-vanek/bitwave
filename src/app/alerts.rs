@@ -443,7 +443,7 @@ impl BitWave {
             room_layout::RoomLayout::new(
                 ctx.content_rect(),
                 self.hub.members_hidden,
-                self.hub.sidebar.collapsed,
+                self.hub.sidebar.is_collapsed(),
             )
             .members
             .map_or(0., |r| r.width())
