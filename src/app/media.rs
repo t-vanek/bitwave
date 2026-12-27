@@ -404,10 +404,15 @@ impl BitWave {
     }
 
     pub(super) fn reading_chat(&self) -> bool {
+        self.media.at_end && self.chat_visible()
+    }
+
+    // Reading older pages can advance the cursor without reaching the end.
+    pub(super) fn chat_visible(&self) -> bool {
         !self.social.open
             && !self.hub.sidebar.drawer
             && !self.hub.background
-            && self.media.at_end
+            && self.find.rooms.next.is_none()
             && self.alerts.focused
             && !self.alerts.hidden
             && !self.expanded

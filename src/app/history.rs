@@ -592,6 +592,13 @@ mod tests {
         draw(&mut app, 0.);
         assert_eq!(app.alerts.unread, PAGE as u32);
         app.media.search = Default::default();
+        app.hub.sidebar.drawer = true;
+        for _ in 0..5 {
+            draw(&mut app, 0.);
+        }
+        assert_eq!(app.alerts.unread, PAGE as u32);
+        assert_eq!(app.find.saved().reads.count(tag), PAGE as u32);
+        app.hub.sidebar.drawer = false;
         for _ in 0..40 {
             draw(&mut app, 0.);
         }
@@ -613,6 +620,32 @@ mod tests {
         }
         assert_eq!(app.alerts.unread, 0);
         assert_eq!(app.find.saved().reads.first(tag), None);
+    }
+
+    #[test]
+    fn temporary_chat_waits_for_drawer_to_close_before_reading() {
+        let ctx = Context::default();
+        let mut app = BitWave::default();
+        app.find.ephemeral = true;
+        app.alerts.focused = true;
+        app.media.at_end = true;
+        app.hub.sidebar.drawer = true;
+        let post = page(1, Dir::Latest).posts.into_iter().next().unwrap();
+        let key = (post.stamp, post.details.id);
+        app.track_unread(key);
+        app.chat.push_back(Line::from(post));
+        app.alerts.set_unread(1);
+        for covered in [true, false] {
+            app.hub.sidebar.drawer = covered;
+            for _ in 0..3 {
+                let _ = ctx.run(RawInput::default(), |ctx| {
+                    CentralPanel::default().show(ctx, |ui| app.bubble_list(ui, 620.));
+                });
+            }
+            assert!(app.media.at_end);
+            assert_eq!(app.reading_chat(), !covered);
+            assert_eq!(app.alerts.unread, u32::from(covered));
+        }
     }
 
     #[test]

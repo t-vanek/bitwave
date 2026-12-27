@@ -459,15 +459,7 @@ impl BitWave {
         }
         let at_end = scroll.end;
         self.media.at_end = at_end;
-        let reading = self.alerts.focused
-            && !self.media.preview_open()
-            && !self.view.fullscreen
-            && !self.confirm
-            && self.preferences.tab.is_none()
-            && !self.media.search.open
-            && self.media.menu.is_none()
-            && !self.alerts.hidden
-            && self.find.rooms.next.is_none();
+        let reading = ui.is_enabled() && self.chat_visible();
         if reading
             && let Some((tag, _)) = self.read_room
             && let Some(last) = scroll.read_until

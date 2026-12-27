@@ -528,25 +528,43 @@ impl BitWave {
         }
     }
 
-    pub(super) fn room_settings(&mut self, ui: &mut Ui, area: Rect) {
-        if button(
-            ui,
-            area,
-            if self.find.public {
-                "Veřejná"
-            } else if crate::net::protected(&self.ticket) {
-                "S heslem"
-            } else {
-                "Soukromá"
-            },
-            Some(Icon::Settings),
-            FIELD,
-            if self.find.public { MINT } else { TEXT },
-        ) {
+    pub(super) fn room_settings(&mut self, ui: &mut Ui, area: Rect, remote: bool) {
+        let kind = if self.find.public {
+            "Veřejná"
+        } else if crate::net::protected(&self.ticket) {
+            "S heslem"
+        } else {
+            "Soukromá"
+        };
+        let hit = if remote {
+            // The active room has no phone button while media is parked elsewhere.
+            let voices = self.room.listener_count();
+            let hit = button_response(ui, area, "", None, FIELD, TEXT);
+            let label = format!("{kind} · Účastníci hovoru v otevřené místnosti · {voices}");
+            hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &label));
+            center(ui.painter(), area.center() - vec2(0., 8.), kind, 14., TEXT);
+            center(
+                ui.painter(),
+                area.center() + vec2(0., 9.),
+                &format!("Hovor · {voices}"),
+                12.,
+                if voices == 0 { SUB } else { MINT },
+            );
+            hit.on_hover_text(format!("{label}\nNastavení místnosti"))
+        } else {
+            button_response(
+                ui,
+                area,
+                kind,
+                Some(Icon::Settings),
+                FIELD,
+                if self.find.public { MINT } else { TEXT },
+            )
+            .on_hover_text("Nastavení místnosti")
+        };
+        if hit.clicked() {
             self.open_tab(Tab::Room);
         }
-        ui.interact(area, ui.id().with("room-settings-tip"), Sense::hover())
-            .on_hover_text("Nastavení místnosti");
     }
     pub(super) fn prepare_room(&mut self) {
         self.prepare_personal();

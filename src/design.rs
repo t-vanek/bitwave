@@ -13,6 +13,7 @@ pub const SUB: Color32 = Color32::from_rgb(163, 174, 199);
 pub const MINT: Color32 = Color32::from_rgb(102, 235, 199);
 pub const INK: Color32 = Color32::from_rgb(8, 38, 38);
 pub const IRIS: Color32 = Color32::from_rgb(167, 156, 255);
+pub const AMBER: Color32 = Color32::from_rgb(250, 195, 124);
 pub const ROSE: Color32 = Color32::from_rgb(255, 144, 157);
 pub const LILAC: Color32 = Color32::from_rgb(70, 62, 132);
 
@@ -56,13 +57,7 @@ pub fn brand(p: &Painter, x: f32, y: f32) {
     text(p, x + 40., y - 1., "BitWave", 18., TEXT);
 }
 pub fn color(id: u32) -> Color32 {
-    [
-        MINT,
-        IRIS,
-        Color32::from_rgb(250, 195, 124),
-        ROSE,
-        Color32::from_rgb(133, 199, 255),
-    ][id as usize % 5]
+    [MINT, IRIS, AMBER, ROSE, Color32::from_rgb(133, 199, 255)][id as usize % 5]
 }
 pub fn avatar(p: &Painter, at: Pos2, name: &str, id: u32) {
     let c = color(id);

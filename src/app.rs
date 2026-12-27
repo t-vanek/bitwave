@@ -1190,7 +1190,8 @@ impl BitWave {
         }
         let composer = rect(x, bottom - 54., w, 60.);
         let input_id = ui.make_persistent_id("Napiš zprávu…");
-        if self.social.open {
+        let editable = ui.is_enabled() && !self.social.open;
+        if !editable {
             ui.memory_mut(|m| m.surrender_focus(input_id));
         }
         let focus = ui.memory(|m| m.has_focus(input_id));
@@ -1206,7 +1207,7 @@ impl BitWave {
         );
         self.mention_picker(ui, composer, &draft);
         self.typing_line(ui, composer);
-        if !self.social.open && std::mem::take(&mut self.media.focus) {
+        if editable && std::mem::take(&mut self.media.focus) {
             draft.request_focus();
             if std::mem::take(&mut self.media.system) && !crate::emoji::open() {
                 self.error = "Pro panel emoji stiskni Win + tečka.".into();
@@ -1218,8 +1219,7 @@ impl BitWave {
             bottom - 38.0..=bottom - 10.,
             Stroke::new(1_f32, BORDER),
         );
-        let enter =
-            !self.social.open && draft.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let enter = editable && draft.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         if button(
             ui,
             rect(x + w - 48., bottom - 44., 40., 40.),
@@ -1251,9 +1251,16 @@ impl BitWave {
         let p = ui.painter().clone();
         let layout =
             room_layout::RoomLayout::new(r, self.hub.members_hidden, self.hub.sidebar.collapsed);
+        let was_covered = self.hub.sidebar.drawer;
         if self.room_sidebar(ui, &layout) {
             self.add_room();
             return;
+        }
+        // Keep the footer and sidebar interactive. The key that dismisses the
+        // drawer must not reach the chat on the same frame.
+        if was_covered || self.hub.sidebar.drawer {
+            ui.disable();
+            ui.set_opacity(1.0); // The foreground area already shades the chat.
         }
         let close = layout.members.is_some_and(|panel| {
             let mut list = ui.new_child(UiBuilder::new().id_salt("members").max_rect(panel));
@@ -1404,6 +1411,7 @@ impl BitWave {
             }
         }
         if self.preferences.tab.is_none()
+            && ui.is_enabled()
             && !self.confirm
             && self.media.menu.is_none()
             && !self.media.search.open
@@ -1607,7 +1615,7 @@ impl BitWave {
                     None,
                     FIELD,
                     TEXT,
-                ) || ui.input(|i| i.key_pressed(Key::F11))
+                ) || (ui.is_enabled() && ui.input(|i| i.key_pressed(Key::F11)))
                 {
                     self.view.fullscreen = self.texture.is_some() && !self.view.fullscreen;
                 }
@@ -1757,6 +1765,7 @@ impl eframe::App for BitWave {
             && self.preferences.tab.is_none()
             && !self.confirm
             && !self.social.open
+            && !self.hub.sidebar.drawer
         {
             self.drop_attachment(ctx);
         }
@@ -1774,7 +1783,11 @@ impl eframe::App for BitWave {
                 if let Some(me) = self.me
                     && self.room.members.contains_key(&me)
                 {
+                    let panels = (self.hub.sidebar.collapsed, self.hub.members_hidden);
                     self.room_ui(ui, r, me);
+                    if panels != (self.hub.sidebar.collapsed, self.hub.members_hidden) {
+                        self.save_panel_layout();
+                    }
                 } else {
                     self.lobby(ui, r);
                 }

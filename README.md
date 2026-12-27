@@ -4,11 +4,12 @@ Aplikace pro Windows 11 24H2 (sestavení 26100) nebo novější, x64, v Rustu a 
 
 ## Rozložení místnosti
 
-- **Vpravo** najdeš členy otevřené místnosti, jejich avatary a stav hovoru. Zelený rámeček ukazuje, kdo mluví. Křížkem seznam skryješ. Tlačítko s postavami a počtem členů v záhlaví ho znovu otevře. Volba platí pro všechny místnosti do ukončení aplikace.
+- **Vpravo** najdeš členy otevřené místnosti, jejich avatary a stav hovoru. Zelený rámeček ukazuje, kdo mluví. Křížkem seznam skryješ. Tlačítko s postavami a počtem členů v záhlaví ho znovu otevře.
 - **Vlevo** přepínáš mezi připojenými a uloženými místnostmi. Každá se zobrazí jen jednou. Číslo v zeleném odznaku ukazuje nepřečtené zprávy. Najeď na řádek a hvězdičkou změň oblíbené. Pravým tlačítkem otevřeš nastavení a přiřazení do složky.
 - **Hledat místnost** funguje i bez české diakritiky. Když zrovna nepíšeš, stiskni **/** a zadej název. Enter otevře první výsledek, Esc zruší hledání. Filtry **Oblíbené** a **Složky** zúží výběr.
-- Tlačítkem vedle loga seznam sbalíš na ikony připojených a oblíbených místností. V úzkém okně se seznam vysune přes chat. Zavřeš ho výběrem místnosti, kliknutím mimo seznam nebo klávesou Esc.
-- **Dole** najdeš profil, nastavení zvuku, poslech, mikrofon, sdílení obrazovky a Přátele. Zeleným sluchátkem se připojíš k hovoru s vypnutým mikrofonem. Červeným zavěsíš. Pokud voláš nebo sdílíš v jiné místnosti, kliknutím na její název se vrátíš. Tlačítko úplně vpravo opustí otevřenou místnost.
+- Tlačítkem vedle loga seznam sbalíš na ikony připojených a oblíbených místností. V úzkém okně se seznam vysune přes chat. Zavřeš ho výběrem místnosti, kliknutím mimo seznam nebo klávesou Esc. Dokud je seznam vysunutý, zprávy v zakrytém chatu zůstávají nepřečtené. Ovládání hovoru dole je dál dostupné.
+- BitWave si po restartu pamatuje ruční sbalení seznamu místností a skrytí členů. Automatické zúžení panelu podle šířky okna tuto volbu nemění.
+- **Dole** najdeš profil, nastavení zvuku, poslech, mikrofon, sdílení obrazovky a Přátele. Zeleným sluchátkem se připojíš k hovoru s vypnutým mikrofonem. Červeným zavěsíš. Pokud voláš nebo sdílíš v jiné místnosti, kliknutím na její název se vrátíš. Vedle nastavení zvuku dál vidíš typ otevřené místnosti a počet lidí v jejím hovoru. Oranžová ikona monitoru v seznamu místností označuje tvoje vlastní sdílení. Tlačítko úplně vpravo opustí otevřenou místnost.
 - **V záhlaví** najdeš hledání, připnuté zprávy, nastavení a kopírování pozvánky. V užším okně se některá tlačítka zobrazí jen jako ikony.
 
 ## Osobní nastavení místností v 0.66.0
@@ -405,7 +406,7 @@ V **Nastavení → Úložiště** můžeš upravit dobu uchování a limit přij
 - **Offline** znamená, že nemáš spojeného dalšího člena. Text, obrázky, úpravy, smazání i reakce se ukládají do místního podepsaného archivu. Při chybě zápisu aplikace zastaví další podepisování. Pokud jsi zvolil **Jen zprávy od připojení**, zprávy vytvořené o samotě zůstanou jen u tebe. Pro pozdější doručení zvol při založení **Sdílenou historii**.
 - **Synchronizuji historii** se zobrazuje při přenosu změn. BitWave hledá dostupné členy stejné místnosti na LAN a přes DHT i po otevření. Oddělené skupiny se mohou propojit po obnovení dosažitelné cesty. Klienti porovnají konce větví Merkle DAG, ověří podpisy a návaznosti a sloučí změny. Při návratu k místní historii si vyžádají i nové položky mimo poslední stránku. Při prvním připojení se starší obsah dál stahuje během listování. Pro plnou funkčnost používejte všichni 0.45.0.
 - **Online** označuje spojení s dalším členem. Doručení vyžaduje, aby se alespoň dvě kopie místnosti v určitém okamžiku propojily. Po vypnutí všech počítačů zůstávají kopie na disku. Pozvánka umožní obnovit spojení, sama žádné zprávy neobsahuje. Platí limit 10 současně připojených členů. Počet uložených místností už není omezen na deset. Zůstávají ochranné limity souborů a úložiště identity.
-- **Hvězdička** připne místnost do levého panelu. Otevři **Nastavení místnosti** pro změnu místního názvu a ikony, kterou může tvořit symbol nebo až tři znaky. Přepnutí do jiné připnuté místnosti po potvrzení ukončí aktuální hovor a sdílení.
+- **Hvězdička** připne místnost do levého panelu. Otevři **Nastavení místnosti** pro změnu místního názvu a ikony, kterou může tvořit symbol nebo až tři znaky. Přepnutím do jiné připnuté místnosti hovor ani sdílení neukončíš. Pokud sdílíš celý monitor, ostatní dál uvidí i nově otevřený chat.
 - **Po restartu obnovit připojení** je pro každou připojenou místnost ve výchozím stavu zapnuté. Opuštěné místnosti se automaticky neotevřou.
 
 ### Záloha místnosti

@@ -59,6 +59,8 @@ struct Media {
     look: personal::Look,
     auto_pip: bool,
     auto_listen: bool,
+    rooms_collapsed: bool,
+    members_hidden: bool,
     quality: Quality,
 }
 impl Default for Media {
@@ -77,6 +79,8 @@ impl Default for Media {
             look: Default::default(),
             auto_pip: false,
             auto_listen: false,
+            rooms_collapsed: false,
+            members_hidden: false,
             quality: Default::default(),
         }
     }
@@ -97,6 +101,8 @@ impl Media {
             look: app.preferences.look,
             auto_pip: app.preferences.auto_pip,
             auto_listen: app.preferences.auto_listen,
+            rooms_collapsed: app.hub.sidebar.collapsed,
+            members_hidden: app.hub.members_hidden,
             quality: app.quality,
         }
     }
@@ -122,6 +128,8 @@ impl Media {
         app.preferences.look = self.look.resolve(Default::default());
         app.preferences.auto_pip = self.auto_pip;
         app.preferences.auto_listen = self.auto_listen;
+        app.hub.sidebar.collapsed = self.rooms_collapsed;
+        app.hub.members_hidden = self.members_hidden;
         app.quality = if self.quality.validate().is_ok() {
             self.quality
         } else {
@@ -165,6 +173,13 @@ impl BitWave {
             },
         }
     }
+    pub(super) fn save_panel_layout(&mut self) {
+        // A sidebar click should never replace a file we could not read.
+        if self.preferences.error.is_none() {
+            self.write_media();
+        }
+    }
+
     fn flush_media(&mut self) {
         if !self.preferences.dirty {
             return;
@@ -172,6 +187,10 @@ impl BitWave {
         self.preferences.dirty = false;
         storage::configure(self.preferences.storage);
         crate::net::autonet::configure(&self.nodes.options);
+        self.write_media();
+    }
+
+    fn write_media(&mut self) {
         if let Some(path) = &self.preferences.path {
             self.preferences.error = Media::snapshot(self)
                 .write(path)
@@ -683,6 +702,30 @@ impl BitWave {
 mod tests {
     use super::*;
     use crate::{audio::Noise, video::Color};
+    #[test]
+    fn panel_layout_survives_restart_without_saving_the_drawer() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("media.json");
+        std::fs::write(&path, br#"{"volume":42}"#)?;
+        let mut first = BitWave::default();
+        first.read_media(path.clone());
+        assert!(!first.hub.sidebar.collapsed && !first.hub.members_hidden);
+        first.hub.sidebar.collapsed = true;
+        first.hub.sidebar.drawer = true;
+        first.hub.members_hidden = true;
+        first.save_panel_layout();
+        let mut second = BitWave::default();
+        second.read_media(path.clone());
+        assert!(second.hub.sidebar.collapsed && second.hub.members_hidden);
+        assert!(!second.hub.sidebar.drawer);
+        assert_eq!(second.voice_settings.volume.load(Ordering::Relaxed), 42);
+        std::fs::write(&path, b"{bad")?;
+        second.read_media(path.clone());
+        second.save_panel_layout();
+        assert_eq!(std::fs::read(path)?, b"{bad");
+        Ok(())
+    }
+
     #[test]
     fn restart_restores_media_without_opening_streams() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;

@@ -67,11 +67,12 @@ room_fields! {
     updating:bool, update_status:String,
 }
 impl Slot {
+    fn presenting(&self) -> bool {
+        self.sharing.is_some() || (self.me.is_some() && self.room.sharing == self.me)
+    }
+
     fn owns_media(&self) -> bool {
-        self.call.is_some()
-            || self.sharing.is_some()
-            || self.requesting
-            || (self.me.is_some() && self.room.sharing == self.me)
+        self.call.is_some() || self.requesting || self.presenting()
     }
 }
 pub(super) struct Online<'a> {
@@ -81,6 +82,7 @@ pub(super) struct Online<'a> {
     pub room: &'a Room,
     pub unread: u32,
     pub calling: bool,
+    pub requesting: bool,
     pub presenting: bool,
 }
 
@@ -96,9 +98,8 @@ impl Hub {
             room: &s.room,
             unread: s.unread,
             calling: s.call.is_some(),
-            presenting: s.requesting
-                || s.sharing.is_some()
-                || (s.me.is_some() && s.room.sharing == s.me),
+            requesting: s.requesting,
+            presenting: s.presenting(),
         })
     }
     pub fn connected(&self) -> bool {
@@ -245,7 +246,9 @@ impl BitWave {
             h.ambiences.flush();
         }
         self.hub.rooms.clear();
+        let collapsed = self.hub.sidebar.collapsed;
         self.hub.sidebar = Default::default();
+        self.hub.sidebar.collapsed = collapsed;
         self.reset(String::new());
         self.find.history = None;
         self.find.ephemeral = false;
@@ -548,7 +551,8 @@ impl BitWave {
             let mic = slot.call.as_ref().is_some_and(Call::mic);
             let ptt = slot.local.audio.ptt.unwrap_or(self.keys.config.ptt);
             let blocked = slot.blocked;
-            let shares = slot.sharing.is_some() || slot.requesting || slot.room.sharing == slot.me;
+            let presenting = slot.presenting();
+            let shares = presenting || slot.requesting;
             let name = slot.find.title.clone();
             let id = slot.tab_id;
             let mut stop = false;
@@ -556,8 +560,13 @@ impl BitWave {
             let mut toggle = false;
             let mut silent = false;
             if shares {
-                end -= 126.;
-                stop = button(ui, b(end, 126.), "Zastavit", Some(Icon::Stop), FIELD, ROSE);
+                stop = if current && has_call && r.width() < 1040. {
+                    end -= 40.;
+                    icon_button(ui, b(end, 40.), Icon::Stop, "Zastavit sdílení", FIELD, ROSE)
+                } else {
+                    end -= 126.;
+                    button(ui, b(end, 126.), "Zastavit", Some(Icon::Stop), FIELD, ROSE)
+                };
                 end -= 6.;
             }
             if has_call {
@@ -614,7 +623,13 @@ impl BitWave {
                 &p,
                 status.left_center() + vec2(18., 0.),
                 if shares { Icon::Display } else { Icon::Phone },
-                if reconnecting { IRIS } else { MINT },
+                if reconnecting || (shares && !presenting) {
+                    IRIS
+                } else if presenting {
+                    AMBER
+                } else {
+                    MINT
+                },
             );
             fit_text(
                 &p,
@@ -629,6 +644,8 @@ impl BitWave {
                     "{} · {name}\nKliknutím se vrátíš do místnosti.",
                     if reconnecting {
                         "Obnovuji spojení v původní místnosti"
+                    } else if shares && !presenting {
+                        "Čekám na sdílení"
                     } else if shares && has_call {
                         "Hovor a sdílení"
                     } else if shares {
@@ -663,9 +680,11 @@ impl BitWave {
         }
         if current {
             let start = self.room_controls(ui, r.with_min_y(y), owner.is_some());
-            if owner.is_none() {
+            if owner.is_some() {
+                self.room_settings(ui, b(start, 110.), true);
+            } else {
                 end -= 110.;
-                self.room_settings(ui, b(end, 110.));
+                self.room_settings(ui, b(end, 110.), false);
                 let (short, full, color) = self.connection_status();
                 let width = (end - start - 8.).min(200.);
                 let status = b(end - width, width);
@@ -783,8 +802,8 @@ mod tests {
         a.session = Some(Session::start(title.into(), None));
         wait(ctx, a, |a| a.in_room() && !a.ticket.is_empty());
     }
-    fn bar(ctx: &Context, a: &mut BitWave, events: Vec<EventInput>) {
-        let _ = ctx.run(
+    fn bar(ctx: &Context, a: &mut BitWave, events: Vec<EventInput>) -> FullOutput {
+        ctx.run(
             RawInput {
                 screen_rect: Some(rect(0., 0., 860., 590.)),
                 events,
@@ -802,7 +821,7 @@ mod tests {
                     }
                 });
             },
-        );
+        )
     }
     use eframe::egui::Event as EventInput;
     fn click(ctx: &Context, a: &mut BitWave, x: f32, y: f32) {
@@ -1507,6 +1526,17 @@ mod tests {
         create(&ctx, &mut a, "Chat");
         let current = a.ticket.clone();
         assert!(a.remote_media());
+        for hidden in [false, true] {
+            a.hub.members_hidden = hidden;
+            let out = bar(&ctx, &mut a, vec![]);
+            for label in ["Soukromá", "Hovor · 0", "Zdroj"] {
+                assert!(
+                    out.shapes.iter().any(|entry| matches!(&entry.shape,
+                    Shape::Text(t) if t.pos.y >= 538. && t.galley.text() == label)),
+                    "{label}"
+                );
+            }
+        }
         a.with_owner(|owner| {
             assert_eq!(owner.find.title, "Zdroj");
             owner.stop_share();

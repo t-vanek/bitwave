@@ -18,6 +18,15 @@ pub(in crate::app) struct Sidebar {
 }
 
 impl Sidebar {
+    fn expand(&mut self, can_dock: bool) {
+        // A temporary drawer must not change the preferred desktop layout.
+        if can_dock {
+            self.collapsed = false;
+        }
+        self.drawer = !can_dock;
+        self.focus = true;
+    }
+
     pub fn clear(&mut self) {
         self.query.clear();
         self.kinds.clear();
@@ -77,10 +86,13 @@ impl Entry<'_> {
                 return ("Obnovuji spojení…".into(), IRIS);
             }
             if s.presenting {
-                return ("Sdílíš obrazovku".into(), MINT);
+                return ("Sdílíš obrazovku".into(), AMBER);
+            }
+            if s.requesting {
+                return ("Čekám na sdílení…".into(), IRIS);
             }
             if s.calling {
-                let n = s.room.members.values().filter(|m| m.listening).count();
+                let n = s.room.listener_count();
                 return (format!("V hovoru · {n}"), MINT);
             }
             if count == 0 {
@@ -265,9 +277,7 @@ impl Sidebar {
                 SELECTED,
                 MINT,
             ) {
-                self.collapsed = false;
-                self.drawer = !can_dock;
-                self.focus = true;
+                self.expand(can_dock);
             }
         } else {
             brand(&p, inner.left() + 4., top + 36.);
@@ -279,7 +289,9 @@ impl Sidebar {
                 INPUT,
                 SUB,
             ) {
-                self.collapsed = can_dock;
+                if can_dock {
+                    self.collapsed = true;
+                }
                 self.clear();
             }
             text(&p, inner.left() + 4., top + 96., "Místnosti", 19., TEXT);
@@ -359,8 +371,8 @@ impl Sidebar {
             room: &app.room,
             unread: app.alerts.unread,
             calling: app.call.is_some(),
-            presenting: app.requesting
-                || app.sharing.is_some()
+            requesting: app.requesting,
+            presenting: app.sharing.is_some()
                 || app.room.sharing.is_some() && app.room.sharing == app.me,
         };
         let rows = self.entries(
@@ -493,12 +505,15 @@ impl Entry<'_> {
         } else {
             pos2(tile.left() + 25., y)
         };
+        let presenting = self.live.as_ref().is_some_and(|s| s.presenting);
         let mark = self
             .saved
             .map(badge)
             .unwrap_or_else(|| title.chars().take(1).collect::<String>().to_uppercase());
         let badge_box = Rect::from_center_size(at, vec2(35., 35.));
-        let ink = if active {
+        let ink = if presenting {
+            AMBER
+        } else if active {
             MINT
         } else {
             color(title.bytes().map(u32::from).sum())
@@ -511,6 +526,13 @@ impl Entry<'_> {
             if mark.chars().count() > 2 { 12. } else { 15. },
             ink,
         );
+        if presenting {
+            // Keep the room icon and the top-right unread counter visible.
+            let screen = rect(at.x + 5., at.y + 8., 15., 10.);
+            p.rect_filled(screen.expand(2.), 3, bg);
+            panel(p, screen, 2, INK, AMBER);
+            p.rect_filled(rect(at.x + 9., at.y + 19., 7., 2.), 1, AMBER);
+        }
         if mini {
             if n > 0 {
                 let label = if n > 99 { "99+".into() } else { n.to_string() };
@@ -644,9 +666,7 @@ impl BitWave {
                     shortcut || before != i.events.len()
                 })
             {
-                nav.collapsed = false;
-                nav.drawer = !layout.can_dock;
-                nav.focus = true;
+                nav.expand(layout.can_dock);
             }
             if (nav.drawer
                 || ctx.memory(|m| m.has_focus(Id::new("sidebar-room-query")))
@@ -758,6 +778,7 @@ mod tests {
             room: &room,
             unread: 3,
             calling: false,
+            requesting: false,
             presenting: false,
         };
         let mut h = History::default();
@@ -850,6 +871,15 @@ mod tests {
         frame(&mut a, 1040., vec![]);
         click(&mut a, 1040., 201., 36.);
         assert!(a.hub.sidebar.collapsed && !a.hub.members_hidden);
+        frame(&mut a, 860., vec![]);
+        click(&mut a, 860., 32., 36.);
+        assert!(a.hub.sidebar.drawer && a.hub.sidebar.collapsed);
+        for _ in 0..3 {
+            frame(&mut a, 860., vec![]);
+        }
+        click(&mut a, 860., 240., 36.);
+        assert!(!a.hub.sidebar.drawer && a.hub.sidebar.collapsed);
+        frame(&mut a, 1040., vec![]);
         frame(&mut a, 1040., vec![E::Text("/".into())]);
         assert!(!a.hub.sidebar.collapsed && !a.hub.sidebar.drawer);
         assert_eq!(a.draft, "Koncept");

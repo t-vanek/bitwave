@@ -335,6 +335,71 @@ fn roster_tracks_members_and_keeps_composer_focus() {
 }
 
 #[test]
+fn drawer_keeps_keyboard_out_of_chat_until_dismissed() {
+    let ctx = Context::default();
+    let mut app = BitWave {
+        me: Some(1),
+        draft: "Koncept".into(),
+        ..Default::default()
+    };
+    app.find.ephemeral = true;
+    app.find.title = "Výpravy".into();
+    app.room.join(1, "Eva".into()).unwrap();
+    let frame = |app: &mut BitWave, events, modifiers| {
+        let area = rect(0., 0., 860., 538.);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(area),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let draft = ui.make_persistent_id("Napiš zprávu…");
+                    app.room_ui(ui, area, 1);
+                    if app.hub.sidebar.drawer {
+                        assert!(!ui.memory(|m| m.has_focus(draft)));
+                    }
+                });
+            },
+        );
+    };
+    let press = |app: &mut BitWave, key, modifiers| {
+        let events = [true, false]
+            .into_iter()
+            .map(|pressed| E::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers,
+            })
+            .collect();
+        frame(app, events, modifiers);
+        frame(app, vec![], Modifiers::NONE);
+    };
+    for modifiers in [Modifiers::NONE, Modifiers::SHIFT] {
+        frame(&mut app, vec![E::Text("/".into())], Modifiers::NONE);
+        frame(&mut app, vec![], Modifiers::NONE);
+        press(&mut app, Key::F, Modifiers::CTRL);
+        assert!(!app.media.search.open);
+        for _ in 0..35 {
+            press(&mut app, Key::Tab, modifiers);
+            assert!(app.hub.sidebar.drawer);
+        }
+        press(&mut app, Key::Escape, Modifiers::NONE);
+        assert!(!app.hub.sidebar.drawer);
+    }
+    frame(&mut app, vec![E::Text("/".into())], Modifiers::NONE);
+    frame(&mut app, vec![], Modifiers::NONE);
+    frame(&mut app, vec![E::Text("vypravy".into())], Modifiers::NONE);
+    press(&mut app, Key::Enter, Modifiers::NONE);
+    assert!(!app.hub.sidebar.drawer);
+    assert_eq!(app.draft, "Koncept");
+}
+
+#[test]
 fn full_roster_fits_beside_shared_video_with_audio() {
     let ctx = Context::default();
     let mut app = BitWave {

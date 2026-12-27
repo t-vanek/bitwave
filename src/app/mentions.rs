@@ -247,7 +247,7 @@ impl BitWave {
     pub(super) fn mention_picker(&mut self, ui: &Ui, composer: Rect, draft: &Response) {
         let clicking = self.media.mentions.visible
             && ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
-        if !draft.has_focus() && !clicking {
+        if !ui.is_enabled() || (!draft.has_focus() && !clicking) {
             self.media.mentions = Picker::default();
             return;
         }

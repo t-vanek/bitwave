@@ -294,7 +294,8 @@ impl BitWave {
             self.open_tab(Tab::Voice);
         }
         // A parked call has its own sound button next to the owner.
-        if !remote || !self.hub.owner_has_call() {
+        let parked_call = remote && self.hub.owner_has_call();
+        if !parked_call {
             let muted = self.voice_settings.silent();
             if icon_button(
                 ui,
@@ -312,7 +313,7 @@ impl BitWave {
             }
         }
         if !remote {
-            let voices = self.room.members.values().filter(|m| m.listening).count();
+            let voices = self.room.listener_count();
             let phone = control(if in_call { 4 } else { 3 });
             if let Some(call) = &self.call {
                 let live = call.mic();
@@ -390,7 +391,9 @@ impl BitWave {
         }
         start
             + 46.
-                * if remote {
+                * if parked_call {
+                    1.
+                } else if remote {
                     2.
                 } else if in_call {
                     5.

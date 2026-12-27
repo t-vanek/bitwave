@@ -57,6 +57,9 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 impl Room {
+    pub fn listener_count(&self) -> usize {
+        self.members.values().filter(|m| m.listening).count()
+    }
     pub fn other_pairs(&self) -> usize {
         let n = self.members.len().saturating_sub(1);
         n * n.saturating_sub(1) / 2
