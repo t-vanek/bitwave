@@ -184,6 +184,16 @@ impl Editor {
     }
 }
 pub(super) fn gear(ui: &Ui, r: Rect, id: impl std::hash::Hash, name: &str) -> bool {
+    gear_when(ui, r, id, name, true)
+}
+
+pub(super) fn gear_when(
+    ui: &Ui,
+    r: Rect,
+    id: impl std::hash::Hash,
+    name: &str,
+    visible: bool,
+) -> bool {
     let resp = ui
         .interact(r, ui.id().with(("room-gear", id)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -196,6 +206,9 @@ pub(super) fn gear(ui: &Ui, r: Rect, id: impl std::hash::Hash, name: &str) -> bo
         )
     });
     let active = resp.hovered() || resp.has_focus();
+    if !visible && !active {
+        return resp.clicked();
+    }
     if active {
         ui.painter().rect_filled(r, 8, ACTION);
     }

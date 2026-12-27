@@ -405,6 +405,7 @@ impl BitWave {
 
     pub(super) fn reading_chat(&self) -> bool {
         !self.social.open
+            && !self.hub.sidebar.drawer
             && !self.hub.background
             && self.media.at_end
             && self.alerts.focused

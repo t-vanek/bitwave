@@ -129,6 +129,7 @@ impl BitWave {
         if let Some(history) = self.find.history.as_mut() {
             history.reads.flush();
         }
+        self.hub.sidebar.clear();
         self.close_tabs();
         let keep = self.remote_media() || self.social.audio.is_some();
         if !keep {
@@ -1248,10 +1249,10 @@ impl BitWave {
 
     fn room_ui(&mut self, ui: &mut Ui, r: Rect, me: Peer) {
         let p = ui.painter().clone();
-        let layout = room_layout::RoomLayout::new(r, self.hub.members_hidden);
-        let mut rail = ui.new_child(UiBuilder::new().id_salt("room-rail").max_rect(layout.rail));
-        if self.room_rail(&mut rail, layout.rail, me) {
-            self.leave_room();
+        let layout =
+            room_layout::RoomLayout::new(r, self.hub.members_hidden, self.hub.sidebar.collapsed);
+        if self.room_sidebar(ui, &layout) {
+            self.add_room();
             return;
         }
         let close = layout.members.is_some_and(|panel| {

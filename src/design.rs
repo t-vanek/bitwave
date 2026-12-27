@@ -78,6 +78,7 @@ pub fn avatar(p: &Painter, at: Pos2, name: &str, id: u32) {
 
 #[derive(Clone, Copy)]
 pub enum Icon {
+    Sidebar,
     Members,
     Close,
     Shield,
@@ -129,6 +130,10 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
         );
     };
     match kind {
+        Icon::Sidebar => {
+            outline(-9., -7., 18., 14., 2);
+            path(&[(-3., -7.), (-3., 7.)]);
+        }
         Icon::Members => {
             p.circle_stroke(at + vec2(-3., -4.), 3.2, stroke);
             path(&[

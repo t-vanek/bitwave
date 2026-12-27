@@ -216,37 +216,46 @@ impl BitWave {
         close
     }
 
-    pub(super) fn room_rail(&mut self, ui: &mut Ui, r: Rect, me: Peer) -> bool {
+    pub(super) fn room_controls(&mut self, ui: &mut Ui, r: Rect, remote: bool) -> f32 {
         let p = ui.painter().clone();
-        let x = r.center().x;
-        p.rect_filled(r, 0, INPUT);
-        p.vline(r.right(), r.y_range(), Stroke::new(1_f32, BORDER));
-        brand_mark(&p, x - 16., r.top() + 35.);
+        let me = self.me.expect("active room");
+        let y = r.center().y;
+        let x = r.left() + 12.;
+        let profile = rect(x, y - 20., if r.width() >= 960. { 144. } else { 42. }, 40.);
         let (_, status, tint) = self.connection_status();
-        let dot = pos2(x + 14., r.top() + 49.);
-        p.circle_filled(dot, 6., INPUT);
+        let hit = ui
+            .interact(profile, ui.id().with("room-profile"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!("{} · Profil v místnosti\n{status}", self.name));
+        if hit.hovered() || hit.has_focus() {
+            p.rect_filled(profile, 9, FIELD);
+        }
+        let at = pos2(x + 19., y);
+        let picture = self.room.members[&me]
+            .profile
+            .and_then(|key| self.media.names.avatar(&key));
+        if !self.media.portraits.draw(ui, at, 34., picture) {
+            avatar(&p, at, &self.name, me);
+        }
+        let dot = at + vec2(12., 12.);
+        p.circle_filled(dot, 6., PANEL);
         p.circle_filled(dot, 4., tint);
-        ui.allocate_rect(rect(x - 20., r.top() + 15., 40., 40.), Sense::hover())
-            .on_hover_text(format!("BitWave · {status}"));
-        p.hline(
-            x - 19. ..=x + 19.,
-            r.top() + 66.,
+        if profile.width() > 42. {
+            fit_text(&p, rect(x + 44., y - 19., 98., 20.), &self.name, 14., TEXT);
+            text(&p, x + 44., y + 10., "Můj profil", 12., SUB);
+        }
+        if hit.clicked() {
+            self.open_tab(Tab::Room);
+        }
+        p.vline(
+            profile.right() + 5.,
+            y - 13. ..=y + 13.,
             Stroke::new(1_f32, BORDER),
         );
-
-        let control = |slot: usize| rect(x - 20., r.bottom() - 114. - slot as f32 * 48., 40., 40.);
-        let owner = self.hub.owner();
-        let top_slot = if owner.is_some() {
-            2
-        } else if self.call.is_some() {
-            4
-        } else {
-            3
-        };
-        let mut pins_bottom = control(top_slot).top() - 12.;
+        let mut start = profile.right() + 16.;
         if self.drift_audible() && self.room.sharing.is_none() {
-            let waves = rect(x - 23., pins_bottom - 30., 46., 25.);
-            pins_bottom -= 36.;
+            let waves = rect(start, y - 13., 46., 26.);
+            start += 52.;
             motion::waves(
                 ui,
                 waves,
@@ -261,18 +270,22 @@ impl BitWave {
                 self.open_tab(Tab::Notifications);
             }
         }
-        self.pinned_strip(
-            ui,
-            rect(
-                r.left() + 4.,
-                r.top() + 76.,
-                r.width() - 8.,
-                (pins_bottom - r.top() - 76.).max(0.),
-            ),
-        );
+        let in_call = self.call.is_some();
+        if in_call && r.width() >= 1160. && !remote {
+            fit_text(
+                &p,
+                rect(start, y - 19., 125., 20.),
+                &self.find.title,
+                14.,
+                MINT,
+            );
+            text(&p, start, y + 10., "V hovoru", 12., SUB);
+            start += 134.;
+        }
+        let control = |slot: usize| rect(start + slot as f32 * 46., y - 18., 40., 36.);
         if icon_button(
             ui,
-            control(top_slot),
+            control(0),
             Icon::Settings,
             "Nastavení zvuku",
             FIELD,
@@ -280,35 +293,27 @@ impl BitWave {
         ) {
             self.open_tab(Tab::Voice);
         }
-        let muted = self.voice_settings.silent();
-        if icon_button(
-            ui,
-            control(top_slot - 1),
-            if muted { Icon::Silent } else { Icon::Speaker },
-            if muted {
-                "Zapnout poslech"
-            } else {
-                "Vypnout poslech hovoru, sdílení a pozadí"
-            },
-            FIELD,
-            if muted { ROSE } else { TEXT },
-        ) {
-            self.toggle_sound();
-        }
-        if let Some(i) = owner {
+        // A parked call has its own sound button next to the owner.
+        if !remote || !self.hub.owner_has_call() {
+            let muted = self.voice_settings.silent();
             if icon_button(
                 ui,
-                control(0),
-                Icon::Arrow,
-                "K aktivní místnosti · Ovládání najdeš dole",
-                SELECTED,
-                MINT,
+                control(1),
+                if muted { Icon::Silent } else { Icon::Speaker },
+                if muted {
+                    "Zapnout poslech"
+                } else {
+                    "Vypnout poslech hovoru, sdílení a pozadí"
+                },
+                FIELD,
+                if muted { ROSE } else { TEXT },
             ) {
-                self.return_to_owner(i);
+                self.toggle_sound();
             }
-        } else {
+        }
+        if !remote {
             let voices = self.room.members.values().filter(|m| m.listening).count();
-            let phone = control(0);
+            let phone = control(if in_call { 4 } else { 3 });
             if let Some(call) = &self.call {
                 let live = call.mic();
                 let ptt = self.use_ptt();
@@ -360,7 +365,7 @@ impl BitWave {
                 p.circle_filled(at, 10., ACTION);
                 center(&p, at, &voices.to_string(), 12., TEXT);
             }
-            let share = control(1);
+            let share = control(if in_call { 3 } else { 2 });
             match (self.room.sharing, self.requesting) {
                 (Some(id), _) if id == me => {
                     if icon_button(ui, share, Icon::Stop, "Ukončit sdílení", FIELD, ROSE) {
@@ -383,18 +388,14 @@ impl BitWave {
                 }
             }
         }
-        p.hline(
-            x - 19. ..=x + 19.,
-            r.bottom() - 62.,
-            Stroke::new(1_f32, BORDER),
-        );
-        icon_button(
-            ui,
-            rect(x - 20., r.bottom() - 52., 40., 40.),
-            Icon::Exit,
-            "Opustit místnost",
-            INPUT,
-            ROSE,
-        )
+        start
+            + 46.
+                * if remote {
+                    2.
+                } else if in_call {
+                    5.
+                } else {
+                    4.
+                }
     }
 }

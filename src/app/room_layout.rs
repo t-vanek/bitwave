@@ -1,15 +1,25 @@
-//! Geometry in egui points, after removing the shared tab bar.
+//! Geometry in egui points, after removing the shared controls.
 use eframe::egui::*;
 
 pub(super) struct RoomLayout {
     pub rail: Rect,
+    pub can_dock: bool,
     pub main: Rect,
     pub members: Option<Rect>,
 }
 
 impl RoomLayout {
-    pub fn new(area: Rect, hidden: bool) -> Self {
-        let rail = area.with_max_x(area.left() + 64.);
+    pub fn new(area: Rect, hidden: bool, collapsed: bool) -> Self {
+        // Full panels at the default size, icon strip at minimum width.
+        let can_dock = hidden || area.width() >= 1040.;
+        let left = if collapsed || !can_dock {
+            64.
+        } else if hidden {
+            264.
+        } else {
+            (232. + (area.width() - 1040.) * 0.5).min(264.)
+        };
+        let rail = area.with_max_x(area.left() + left);
         let rest = area.with_min_x(rail.right());
         // Keep the original 548pt usable width plus two 24pt gutters at 860pt.
         let width = (rest.width() - 596.).clamp(200., 240.);
@@ -17,6 +27,7 @@ impl RoomLayout {
         let main = rest.with_max_x(members.map_or(rest.right(), |panel| panel.left()));
         Self {
             rail,
+            can_dock,
             main,
             members,
         }
@@ -93,32 +104,38 @@ mod tests {
         for width in 860..=1920 {
             let area = Rect::from_min_size(pos2(7., 0.), vec2(width as f32, 538.));
             for hidden in [false, true] {
-                let layout = RoomLayout::new(area, hidden);
-                let main = layout.main;
-                assert_eq!(layout.rail.right(), main.left());
-                assert!(main.width() - 48. >= 548.);
-                assert_eq!(layout.members.is_none(), hidden);
-                assert_eq!(
-                    layout.members.map_or(area.right(), |r| r.left()),
-                    main.right()
-                );
-                for unread in [false, true] {
-                    let h = Header::new(main, unread);
-                    assert!(h.title.width() >= 145.);
-                    assert!(h.security.width() >= 180.);
-                    let mut controls = vec![
-                        h.title, h.gear, h.security, h.search, h.pins, h.settings, h.invite,
-                        h.toggle,
-                    ];
-                    if !unread || h.unread != h.room_icon {
-                        controls.push(h.room_icon);
-                    }
-                    if unread {
-                        controls.push(h.unread);
-                    }
-                    for (i, r) in controls.iter().enumerate() {
-                        assert!(main.contains_rect(*r));
-                        assert!(!controls[..i].iter().any(|other| r.intersects(*other)));
+                for collapsed in [false, true] {
+                    let layout = RoomLayout::new(area, hidden, collapsed);
+                    assert_eq!(
+                        layout.rail.width() == 64.,
+                        collapsed || (!hidden && width < 1040)
+                    );
+                    let main = layout.main;
+                    assert_eq!(layout.rail.right(), main.left());
+                    assert!(main.width() - 48. >= 548.);
+                    assert_eq!(layout.members.is_none(), hidden);
+                    assert_eq!(
+                        layout.members.map_or(area.right(), |r| r.left()),
+                        main.right()
+                    );
+                    for unread in [false, true] {
+                        let h = Header::new(main, unread);
+                        assert!(h.title.width() >= 145.);
+                        assert!(h.security.width() >= 180.);
+                        let mut controls = vec![
+                            h.title, h.gear, h.security, h.search, h.pins, h.settings, h.invite,
+                            h.toggle,
+                        ];
+                        if !unread || h.unread != h.room_icon {
+                            controls.push(h.room_icon);
+                        }
+                        if unread {
+                            controls.push(h.unread);
+                        }
+                        for (i, r) in controls.iter().enumerate() {
+                            assert!(main.contains_rect(*r));
+                            assert!(!controls[..i].iter().any(|other| r.intersects(*other)));
+                        }
                     }
                 }
             }

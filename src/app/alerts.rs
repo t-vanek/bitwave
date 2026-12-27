@@ -440,9 +440,13 @@ impl BitWave {
         }
         let target = self.alerts.toast.as_ref().map(|t| t.target);
         let right_inset = if self.in_room() && !self.view.fullscreen {
-            room_layout::RoomLayout::new(ctx.content_rect(), self.hub.members_hidden)
-                .members
-                .map_or(0., |r| r.width())
+            room_layout::RoomLayout::new(
+                ctx.content_rect(),
+                self.hub.members_hidden,
+                self.hub.sidebar.collapsed,
+            )
+            .members
+            .map_or(0., |r| r.width())
         } else {
             0.
         };

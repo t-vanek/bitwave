@@ -4,14 +4,16 @@ Aplikace pro Windows 11 24H2 (sestavení 26100) nebo novější, x64, v Rustu a 
 
 ## Rozložení místnosti
 
-- **Vpravo** najdeš členy otevřené místnosti, jejich avatary a stav hovoru. Zelený rámeček ukazuje, kdo mluví. Křížkem seznam skryješ. Tlačítko s postavami a počtem členů v záhlaví ho znovu otevře. Volba platí pro všechny karty do ukončení aplikace.
-- **Vlevo** přepínáš oblíbené místnosti a ovládáš zvuk, mikrofon a sdílení obrazovky. Najetím na ikonu zobrazíš její funkci. Zeleným sluchátkem se připojíš k hovoru s vypnutým mikrofonem. Červeným sluchátkem zavěsíš. Tlačítko pod oddělovací čárou slouží k opuštění místnosti.
-- **Dole** zůstávají otevřené karty a Přátelé. Pokud voláš nebo sdílíš v jiné místnosti, najdeš tu ovládání původního přenosu. Seznam vpravo vždy odpovídá otevřenému chatu.
+- **Vpravo** najdeš členy otevřené místnosti, jejich avatary a stav hovoru. Zelený rámeček ukazuje, kdo mluví. Křížkem seznam skryješ. Tlačítko s postavami a počtem členů v záhlaví ho znovu otevře. Volba platí pro všechny místnosti do ukončení aplikace.
+- **Vlevo** přepínáš mezi připojenými a uloženými místnostmi. Každá se zobrazí jen jednou. Číslo v zeleném odznaku ukazuje nepřečtené zprávy. Najeď na řádek a hvězdičkou změň oblíbené. Pravým tlačítkem otevřeš nastavení a přiřazení do složky.
+- **Hledat místnost** funguje i bez české diakritiky. Když zrovna nepíšeš, stiskni **/** a zadej název. Enter otevře první výsledek, Esc zruší hledání. Filtry **Oblíbené** a **Složky** zúží výběr.
+- Tlačítkem vedle loga seznam sbalíš na ikony připojených a oblíbených místností. V úzkém okně se seznam vysune přes chat. Zavřeš ho výběrem místnosti, kliknutím mimo seznam nebo klávesou Esc.
+- **Dole** najdeš profil, nastavení zvuku, poslech, mikrofon, sdílení obrazovky a Přátele. Zeleným sluchátkem se připojíš k hovoru s vypnutým mikrofonem. Červeným zavěsíš. Pokud voláš nebo sdílíš v jiné místnosti, kliknutím na její název se vrátíš. Tlačítko úplně vpravo opustí otevřenou místnost.
 - **V záhlaví** najdeš hledání, připnuté zprávy, nastavení a kopírování pozvánky. V užším okně se některá tlačítka zobrazí jen jako ikony.
 
 ## Osobní nastavení místností v 0.66.0
 
-Klikni na ozubené kolečko vedle názvu chatu, na kartě v dolní liště, v oblíbených nebo v seznamu **Moje místnosti**. Uložené místnosti můžeš nastavit i bez připojení. U již připojené místnosti se otevře její chat. Probíhající hovor a sdílení zůstanou v původní místnosti.
+Klikni na ikonu nastavení vedle názvu chatu, na řádku v levém panelu nebo v seznamu **Moje místnosti**. Uložené místnosti můžeš nastavit i bez připojení. U již připojené místnosti se otevře její chat. Probíhající hovor a sdílení zůstanou v původní místnosti.
 
 - **Výchozí** přebírá aktuální nastavení aplikace. Kliknutím přepneš volbu na **Vlastní**. Dalším kliknutím vrátíš dědění. **Obnovit výchozí na této kartě** zruší jen přepisy zvolené kategorie. Změny potvrď přes **Uložit**. Křížek nebo Esc neuložené osobní volby zahodí.
 - **Vzhled** nabízí náhled barev, vzor a krytí pozadí, jas, kompaktní zprávy a omezení pohybu. Výchozí motiv nastavíš v aplikaci pod **Vzhled chatu**.
@@ -37,7 +39,7 @@ Na úvodní obrazovce je tlačítko **Přátelé** vedle loga. V místnosti ho n
 
 **Zmínky a psaní.** V chatu místnosti napiš `@`, šipkami vyber aktuální přezdívku a potvrď Enterem. Kliknutím můžeš vybrat i jméno s mezerami. `@everyone` osloví všechny v místnosti. Zmínky jsou součástí textu a starší text se při přejmenování nepřepisuje. Indikátor psaní se přenáší bez rozepsaného textu a po několika sekundách nečinnosti zmizí.
 
-**Oblíbené a složky.** Na úvodní obrazovce označ místnost hvězdičkou. Přes **Složky** vytvoříš nebo přejmenuješ složku. Pravým tlačítkem na místnost ji zařadíš do jedné složky. Současně může zůstat mezi oblíbenými. Zrušení složky zachová místnosti i zprávy. Toto uspořádání je soukromé pro dané zařízení.
+**Oblíbené a složky.** Na úvodní obrazovce nebo v levém panelu označ místnost hvězdičkou. Přes **Složky** vytvoříš nebo přejmenuješ složku. Pravým tlačítkem na místnost ji zařadíš do jedné složky. Současně může zůstat mezi oblíbenými. Zrušení složky zachová místnosti i zprávy. Toto uspořádání je soukromé pro dané zařízení.
 
 ## Šifrování identity a historie v 0.65.0
 
@@ -123,9 +125,9 @@ Od 0.64.0 má před obnovením přednost zámek aplikace nebo Windows, uspání 
 
 ## Více připojených místností v 0.58.0
 
-1. V otevřeném chatu klikni vlevo dole na **+ Místnost**. Můžeš otevřít uloženou místnost, přijmout pozvánku, vyhledat veřejnou místnost nebo vytvořit novou.
-2. Mezi připojenými místnostmi přepínáš kartami ve spodní liště. Když se všechny nevejdou, posuň lištu vodorovně. Kliknutí na připnutou místnost také ponechá ostatní připojené. Opětovné otevření stejné místnosti vybere už otevřený chat.
-3. **Opustit místnost** odpojí jen zobrazenou místnost. Ostatní dostupné chaty najdeš dál dole v liště.
+1. V otevřeném chatu klikni vlevo dole na **+ Přidat místnost** nebo na **+** ve sbaleném panelu. Můžeš otevřít uloženou místnost, přijmout pozvánku, vyhledat veřejnou místnost nebo vytvořit novou.
+2. Mezi připojenými místnostmi přepínáš v levém panelu. Delší seznam posuneš kolečkem myši. Na úvodní obrazovce zůstávají otevřené místnosti ve spodní liště. Opětovné otevření stejné místnosti vybere už otevřený chat.
+3. **Opustit místnost** odpojí jen zobrazenou místnost. Ostatní chaty zůstanou připojené.
 
 Každá místnost si během přepínání drží vlastní spojení, přezdívku, rozepsanou zprávu, historii a počty nepřečtených zpráv. Zprávy přicházejí i na pozadí. Kliknutí na upozornění v aplikaci otevře odpovídající chat. Ikona u hodin ukazuje součet nepřečtených zpráv připojených místností. Koncepty se při opuštění místnosti nebo ukončení aplikace zahodí.
 
@@ -216,7 +218,7 @@ V záložce **Najít** můžeš hledat podle názvu i místní přezdívky míst
 
 ## Přečtené zprávy v 0.50.0
 
-- Každá uložená místnost si pamatuje, kam jsi dočetl. Po návratu se chat otevře u první nepřečtené zprávy. Zelené číslo v seznamu **Moje místnosti**, na kartě **Najít** i v přepínači připnutých místností ukazuje počet zbývajících zpráv. Při více než 999 zprávách najeď na číslo myší.
+- Každá uložená místnost si pamatuje, kam jsi dočetl. Po návratu se chat otevře u první nepřečtené zprávy. Zelené číslo v seznamu **Moje místnosti**, na kartě **Najít** i v levém panelu místností ukazuje počet zbývajících zpráv. Při více než 999 zprávách najeď na číslo myší.
 - Počet v každé místnosti vychází z místně dostupných zpráv. Zprávy z doby nepřítomnosti přibudou po připojení a synchronizaci historie se členy místnosti. U místností bez sdílené historie se starší zprávy od ostatních nestahují.
 - Přečtení se zaznamená podle poslední zobrazené zprávy v aktivním chatu nebo v místním prohlížeči historie. Zprávy doručené na pozadí zůstávají nepřečtené. Tvoje vlastní zprávy, reakce, připnutí a úpravy počet nezvyšují. Smazáním nepřečtené zprávy se počet sníží.
 - Při prvním otevření po aktualizaci se původní místní historie považuje za přečtenou. BitWave ukládá pozici čtení a identifikátory nepřečtených zpráv do souboru `%LOCALAPPDATA%\OzvenaP2P\rooms.read` chráněného Windows DPAPI. Tyto údaje zůstávají v profilu Windows, ostatním členům se neposílají ani nejsou součástí záloh místností. Volba **Tuto návštěvu neukládat** uložený stav nemění. Zapomenutí místnosti ho odstraní.
