@@ -4,6 +4,18 @@ use super::*;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::OnceLock;
 
+// An explicitly empty BitWave setting also takes precedence over its legacy alias.
+pub(crate) fn network_env_os(key: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(format!("BITWAVE_{key}")).or_else(|| std::env::var_os(format!("OZVENA_{key}")))
+}
+
+pub(crate) fn network_env(key: &str) -> std::result::Result<String, std::env::VarError> {
+    network_env_os(key)
+        .ok_or(std::env::VarError::NotPresent)?
+        .into_string()
+        .map_err(std::env::VarError::NotUnicode)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Options {

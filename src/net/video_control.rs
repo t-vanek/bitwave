@@ -1,6 +1,7 @@
 use super::*;
 type Members = Vec<(Id, u64)>;
 struct Survey {
+    generation: u64,
     offer: Offer,
     nonce: u64,
     members: Members,
@@ -14,6 +15,7 @@ pub(super) struct VideoControl {
     last_request: Option<Instant>,
     last_force: Option<Instant>,
     last_probe: Option<Instant>,
+    last_survey: Option<Instant>,
     retry: bool,
 }
 fn due(last: Option<Instant>, millis: u64) -> bool {
@@ -83,7 +85,7 @@ impl Mesh {
         if shared.suspended() && matches!(shared.applied(), Some(Some(_))) {
             return;
         }
-        let Some(offer) = shared.desired() else {
+        let Some((generation, offer)) = shared.proposal() else {
             return;
         };
         let members: Members = self
@@ -96,9 +98,22 @@ impl Mesh {
             .video_control
             .survey
             .as_ref()
-            .is_none_or(|s| s.offer != offer || s.members != members)
+            .is_none_or(|s| s.generation != generation || s.offer != offer || s.members != members)
         {
-            shared.resolve(offer, None);
+            // The receiver rate-limits probes to 80 ms. Pace live resizes so
+            // dragging a window does not force the 500 ms resend path.
+            if self
+                .video_control
+                .survey
+                .as_ref()
+                .is_some_and(|s| s.offer.native != offer.native)
+                && !due(self.video_control.last_survey, 100)
+            {
+                return;
+            }
+            if !shared.resolve(generation, offer, None) {
+                return;
+            }
             let nonce = rand::random();
             let answers = BTreeMap::new();
             for &(id, _) in &members {
@@ -108,8 +123,10 @@ impl Mesh {
             tokio::task::spawn_blocking(move || {
                 let _ = bus.blocking_send(Incoming::EncoderCaps(stream, nonce, offer.probe(true)));
             });
+            self.video_control.last_survey = Some(Instant::now());
             self.video_control.retry = false;
             self.video_control.survey = Some(Survey {
+                generation,
                 offer,
                 nonce,
                 members,
@@ -149,7 +166,8 @@ impl Mesh {
             .get(&self.me)
             .and_then(|c| offer.select(*c, &viewers));
         s.done = true;
-        shared.resolve(offer, Some(agreed));
-        shared.force_key();
+        if shared.resolve(generation, offer, Some(agreed)) {
+            shared.force_key();
+        }
     }
 }

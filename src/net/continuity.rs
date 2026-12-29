@@ -42,13 +42,29 @@ async fn answer_local(
     roster: watch::Receiver<Vec<EndpointAddr>>,
 ) -> std::io::Result<()> {
     let mut network = autonet::Monitor::start();
+    // Two members can briefly own the same rank while the old roster's
+    // listener is being retired. Retry within the local lookup window
+    // before backing off on persistent bind errors.
+    let initial = Duration::from_millis(50);
+    let mut delay = initial;
     loop {
+        let start = std::time::Instant::now();
         tokio::select! {
-            _=network.changed()=>continue,
-            _=answer_on_interface(id,port,key,&roster)=>{
-                if roster.has_changed().is_err(){return Ok(());}
-                sleep(Duration::from_secs(5)).await;
+            _ = network.changed() => {
+                delay = initial;
+                continue;
             }
+            _ = answer_on_interface(id, port, key, &roster) => {}
+        }
+        if roster.has_changed().is_err() {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_secs(5) {
+            delay = initial;
+        }
+        tokio::select! {
+            _ = network.changed() => delay = initial,
+            _ = sleep(delay) => delay = (delay * 2).min(Duration::from_secs(5)),
         }
     }
 }
@@ -239,6 +255,53 @@ pub(super) async fn discover(ep: &Endpoint, ticket: Arc<Ticket>) -> Result<Vec<E
         sleep(Duration::from_millis(160)).await;
     }
     bail!("Místnost není dostupná. Ověř pozvánku a připojení.")
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn local_advertiser_recovers_when_previous_room_member_releases_slot() -> Result<()> {
+    // When the roster changes, the old member may still own the discovery
+    // slot during the replacement advertiser's first bind. Loopback only.
+    let mut slot_owner = None;
+    for _ in 0..8 {
+        let key = rand::random();
+        let id = slot(&key, 0).public();
+        if let Ok(guard) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, local_port(id))).await {
+            slot_owner = Some((key, id, guard));
+            break;
+        }
+    }
+    let (key, id, guard) = slot_owner.context("Cannot reserve a local test slot")?;
+    let (_tx, rx) = watch::channel(Vec::new());
+    let mut replacement = Box::pin(answer_local(id, 49152, key, rx));
+    tokio::select! {
+        biased;
+        _ = &mut replacement => bail!("Replacement advertiser stopped"),
+        _ = sleep(Duration::from_millis(50)) => {}
+    }
+    drop(guard);
+    let probe = async {
+        for _ in 0..3 {
+            let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            client
+                .send_to(id.as_bytes(), (Ipv4Addr::LOCALHOST, local_port(id)))
+                .await?;
+            let mut reply = [0; 3];
+            if let Ok(Ok((2, from))) =
+                timeout(Duration::from_millis(100), client.recv_from(&mut reply)).await
+                && from.port() == local_port(id)
+                && reply[..2] == 49152u16.to_be_bytes()
+            {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(220)).await;
+        }
+        bail!("Temporary port contention exhausted all three local invite attempts")
+    };
+    tokio::select! {
+        _ = replacement => bail!("Replacement advertiser stopped"),
+        result = probe => result,
+    }
 }
 
 #[cfg(test)]

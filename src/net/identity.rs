@@ -81,10 +81,7 @@ pub fn room_id(code: &str) -> Option<Hash> {
 }
 pub(super) fn location() -> Result<PathBuf> {
     ensure!(!cfg!(test), "V testu se používá izolovaná identita.");
-    let dir = std::env::var_os("LOCALAPPDATA")
-        .filter(|p| !p.is_empty())
-        .context("Chybí složka profilu Windows.")?;
-    Ok(PathBuf::from(dir).join("OzvenaP2P").join("wallet.dpapi"))
+    Ok(crate::vault::root()?.join("wallet.dpapi"))
 }
 fn atomic(file: &Path, bytes: &[u8]) -> Result<()> {
     durable::atomic(file, bytes)
@@ -312,7 +309,7 @@ pub fn verify_proof(value: &str) -> Result<[Hash; 2]> {
         value
             .trim()
             .strip_prefix("wrl1-")
-            .context("Potřebuji důkaz wrl1-.")?,
+            .context("Vlož platný důkaz o propojení identit.")?,
     )?;
     ensure!(bytes.len() > 128);
     let (body, sigs) = bytes.split_at(bytes.len() - 128);
@@ -539,9 +536,10 @@ pub fn backup(file: &Path, password: &str) -> Result<usize> {
     })?;
     ensure!(copy.root.is_some(), "Identita zatím nevznikla.");
     ensure!(
-        file.extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("wridentity")),
-        "Vyber soubor .wridentity."
+        file.extension().is_some_and(
+            |s| s.eq_ignore_ascii_case("bwidentity") || s.eq_ignore_ascii_case("wridentity")
+        ),
+        "Ulož zálohu identity s příponou .bwidentity."
     );
     atomic(file, &seal(&mut copy, password)?)?;
     Ok(copy.rooms.len())

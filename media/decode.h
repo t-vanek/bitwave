@@ -2,6 +2,7 @@
 #include "parser.h"
 
 struct Decoder : DeviceUser {
+    std::shared_ptr<WaitCache> waits = std::make_shared<WaitCache>();
     ComPtr<ID3D12VideoDevice> vd;
     ComPtr<ID3D12VideoDecoder> codec;
     ComPtr<ID3D12VideoDecoderHeap> heap;
@@ -11,10 +12,39 @@ struct Decoder : DeviceUser {
         Compute display;
         Tex upload, stream, stats, output;
         UINT streamCapacity = 0;
+        av1_buffers::Capacity streamPolicy;
         uint8_t *dst = nullptr;
         const D3D12_QUERY_DATA_VIDEO_DECODE_STATISTICS *status = nullptr;
     } slots[Depth];
-    UINT64 head = 0, tail = 0;
+    av1_buffers::DisplayRing<Depth> ring;
+    av1_buffers::HdrOutput hdrOutput;
+    void setHdr(bool enabled) {
+        if (enabled == hdrOutput.enabled)
+            return;
+        hdrOutput.enabled = enabled;
+        // Submitted frames own immutable descriptors until pop sees their
+        // display fence. Idle slots can release their HDR output immediately.
+        if (!enabled)
+            for (UINT i = ring.queued; i < Depth; ++i)
+                slots[ring.index(i)].display.dropHdr();
+    }
+    void trim() {
+        if (!ring.trim(vram::underPressure()))
+            return;
+        for (UINT i = 2; i < Depth; ++i) {
+            auto &s = slots[i];
+            if (!s.display.image)
+                continue;
+            s.display.dropOutputs();
+            s.output.Reset();
+            s.upload.Reset();
+            s.stream.Reset();
+            s.streamCapacity = 0;
+            s.streamPolicy = {};
+            s.dst = nullptr;
+            ++vram::shrinks;
+        }
+    }
     Graphics transfer;
     Tex refs[3];
     Point pending() const {
@@ -61,7 +91,18 @@ struct Decoder : DeviceUser {
             D3D12_QUERY_HEAP_DESC desc = {D3D12_QUERY_HEAP_TYPE_VIDEO_DECODE_STATISTICS, 1, 0};
             CHECK(device->CreateQueryHeap(&desc, IID_PPV_ARGS(&query)));
         }
+        // configure() only runs on a drained ring. Release the old format
+        // before allocating a second set of potentially large references.
         heap.Reset();
+        for (auto &ref : refs)
+            ref.Reset();
+        for (auto &s : slots) {
+            s.output.Reset();
+            if (width != w || height != h)
+                s.display.dropOutputs();
+            else if (mode != HDR10)
+                s.display.dropHdr();
+        }
         D3D12_VIDEO_DECODER_HEAP_DESC hd = {0, q.Configuration, w, h, q.DecodeFormat, q.FrameRate, 0, 8};
         CHECK(vd->CreateVideoDecoderHeap(&hd, IID_PPV_ARGS(&heap)));
         separate =
@@ -76,8 +117,6 @@ struct Decoder : DeviceUser {
                               : D3D12_RESOURCE_FLAG_NONE;
         for (UINT i = 0; i < 3; i++)
             refs[i] = array && i ? refs[0] : texture(w, th, q.DecodeFormat, flags, array ? 3 : 1);
-        for (auto &s : slots)
-            s.output.Reset();
         width = w;
         height = h;
     }
@@ -87,21 +126,26 @@ struct Decoder : DeviceUser {
         if (!job.stats) {
             job.stats = buffer(sizeof(D3D12_QUERY_DATA_VIDEO_DECODE_STATISTICS), true);
             job.status = (const D3D12_QUERY_DATA_VIDEO_DECODE_STATISTICS *)mapped(job.stats.Get());
-            job.display.setup("display", true, tail % Depth ? &slots[0].display : nullptr);
+            job.display.setup(media_cs::Kernel::Display, &job == &slots[0] ? nullptr : &slots[0].display);
         }
         if ((separate || array) && !job.output) {
             auto d = refs[0]->GetDesc();
             job.output = texture(width, d.Height, d.Format);
         }
         UINT size = (frame.bytes + 127) & ~127u;
-        if (size > streamCapacity) {
-            auto next = std::max(65536u, std::bit_ceil(size));
+        // A slot is recycled only after pop() observed its display fence.
+        // This also covers the upstream decode and upload for this slot.
+        const auto next = job.streamPolicy.target(streamCapacity, size, vram::underPressure());
+        if (next != streamCapacity) {
             auto newStream = buffer(next);
             auto staging =
                 resource(newStream->GetDesc(), D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
+            auto ptr = mapped(staging.Get(), true);
             upload = std::move(staging);
             stream = std::move(newStream);
-            job.dst = mapped(upload.Get(), true);
+            job.dst = ptr;
+            if (next < streamCapacity)
+                ++vram::shrinks;
             streamCapacity = next;
         }
         auto dst = job.dst;
@@ -112,8 +156,11 @@ struct Decoder : DeviceUser {
         transfer.list->CopyBufferRegion(stream.Get(), 0, upload.Get(), 0, size);
         transfer.submit();
         dec.after(transfer);
-        if (tail)
-            dec.after(slots[(tail - 1) % Depth].display.cmd);
+        // Separate output: render() reads only job.output. All DPB accesses
+        // stay on the decode queue, so the prior display can run concurrently.
+        // Otherwise render() reads the reference texture or one array slice.
+        if (ring.queued && !separate)
+            dec.after(slots[ring.index(ring.queued - 1)].display.cmd);
     }
     void barrier(UINT index, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
         if (!array)
@@ -184,7 +231,11 @@ struct Decoder : DeviceUser {
         auto nv = output ? output.Get() : refs[current].Get();
         display.view(nv, color ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM, 0);
         display.view(nv, color ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R8G8_UNORM, 1);
-        display.resize(w, h, color == HDR10);
+        auto now = GetTickCount64();
+        bool high = hdrOutput.requested(color == HDR10, now);
+        display.resize(w, h, high);
+        if (high && !display.hdr)
+            hdrOutput.defer(now);
         auto &c = display.cmd;
         c.begin();
         // Only tier 1 without a separate output needs to extract the array slice.
@@ -205,17 +256,17 @@ struct Decoder : DeviceUser {
         c.transition(display.image.Get(), common, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (display.hdr)
             c.transition(display.hdr.Get(), common, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        display.dispatch(w, h, width, height, 0, 0, 0, color);
+        display.dispatch(w, h, width, height, 0, display.hdr ? 1u : 0u, 0, color);
         if (display.hdr)
             c.transition(display.hdr.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, common);
         c.transition(display.image.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, common);
         c.transition(nv, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, common);
         c.submit();
     }
-    Point completion() const { return slots[head % Depth].display.cmd.point(); }
+    Point completion() const { return slots[ring.index()].display.cmd.point(); }
     int pop(ID3D12Resource **result, ID3D12Resource **hdr) {
-        VALID(head < tail);
-        auto &job = slots[head % Depth];
+        VALID(ring.queued);
+        auto &job = slots[ring.index()];
         auto end = completion();
         if (!end.complete())
             return 0;
@@ -223,16 +274,22 @@ struct Decoder : DeviceUser {
         VALID(job.status->Status == D3D12_VIDEO_DECODE_STATUS_OK);
         *result = Tex(job.display.image).Detach();
         *hdr = Tex(job.display.hdr).Detach();
-        ++head;
+        if (color == HDR10 && !job.display.hdr)
+            ++media71::sdrOnly;
+        if (!hdrOutput.enabled)
+            job.display.dropHdr();
+        ring.pop();
         return 1;
     }
     int push(const uint8_t *src, int n, int key, UINT w, UINT h, UINT expected) {
+        VALID(!media71::lost.load());
         VALID(src && n > 0);
-        if (tail - head == Depth) {
+        if (ring.queued == Depth) {
             ++pressure;
             return 0;
         }
-        auto &job = slots[tail % Depth];
+        trim();
+        auto &job = slots[ring.index(ring.queued)];
         av1::Picture frame({src, size_t(n)}, sequence, key != 0);
         auto &s = frame.seq;
         VALID(w >= 16 && h >= 16 && w <= s.w && h <= s.h && !(w % 2) && !(h % 2) && s.w - w < 64 &&
@@ -240,7 +297,7 @@ struct Decoder : DeviceUser {
         VALID(s.color == expected);
         if (width != s.w || height != s.h || color != s.color) {
             VALID(frame.key);
-            if (head != tail)
+            if (ring.queued)
                 return 0;
             configure(s.w, s.h, s.color);
         }
@@ -248,7 +305,7 @@ struct Decoder : DeviceUser {
         fill(frame, job);
         submit(frame, current, job);
         render(current, w, h, job);
-        ++tail;
+        ++ring.queued;
         sequence = s;
         last = current;
         return 1;
@@ -264,6 +321,10 @@ API Decoder *oz_decoder() {
     }
 }
 API void oz_drop_decoder(Decoder *d) { retire(d); }
+API void oz_hdr71(Decoder *d, UINT enabled) {
+    if (d && !media71::lost.load())
+        d->setHdr(enabled != 0);
+}
 API int oz_input19(Decoder *d, const uint8_t *src, int n, int key, UINT w, UINT h, UINT mode) {
     try {
         return d->push(src, n, key, w, h, mode);
@@ -283,7 +344,7 @@ API int oz_arm19(void *handle, int decoder, Wake wake, void *context) {
     auto d = static_cast<Decoder *>(handle);
     auto e = static_cast<Encoder *>(handle);
     Point p = decoder ? d->completion() : e->jobs[e->head % Depth].end;
-    return p.arm(wake, context);
+    return p.arm(wake, context, decoder ? d->waits : e->waits);
 }
 // Test diagnostics. Only a single selected pixel is copied to verify color.
 API int oz_pixel(ID3D12Resource *tex, UINT x, UINT y, uint8_t *rgba) {

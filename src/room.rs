@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 pub type Id = u32;
 pub const CAPACITY: usize = 10;
-pub const CHAT_LIMIT: usize = 2000;
+pub const CHAT_LIMIT: usize = 16_384;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Member {
@@ -124,11 +124,10 @@ impl Room {
         let member = self.members.get_mut(&id).ok_or("Neznámý uživatel.")?;
         match action {
             Action::Chat(text) => {
-                let text = text.trim();
-                if text.is_empty() || text.chars().count() > CHAT_LIMIT {
+                if text.trim().is_empty() || text.chars().count() > CHAT_LIMIT {
                     return Err("Zpráva je prázdná nebo příliš dlouhá.");
                 }
-                return Ok(Event::Message(id, member.name.clone(), text.to_owned()));
+                return Ok(Event::Message(id, member.name.clone(), text));
             }
             Action::Call { listening, mic } => {
                 member.listening = listening;

@@ -8,6 +8,16 @@ const MEMBERS: [(&str, &str); 4] = [
     ("adam", "Adam"),
 ];
 
+// Name, background, panel and accent from the desktop client's theme palette.
+pub const THEMES: [(&str, &str, &str, &str); 6] = [
+    ("Fluent Dark", "#14171e", "#1b222c", "#72f4c9"),
+    ("Emerald", "#0e131c", "#161e2b", "#60e6c1"),
+    ("Ocean", "#09131f", "#102338", "#70caff"),
+    ("Midnight", "#100f20", "#1b1a31", "#bba4ff"),
+    ("Graphite", "#151617", "#202124", "#ffc47a"),
+    ("OLED", "#000000", "#0a0a0c", "#63efd0"),
+];
+
 pub struct Mode {
     pub id: &'static str,
     title: &'static str,
@@ -23,7 +33,7 @@ pub const MODES: [Mode; 3] = [
         title: "Sdílení",
         icon: "screen",
         reply: "Ten výhled je nádherný! 😍",
-        description: "Ukaž ostatním jedno okno i se zvukem aplikace, nebo celý monitor bez systémového zvuku. V místnosti může vysílat vždy jeden člověk.",
+        description: "Sdílej okno se zvukem aplikace nebo celý monitor bez systémového zvuku. S vhodnou grafikou a připojením zvládne BitWave až 4K HDR při 60 FPS.",
         scene: screen,
     },
     Mode {
@@ -31,7 +41,7 @@ pub const MODES: [Mode; 3] = [
         title: "Hovor",
         icon: "mic",
         reply: "Už vás slyším, můžeme hrát!",
-        description: "Nejdřív se připojíš jen k poslechu. Mikrofon zapneš, až budeš chtít mluvit. Můžeš si nastavit i mluvení při držení klávesy.",
+        description: "Připojíš se se ztlumeným mikrofonem. Každému můžeš nastavit vlastní hlasitost. I z jiného chatu se jedním kliknutím vrátíš do hovoru.",
         scene: call,
     },
     Mode {
@@ -39,7 +49,7 @@ pub const MODES: [Mode; 3] = [
         title: "Chat",
         icon: "chat",
         reply: "Platí, za chvíli jsem tam.",
-        description: "Odpověz na konkrétní zprávu, přidej reakci nebo pošli obrázek. Důležité zprávy si můžeš připnout a v historii vyhledávat.",
+        description: "Přes Ctrl + K najdeš zprávy, lidi i místnosti. Kamarádovi můžeš napsat nebo zavolat soukromě, když jste oba online.",
         scene: chat,
     },
 ];
@@ -53,9 +63,17 @@ pub fn room() -> Markup {
                     .room-bar {
                         (icon("lock")) "Herní večer"
                         span.members { (icon("users")) (MEMBERS.len()) " / 10" }
-                        span.encrypted { (icon("shield")) "Šifrováno" }
+                        span.encrypted { (icon("shield")) span { "Šifrováno" } }
+                        label.theme {
+                            (icon("palette"))
+                            select name="motiv" aria-label="Motiv ukázky" title="Vyzkoušej si jiný motiv" {
+                                @for (name, ..) in THEMES {
+                                    option value=(name) { (name) }
+                                }
+                            }
+                        }
                     }
-                    (sidebar())
+                    (rooms())
                     .stage {
                         @for mode in MODES {
                             div id=(mode.id) data-mode=(mode.id) {
@@ -70,6 +88,7 @@ pub fn room() -> Markup {
                             }
                         }
                     }
+                    (members())
                 }
             }
             .modes role="radiogroup" aria-label="Přepnout ukázku" {
@@ -90,7 +109,20 @@ pub fn room() -> Markup {
     }
 }
 
-fn sidebar() -> Markup {
+fn rooms() -> Markup {
+    html! {
+        .rooms aria-hidden="true" {
+            .side-title { "Místnosti" }
+            .room.selected { (icon("gamepad")) "Herní večer" }
+            .room { (icon("chat")) "Deskovky" span { "2" } }
+            .room { (icon("headset")) "Hudební klub" }
+            .room { (icon("users")) "Náš tým" }
+            .connection { (icon("headset")) "V hovoru" }
+        }
+    }
+}
+
+fn members() -> Markup {
     html! {
         .side aria-hidden="true" {
             .side-title { "V hovoru " span { (MEMBERS.len()) } }
@@ -105,7 +137,6 @@ fn sidebar() -> Markup {
                     }
                 }
             }
-            .connection { (icon("headset")) "Hovor připojen" }
         }
     }
 }
@@ -151,7 +182,7 @@ fn chat() -> Markup {
     html! {
         .scene.conversation {
             p { b { "Matěj" } "Co si dneska zahrajeme?" }
-            p.mine { b { "Adam" } "Prozkoumáme ty ostrovy?" }
+            p.mine { b { "Ty" } "Prozkoumáme ty ostrovy?" }
             p { b { "Eliška" } "Jasně! Kde se potkáme?" }
             p { b { "Fox" } "U toho hradu nad vodopádem." }
         }

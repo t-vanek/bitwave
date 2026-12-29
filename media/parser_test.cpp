@@ -8,6 +8,8 @@
 #include <vector>
 #include <stdexcept>
 #include <bit>
+#include <algorithm>
+#include "av1_buffers.h"
 using Bytes = std::vector<uint8_t>;
 #define VALID(x)                                                                                             \
     do {                                                                                                     \
@@ -59,8 +61,79 @@ static void reject(av1::View v, bool key = true) {
     }
     throw std::runtime_error("invalid packet accepted");
 }
+static void checkOutputPolicy() {
+    using namespace av1_buffers;
+    HdrOutput hdr;
+    VALID(hdr.requested(true, 0) && !hdr.requested(false, 0));
+    hdr.enabled = false;
+    VALID(!hdr.requested(true, 100));
+    hdr.enabled = true;
+    hdr.defer(100);
+    VALID(!hdr.requested(true, 2099) && hdr.requested(true, 2100));
+    VALID(!hdr.requested(false, 2100));
+
+    DisplayRing<4> ring;
+    for (UINT i = 0; i < 24; ++i) {
+        VALID(ring.trim(true));
+        VALID(ring.index() == i % 2);
+        ++ring.queued;
+        ring.pop();
+    }
+    // A wrapped burst restoring the full queue cannot discard any live
+    // slot, even if pressure rises halfway through the burst.
+    for (UINT start = 0; start < 4; ++start) {
+        ring.first = start;
+        VALID(!ring.trim(false));
+        for (UINT i = 0; i < 4; ++i) {
+            VALID(ring.index(ring.queued) == (start + i) % 4);
+            ++ring.queued;
+            VALID(!ring.trim(true));
+        }
+        for (UINT i = 0; i < 4; ++i) {
+            VALID(!ring.trim(true));
+            VALID(ring.index() == (start + i) % 4);
+            ring.pop();
+        }
+        for (UINT i = 0; i < 24; ++i) {
+            VALID(!ring.trim(true));
+            VALID(ring.index() < 2);
+            ++ring.queued;
+            ring.pop();
+        }
+        VALID(ring.trim(true) && ring.index() == start % 2);
+    }
+}
+static void checkBufferPolicy() {
+    using namespace av1_buffers;
+    Forecast prediction;
+    prediction.observe(true, 1200000);
+    auto key = prediction.bytes[1];
+    VALID(key >= 1200000 && prediction.bytes[0] == 65536);
+    prediction.observe(false, 220000);
+    VALID(prediction.bytes[1] == key && prediction.bytes[0] >= 220000);
+    prediction.observe(false, 1024);
+    VALID(prediction.bytes[0] > 65536 && prediction.bytes[0] < 220000);
+    VALID(!congested(1000, 0, true));
+    VALID(!congested(899, 1000, false) && congested(900, 1000, false));
+    VALID(congested(801, 1000, true) && !congested(800, 1000, true));
+    for (bool tight : {false, true}) {
+        Capacity policy;
+        const auto initial = policy.target(0, 900000, tight);
+        VALID(initial == (1u << 20));
+        const int threshold = tight ? 12 : 90;
+        for (int i = 1; i < threshold; ++i)
+            VALID(policy.target(initial, 1400, tight) == initial);
+        // A new spike cancels the pending downsize.
+        VALID(policy.target(initial, 800000, tight) == initial);
+        for (int i = 1; i < threshold; ++i)
+            VALID(policy.target(initial, 1400, tight) == initial);
+        VALID(policy.target(initial, 1400, tight) == 65536);
+    }
+}
 int main() {
     try {
+        checkBufferPolicy();
+        checkOutputPolicy();
         Writer w;
         for (int mask = 0; mask < 12; mask++) {
             w.color = mask / 4;

@@ -1,4 +1,6 @@
 use crate::{net::*, room::*};
+mod downloads;
+mod files;
 use std::time::{Duration, Instant};
 
 fn wait(s: &Session, what: &str, mut accept: impl FnMut(&Output) -> bool) -> Output {
@@ -14,6 +16,46 @@ fn wait(s: &Session, what: &str, mut accept: impl FnMut(&Output) -> bool) -> Out
             return o;
         }
     }
+}
+
+#[test]
+fn room_customization_survives_creator_departure() {
+    use custom::*;
+    let (a, _, invite) = open("Petr", None);
+    let Output::Settings(board) = wait(
+        &a,
+        "owner",
+        |o| matches!(o,Output::Settings(b) if b.owner().is_some()),
+    ) else {
+        unreachable!()
+    };
+    let author = board.owner().unwrap();
+    let (b, _, _) = open("Eva", Some(&invite));
+    full(&a, 2);
+    let style = Style {
+        title: "Sever".into(),
+        banner: Art {
+            frames: 1,
+            data: vec![44; 288 * 72 * 2],
+        },
+        ..Default::default()
+    };
+    a.tx.try_send(Input::Settings(Box::new(
+        board.edit(author, Value::Style(style)),
+    )))
+    .unwrap();
+    let check = |s: &Session| {
+        wait(
+            s,
+            "banner",
+            |o| matches!(o,Output::Settings(v) if v.owner()==Some(author) && v.style().is_some_and(|s|s.title=="Sever" && s.banner.data.len()==41472)),
+        );
+    };
+    check(&b);
+    drop(a);
+    state(&b, "left", |r| r.members.len() == 1);
+    let (c, _, _) = open("Jan", Some(&invite));
+    check(&c);
 }
 
 fn action(s: &Session, a: Action) {
@@ -86,11 +128,42 @@ fn transfer_signed_update() {
     for s in [&a, &b, &c] {
         full(s, 3);
     }
-    b.tx.try_send(Input::Fetch).unwrap();
-    let Output::Update(version) = wait(&b, "update", |o| matches!(o, Output::Update(_))) else {
-        unreachable!()
-    };
-    assert_eq!(version.unwrap(), crate::updates::CURRENT);
+    let (tx, rx) = std::sync::mpsc::channel();
+    b.tx.try_send(Input::UpdatePeers(tx)).unwrap();
+    let peers = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(peers.len(), 2);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let progress = std::sync::Arc::<crate::updates::Progress>::default();
+    let offer = rt
+        .block_on(crate::updates::check(
+            peers.clone(),
+            progress.clone(),
+            false,
+            0,
+            true,
+        ))
+        .unwrap();
+    assert!(matches!(offer, crate::updates::Outcome::Offered(_)));
+    assert_eq!(progress.bytes.load(std::sync::atomic::Ordering::Acquire), 0);
+    let download = rt
+        .block_on(crate::updates::check(
+            peers,
+            progress.clone(),
+            true,
+            0,
+            true,
+        ))
+        .unwrap();
+    assert!(
+        matches!(download,crate::updates::Outcome::Stored(v) if v.to_string()==crate::updates::CURRENT)
+    );
+    assert_eq!(
+        progress.bytes.load(std::sync::atomic::Ordering::Acquire),
+        std::fs::metadata(&source).unwrap().len()
+    );
     assert!(std::fs::read(cache).unwrap() == std::fs::read(source).unwrap());
 }
 
@@ -594,6 +667,43 @@ fn full_mesh_media_and_same_invite() {
 }
 
 #[test]
+fn custom_role_revocation_stops_active_screen_on_both_clients() {
+    use custom::*;
+    let (a, _, invite) = open("Adam", None);
+    let Output::Settings(board) = wait(
+        &a,
+        "signed policy",
+        |o| matches!(o,Output::Settings(b) if b.owner().is_some()),
+    ) else {
+        unreachable!()
+    };
+    let (b, _, _) = open("Eva", Some(&invite));
+    full(&a, 2);
+    full(&b, 2);
+    action(&b, Action::Share(true));
+    for peer in [&a, &b] {
+        state(peer, "live", |r| r.sharing.is_some());
+    }
+    let change = board.edit(
+        board.owner().unwrap(),
+        Value::Policy(Policy {
+            default: 3,
+            ..Default::default()
+        }),
+    );
+    a.tx.try_send(Input::Settings(Box::new(change))).unwrap();
+    for peer in [&a, &b] {
+        state(peer, "role revoked", |r| r.sharing.is_none());
+    }
+    action(&b, Action::Share(true));
+    wait(
+        &b,
+        "guest blocked",
+        |o| matches!(o,Output::Report(Event::Notice(msg)) if msg.contains("Role nepovoluje")),
+    );
+}
+
+#[test]
 fn simultaneous_shares_converge() {
     let (a, _, code) = open("Adam", None);
     let (b, _, _) = open("Bob", Some(&code));
@@ -783,6 +893,161 @@ fn hardware_av1_repair_over_mesh() {
     until("restarted", || b.latest.borrow().is_some());
 }
 
+#[test]
+fn klipy_reference_and_reply_survive_history_without_a_file() {
+    let (a, _, code) = open("Jan", None);
+    let (b, _, _) = open("Eva", Some(&code));
+    full(&a, 2);
+    full(&b, 2);
+    let id = crate::klipy::Id::new(crate::klipy::Kind::Gif, "hello--ktag").unwrap();
+    let text = id.message("Na zdraví!");
+    action(&a, Action::Chat(text.clone()));
+    let Output::Post(original) = wait(
+        &b,
+        "KLIPY message",
+        |o| matches!(o,Output::Post(p) if p.body==text),
+    ) else {
+        unreachable!()
+    };
+    assert!(!original.historical && original.image.is_none() && original.details.file.is_none());
+    let target = original.details.id;
+    let reply = crate::klipy::Id::new(crate::klipy::Kind::Meme, "party")
+        .unwrap()
+        .message("");
+    b.tx.try_send(Input::Change(archive::Change::Reply(
+        target,
+        reply.clone(),
+        None,
+    )))
+    .unwrap();
+    wait(
+        &a,
+        "KLIPY reply",
+        |o| matches!(o,Output::Post(p) if p.details.reply==Some(target) && p.body==reply && p.image.is_none()),
+    );
+    let (c, _, _) = open("Tom", Some(&code));
+    wait(
+        &c,
+        "KLIPY history",
+        |o| matches!(o,Output::Post(p) if p.historical && p.details.reply==Some(target) && p.body==reply && p.image.is_none() && p.details.file.is_none()),
+    );
+}
+
+#[test]
+fn markdown_utf8_limit_survives_transfer_edit_and_history() {
+    let (a, _, code) = open("Jan", None);
+    let (b, _, _) = open("Eva", Some(&code));
+    full(&a, 2);
+    full(&b, 2);
+    let text = "😀".repeat(crate::room::CHAT_LIMIT);
+    action(&a, Action::Chat(text.clone()));
+    let Output::Post(original) = wait(
+        &b,
+        "long post",
+        |o| matches!(o,Output::Post(p) if p.body==text && p.details.markdown),
+    ) else {
+        unreachable!()
+    };
+    let edited = format!("  \n**{}**\n\t", "🙂".repeat(crate::room::CHAT_LIMIT - 9));
+    let id = original.details.id;
+    a.tx.try_send(Input::Change(archive::Change::Edit(id, edited.clone())))
+        .unwrap();
+    wait(
+        &b,
+        "long edit",
+        |o| matches!(o,Output::Post(p) if p.details.id == id && p.body==edited),
+    );
+    let (c, _, _) = open("Tom", Some(&code));
+    wait(
+        &c,
+        "long history",
+        |o| matches!(o,Output::Post(p) if p.historical && p.details.id == id && p.details.markdown && p.body==edited),
+    );
+}
+
+#[test]
+fn receipts_group_revision_delivery_and_read() {
+    use crate::net::receipts::{Event as Notice, Receipt, Revision};
+    let (a, _, code) = open("Jana", None);
+    let (b, _, _) = open("Petr", Some(&code));
+    let (c, _, _) = open("Eva", Some(&code));
+    full(&a, 3);
+    full(&b, 3);
+    full(&c, 3);
+    action(&a, Action::Chat("Verze A".into()));
+    let Output::Receipt(Notice::Dispatch {
+        revision,
+        targets,
+        queued,
+        ..
+    }) = wait(&a, "dispatch", |o| {
+        matches!(o, Output::Receipt(Notice::Dispatch { .. }))
+    })
+    else {
+        unreachable!()
+    };
+    assert!(queued);
+    assert_eq!(targets.len(), 2);
+    let receive = |s: &Session, version: &str| {
+        let Output::Post(p) = wait(
+            s,
+            version,
+            |o| matches!(o,Output::Post(p) if p.body==version),
+        ) else {
+            unreachable!()
+        };
+        p
+    };
+    let p = receive(&b, "Verze A");
+    let q = receive(&c, "Verze A");
+    assert_eq!(Revision::of(&p), revision);
+    assert!(p.details.receipt_due && q.details.receipt_due);
+    let ack = |s: &Session, r, read| {
+        s.tx.try_send(Input::Confirm(
+            p.key,
+            vec![Receipt {
+                revision: r,
+                read,
+                at: None,
+            }],
+            false,
+        ))
+        .unwrap()
+    };
+    let expect = |name: &str, r, read| {
+        let Output::Receipt(Notice::Confirmed((key, n), v)) = wait(&a, "peer receipt", |o| {
+            matches!(o, Output::Receipt(Notice::Confirmed(..)))
+        }) else {
+            unreachable!()
+        };
+        assert_eq!(n, name);
+        assert!(targets.contains(&(key, n)));
+        assert_eq!(
+            v,
+            vec![Receipt {
+                revision: r,
+                read,
+                at: None
+            }]
+        );
+    };
+    ack(&b, revision, false);
+    expect("Petr", revision, false);
+    ack(&c, revision, true);
+    expect("Eva", revision, true);
+    a.tx.try_send(Input::Change(archive::Change::Edit(
+        revision.id,
+        "Verze B".into(),
+    )))
+    .unwrap();
+    let edit = receive(&b, "Verze B");
+    assert!(edit.details.receipt_due);
+    let next = Revision::of(&edit);
+    assert_ne!(revision, next);
+    ack(&b, revision, true);
+    ack(&b, next, false);
+    expect("Petr", next, false);
+}
 #[test]
 fn signed_chat_after_author_leaves() {
     let (a, _, code) = open("Jana", None);

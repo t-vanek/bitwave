@@ -37,8 +37,8 @@ fn inbox(key: &Key, id: iroh::EndpointId) -> Key {
 fn public_node() -> Result<AsyncDht> {
     let mut builder = Dht::builder();
     builder.port(0);
-    let raw =
-        std::env::var("OZVENA_DHT_BOOTSTRAP").unwrap_or_else(|_| autonet::options().bootstrap);
+    let raw = crate::net::autonet::network_env("DHT_BOOTSTRAP")
+        .unwrap_or_else(|_| autonet::options().bootstrap);
     let list = autonet::bootstrap(&raw)?;
     if !list.is_empty() {
         builder.bootstrap(&list);
@@ -137,19 +137,19 @@ async fn endpoint(path: Option<&punch::Path>) -> Result<Endpoint> {
             gossip::PROTOCOL.to_vec(),
         ]);
     if !cfg!(test)
-        && let Ok(raw) = std::env::var("OZVENA_UDP_PORT")
+        && let Ok(raw) = crate::net::autonet::network_env("UDP_PORT")
     {
         let port = raw
             .parse::<u16>()
-            .context("Neplatný port OZVENA_UDP_PORT")?;
+            .context("Neplatný port UDP v proměnných prostředí BitWave.")?;
         builder = builder.bind_addr(format!("0.0.0.0:{port}"))?;
     }
     if !cfg!(test)
-        && let Ok(raw) = std::env::var("OZVENA_PUBLIC_ADDR")
+        && let Ok(raw) = crate::net::autonet::network_env("PUBLIC_ADDR")
     {
         let addr = raw
             .parse::<SocketAddr>()
-            .context("Neplatná adresa OZVENA_PUBLIC_ADDR")?;
+            .context("Neplatná veřejná adresa v proměnných prostředí BitWave.")?;
         ensure!(usable(addr), "Zadej veřejnou IP adresu a port.");
         builder = builder.external_addr(addr);
     }

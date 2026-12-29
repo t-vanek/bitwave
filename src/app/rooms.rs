@@ -9,11 +9,16 @@ pub(super) use sidebar::Sidebar;
 use std::sync::mpsc;
 use zeroize::Zeroizing;
 
+pub(super) fn lobby_width(width: f32) -> f32 {
+    (width * 0.38).round().clamp(338., 408.)
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pinned: bool,
     pub(super) nickname: String,
     pub(super) portrait: portraits::Editor,
+    pub(super) temporary_icon: Option<std::sync::Arc<[u8]>>,
     auto: bool,
     icon: String,
     pub(super) next: Option<Saved>,
@@ -151,7 +156,7 @@ impl FolderEditor {
                 if ui
                     .add_enabled(
                         changed,
-                        Button::new(RichText::new(label).color(INK)).fill(MINT),
+                        Button::new(RichText::new(label).color(swatch().ink)).fill(swatch().accent),
                     )
                     .clicked()
                 {
@@ -289,8 +294,8 @@ pub(super) fn unread_badge(ui: &Ui, right: f32, y: f32, count: u32) -> f32 {
     let label = unread_label(count);
     let width = (label.len() as f32 * 8. + 14.).max(24.);
     let r = rect(right - width, y - 11., width, 22.);
-    ui.painter().rect_filled(r, 11, MINT);
-    center(ui.painter(), r.center(), &label, 13., INK);
+    ui.painter().rect_filled(r, 11, swatch().accent);
+    center(ui.painter(), r.center(), &label, 13., swatch().ink);
     ui.interact(r, ui.id().with("unread-count"), Sense::hover())
         .on_hover_text(format!("Nepřečtené zprávy · {count}"));
     width + 8.
@@ -302,7 +307,6 @@ impl BitWave {
             return;
         }
         if crate::net::epoch::expired(&e.code) {
-            self.find.active = true;
             if let Some(tag) = e.tag()
                 && let Ok(chat) = media::Offline::open(e.title, &e.code, tag)
             {
@@ -318,7 +322,11 @@ impl BitWave {
             self.name.clone_from(nick);
         }
         if !valid_name(&self.name) {
-            self.error = "Zadej vpravo přezdívku a otevři místnost.".into();
+            if let Some(tag) = e.tag() {
+                self.home_saved_name(tag);
+            } else {
+                self.error = "Přístup je neplatný. Vyžádej si novou pozvánku.".into();
+            }
             return;
         }
         self.connect_saved(e);
@@ -393,16 +401,22 @@ impl BitWave {
                     ui.colored_label(ROSE, reason);
                 }
                 None => {
-                    ui.colored_label(MINT, "Po uložení uvidí nové jméno všichni v místnosti.");
+                    ui.colored_label(swatch().accent, "Přezdívka je dostupná.");
                 }
             }
         }
         if self.find.ephemeral {
-            ui.label("Profil se na tomto počítači neuloží. Ostatní mohou mít svou kopii.");
+            ui.label("Po odchodu si toto zařízení profil pro příští návštěvu nezapamatuje. Ostatní si mohou ponechat kopii.");
+        }
+    }
+    pub(super) fn local_badge(&mut self, ui: &mut Ui) {
+        if self.find.ephemeral {
             return;
         }
-        ui.horizontal(|ui| {
-            ui.label("Ikona");
+        let panel = &mut self.find.rooms;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Značka")
+                .on_hover_text("Použije se, když v části Můj vzhled nevybereš obrázek místnosti.");
             ui.add(
                 TextEdit::singleline(&mut panel.icon)
                     .desired_width(68.)
@@ -423,12 +437,7 @@ impl BitWave {
             ui.label("Po spuštění bude místnost opět viditelná v místní síti i v DHT.");
         }
     }
-    pub(super) fn profile_changed(&mut self) -> bool {
-        if self.find.rooms.nickname.trim() != self.name.trim()
-            || self.find.rooms.portrait.change.is_some()
-        {
-            return true;
-        }
+    pub(super) fn local_badge_changed(&mut self) -> bool {
         let Some(key) = self.effects.room_key else {
             return false;
         };
@@ -461,43 +470,178 @@ impl BitWave {
         }
         Ok(())
     }
-    pub(super) fn home_list(&mut self, ui: &mut Ui, r: Rect) {
-        let p = ui.painter().clone();
-        p.rect_filled(r, 0, INPUT);
-        p.vline(r.right(), r.y_range(), Stroke::new(1_f32, BORDER));
-        brand(&p, 25., 40.);
-        self.social_button(ui, rect(r.right() - 139., 23., 116., 34.));
-        if r.width() >= 404.
+    fn home_rail(&mut self, ui: &mut Ui, r: Rect) {
+        use sidebar::Section::*;
+        let c = swatch();
+        let current = if self.find.rooms.filter == RoomFilter::Favorites {
+            Favorites
+        } else {
+            Rooms
+        };
+        // Only offer destinations that are available without an active room.
+        for (section, y) in [
+            (Rooms, r.top() + 32.),
+            (Friends, r.top() + 84.),
+            (Messages, r.top() + 136.),
+            (Favorites, r.top() + 188.),
+            (Transfers, r.bottom() - 136.),
+            (Recent, r.bottom() - 84.),
+            (Preferences, r.bottom() - 32.),
+        ] {
+            if section == Recent && self.session.is_some() {
+                continue;
+            }
+            let count = section.count(self);
+            let label = match section {
+                Recent => "Historie místností a hledání  ·  Ctrl + K",
+                Rooms => "Všechny místnosti",
+                _ => section.label(),
+            };
+            let tip = if count > 0 {
+                format!("{label} · {count}")
+            } else {
+                label.to_owned()
+            };
+            let area = rect(r.left(), y - 19., 60., 38.);
+            let hit = sidebar::flat_action(ui, area, ui.id().with(("home-link", label)), &tip);
+            let p = ui.painter();
+            if section == current {
+                p.rect_filled(rect(r.left(), y - 16., 4., 32.), 2, c.accent);
+                p.rect_filled(area.shrink2(vec2(6., 0.)), 2, c.accent.gamma_multiply(0.10));
+            }
+            let active = section == current || hit.hovered() || hit.has_focus();
+            section.draw(p, area.center(), if active { c.accent } else { c.text });
+            if count > 0 {
+                let at = area.center() + vec2(14., -10.);
+                p.rect_filled(Rect::from_center_size(at, vec2(24., 18.)), 9, c.accent);
+                let n = if count > 99 {
+                    "99+".into()
+                } else {
+                    count.to_string()
+                };
+                center(p, at, &n, 12., c.ink);
+            }
+            if hit.on_hover_text(tip).clicked() {
+                match section {
+                    Rooms => self.find.rooms.filter = RoomFilter::All,
+                    Favorites => self.find.rooms.filter = RoomFilter::Favorites,
+                    Friends | Messages | Calls => self.open_friends(section != Friends),
+                    Transfers => self.open_downloads(),
+                    Recent => self.open_quick(),
+                    Preferences => self.open_tab(Tab::Voice),
+                }
+            }
+        }
+    }
+
+    fn home_toolbar(&mut self, ui: &mut Ui, r: Rect) {
+        let top = r.top();
+        brand(ui.painter(), r.left() + 25., top + 40.);
+        self.social_button(ui, rect(r.right() - 139., top + 23., 116., 34.));
+        let pending = self.pending_downloads();
+        let downloads = rect(r.right() - 185., top + 23., 38., 34.);
+        if icon_button(
+            ui,
+            downloads,
+            Icon::Download,
+            &format!("Stahování · Nedokončeno {pending}"),
+            swatch().field,
+            if pending > 0 {
+                swatch().accent
+            } else {
+                swatch().text
+            },
+        ) {
+            self.open_downloads();
+        }
+        if r.width() >= 438.
             && button(
                 ui,
-                rect(r.right() - 241., 24., 94., 32.),
+                rect(r.right() - 287., top + 24., 94., 32.),
                 concat!("v", env!("CARGO_PKG_VERSION")),
                 None,
-                FIELD,
-                SUB,
+                swatch().field,
+                swatch().sub,
             )
         {
             self.open_tab(Tab::Updates);
         }
-        let w = r.width() - 44.;
-        let end = r.bottom() - 124.;
+    }
+
+    pub(super) fn home_list(&mut self, ui: &mut Ui, r: Rect) {
+        let p = ui.painter().clone();
+        let fluent = swatch().fluent;
+        let top = r.top();
+        let (r, inset) = if fluent {
+            self.room_surface(ui, r, fluent::Strip::List);
+            self.home_rail(ui, r);
+            let sheet = r.with_min_x(r.left() + 60.);
+            text(
+                &p,
+                sheet.left() + 14.,
+                top + 32.,
+                "Místnosti",
+                22.,
+                swatch().text,
+            );
+            if self.dm_calling() {
+                self.social_button(ui, rect(sheet.right() - 130., top + 15., 116., 34.));
+            } else if icon_button(
+                ui,
+                rect(sheet.right() - 52., top + 13., 38., 38.),
+                Icon::Update,
+                "Centrum aktualizací",
+                Color32::TRANSPARENT,
+                swatch().sub,
+            ) {
+                self.open_tab(Tab::Updates);
+            }
+            (sheet, 14.)
+        } else {
+            p.rect_filled(r, 0, swatch().input);
+            self.home_toolbar(ui, r);
+            (r, 22.)
+        };
+        p.vline(r.right(), r.y_range(), Stroke::new(1_f32, swatch().border));
+        let left = r.left() + inset;
+        let w = r.width() - 2. * inset;
+        let running = self.nodes.service.as_ref().is_some_and(|s| s.active());
+        let node = running || self.nodes.enabled;
+        let end = r.bottom() - if fluent && !node { 74. } else { 124. };
         let saved = self.find.saved();
         let empty = saved.entries.is_empty() && saved.folders.names().next().is_none();
         if empty {
-            hero(&p, rect(0., 74., r.width() - 1., end - 88.));
+            let art = rect(r.left(), top + 74., r.width() - 1., end - top - 88.);
+            let moving = self.effects.moving && !self.room_dialog_open();
+            if fluent {
+                let at = art.center();
+                welcome_wave(ui, at - vec2(0., 48.), moving);
+                center(&p, at + vec2(0., 6.), "Na jedné vlně", 24., swatch().text);
+                center(
+                    &p,
+                    at + vec2(0., 37.),
+                    "Chat, hlas a sdílení obrazovky",
+                    15.,
+                    swatch().text,
+                );
+            } else {
+                hero(&p, art, hover_phase(ui, "hero-wave", art, moving));
+            }
         } else {
             let mut filter = self.find.rooms.filter.clone();
-            let mut picker = ui.new_child(UiBuilder::new().max_rect(rect(22., 121., w - 88., 28.)));
+            let filter_y = top + if fluent { 68. } else { 121. };
+            let mut picker =
+                ui.new_child(UiBuilder::new().max_rect(rect(left, filter_y, w - 88., 28.)));
             picker.spacing_mut().interact_size.y = 28.;
             filter.picker(&mut picker, &self.find.saved().folders);
             self.find.rooms.filter.clone_from(&filter);
             if button(
                 ui,
-                rect(r.right() - 102., 121., 80., 28.),
+                rect(left + w - 80., filter_y, 80., 28.),
                 "Složky",
                 None,
-                FIELD,
-                TEXT,
+                swatch().field,
+                swatch().text,
             ) {
                 let selected = match &filter {
                     RoomFilter::Named(name) => Some(name.as_str()),
@@ -506,6 +650,7 @@ impl BitWave {
                 self.find.rooms.folders = Some(FolderEditor::select(selected));
             }
             let hub = &self.hub;
+            let icons = &self.media.room_icons;
             let saved = self.find.saved();
             let entries: Vec<_> = saved
                 .entries
@@ -513,11 +658,37 @@ impl BitWave {
                 .filter(|s| filter.matches(s.pinned, || saved.folders.for_code(&s.code)))
                 .collect();
             let count = entries.len();
-            text(&p, 24., 103., "Moje místnosti", 22., TEXT);
-            let badge_rect = rect(r.right() - 67., 90., 40., 26.);
-            p.rect_filled(badge_rect, 8, SELECTED);
-            center(&p, badge_rect.center(), &count.to_string(), 14., MINT);
-            let area = rect(22., 155., w, end - 162.);
+            let list_y = if fluent {
+                text(
+                    &p,
+                    left,
+                    top + 121.,
+                    &format!("ULOŽENÉ   {count}"),
+                    13.,
+                    swatch().text,
+                );
+                top + 139.
+            } else {
+                text(
+                    &p,
+                    left + 2.,
+                    top + 103.,
+                    "Moje místnosti",
+                    22.,
+                    swatch().text,
+                );
+                let badge_rect = rect(r.right() - 67., top + 90., 40., 26.);
+                p.rect_filled(badge_rect, 8, swatch().selected);
+                center(
+                    &p,
+                    badge_rect.center(),
+                    &count.to_string(),
+                    14.,
+                    swatch().accent,
+                );
+                top + 155.
+            };
+            let area = rect(left, list_y, w, end - list_y - 7.);
             let mut list = ui.new_child(UiBuilder::new().max_rect(area));
             list.set_clip_rect(area);
             if entries.is_empty() {
@@ -548,57 +719,116 @@ impl BitWave {
                             continue;
                         }
                         ui.push_id(&e.code, |ui| {
+                            let actions = if fluent { 102. } else { 123. };
                             let hit = ui
                                 .interact(
-                                    row.with_max_x(row.right() - 123.),
+                                    row.with_max_x(row.right() - actions),
                                     ui.id().with("enter"),
                                     Sense::click(),
                                 )
                                 .on_hover_cursor(CursorIcon::PointingHand);
-                            let p = ui.painter();
-                            p.rect_filled(row, 10, if hit.hovered() { ACTION } else { CARD });
-                            let at = pos2(row.left() + 28., row.center().y);
-                            let tint = if e.pinned { MINT } else { IRIS };
-                            let tile = Rect::from_center_size(at, vec2(38., 38.));
+                            let p = &ui.painter().clone();
+                            let tag = e.tag();
+                            let parked =
+                                tag.and_then(|tag| hub.parked().find(|room| room.tag == Some(tag)));
+                            let online = parked.is_some();
+                            let kind = room_kind(e);
                             p.rect_filled(
-                                tile,
-                                12,
-                                if e.pinned {
-                                    SELECTED
+                                row,
+                                radius(10),
+                                if fluent {
+                                    if hit.hovered() || hit.has_focus() {
+                                        Color32::from_white_alpha(26)
+                                    } else {
+                                        Color32::from_black_alpha(42)
+                                    }
+                                } else if hit.hovered() {
+                                    swatch().action
                                 } else {
-                                    Color32::from_rgb(50, 47, 78)
+                                    swatch().card
                                 },
                             );
-                            center(
-                                &p.with_clip_rect(tile.intersect(ui.clip_rect())),
+                            let at =
+                                pos2(row.left() + if fluent { 21. } else { 28. }, row.center().y);
+                            let tint = if e.pinned || fluent && online {
+                                swatch().accent
+                            } else if fluent {
+                                swatch().text
+                            } else {
+                                IRIS
+                            };
+                            let tile = Rect::from_center_size(
                                 at,
-                                &badge(e),
-                                16.,
-                                tint,
+                                Vec2::splat(if fluent { 32. } else { 38. }),
                             );
-                            let tag = e.tag();
-                            let count = tag.map_or(0, |t| saved.reads.count(t));
-                            let space = unread_badge(ui, row.right() - 126., row.center().y, count);
-                            let name = rect(
-                                row.left() + 58.,
-                                row.top() + 10.,
-                                (row.width() - 184. - space).max(10.),
-                                21.,
+                            if !icons.draw_saved(ui, tile, Some(saved), Some(e)) {
+                                if fluent && e.icon.is_empty() {
+                                    sidebar::room_symbol(p, at, kind != "Veřejná", tint);
+                                } else {
+                                    p.rect_filled(
+                                        tile,
+                                        radius(12),
+                                        if e.pinned || fluent {
+                                            swatch().selected
+                                        } else {
+                                            Color32::from_rgb(50, 47, 78)
+                                        },
+                                    );
+                                    center(
+                                        &p.with_clip_rect(tile.intersect(ui.clip_rect())),
+                                        at,
+                                        &badge(e),
+                                        if fluent && e.icon.chars().count() > 2 {
+                                            12.
+                                        } else {
+                                            16.
+                                        },
+                                        tint,
+                                    );
+                                }
+                            }
+                            let count = parked.as_ref().map_or_else(
+                                || tag.map_or(0, |t| saved.reads.count(t)),
+                                |room| room.unread,
                             );
-                            fit_text(p, name, &e.title, 15., TEXT);
-                            let online = tag.is_some_and(|tag| hub.by_tag(tag).is_some());
+                            let right = row.right() - actions - 3.;
+                            let space = unread_badge(ui, right, row.center().y, count);
+                            let x = row.left() + if fluent { 42. } else { 58. };
+                            let name = rect(x, row.top() + 10., (right - x - space).max(10.), 21.);
+                            fit_text(p, name, &e.title, 15., swatch().text);
                             let room = crate::net::identity::room_id(&e.code);
                             let folder = room.and_then(|id| saved.folders.get(id));
-                            let status = if room.is_some_and(|id| saved.resume.contains(id)) {
+                            let resume = room.is_some_and(|id| saved.resume.contains(id));
+                            let status = if resume {
                                 "Po spuštění"
                             } else if e.pinned {
                                 "Oblíbená"
                             } else {
                                 "Uložená"
                             };
-                            let kind = room_kind(e);
-                            let subtitle = if online {
-                                format!("Připojeno · {kind}")
+                            let hot = hit.hovered() || hit.has_focus();
+                            let subtitle = if hot {
+                                if online {
+                                    "Otevřít →"
+                                } else if kind == "Jen historie" {
+                                    "Zobrazit historii →"
+                                } else {
+                                    "Připojit se →"
+                                }
+                                .to_owned()
+                            } else if let Some(room) = &parked {
+                                home::room_status(room.room)
+                            } else if fluent {
+                                if name.width() < 130. {
+                                    kind.to_owned()
+                                } else if resume {
+                                    format!("{kind} · {status}")
+                                } else {
+                                    e.nickname.as_ref().map_or_else(
+                                        || kind.to_owned(),
+                                        |n| format!("{kind} · {n}"),
+                                    )
+                                }
                             } else {
                                 e.nickname.as_ref().map_or_else(
                                     || format!("{kind} · {status}"),
@@ -610,9 +840,29 @@ impl BitWave {
                                 name.translate(vec2(0., 22.)),
                                 &subtitle,
                                 13.,
-                                if online { MINT } else { SUB },
+                                if online || hot {
+                                    swatch().accent
+                                } else {
+                                    swatch().sub
+                                },
                             );
-                            let mut hint = e.title.clone();
+                            let mut hint = format!("{} · {kind}", e.title);
+                            if let Some(nick) = &e.nickname {
+                                hint.push_str(&format!("\nPřezdívka · {nick}"));
+                            }
+                            if resume {
+                                hint.push_str("\nObnovit po spuštění");
+                            }
+                            if let Some(room) = &parked {
+                                hint.push_str(&format!("\n{}", home::room_status(room.room)));
+                            }
+                            hit.widget_info(|| {
+                                WidgetInfo::labeled(
+                                    WidgetType::Button,
+                                    ui.is_enabled(),
+                                    format!("Otevřít · {}", e.title),
+                                )
+                            });
                             if let Some(name) = folder {
                                 hint.push_str(&format!("\nSložka · {name}"));
                             }
@@ -635,35 +885,84 @@ impl BitWave {
                             if hit.clicked() {
                                 open = Some(e.clone());
                             }
-                            if ui
-                                .put(
+                            let favorite = if e.pinned {
+                                "Odebrat z oblíbených"
+                            } else {
+                                "Přidat k oblíbeným"
+                            };
+                            let pin_hit = if fluent {
+                                let star = rect(row.right() - 68., row.top() + 15., 34., 34.);
+                                let hit =
+                                    sidebar::flat_action(ui, star, ui.id().with("star"), favorite);
+                                let tint = if e.pinned || hit.hovered() {
+                                    swatch().accent
+                                } else {
+                                    swatch().sub
+                                };
+                                sidebar::rail_star(p, star.center(), tint);
+                                hit.on_hover_text(favorite)
+                            } else {
+                                ui.put(
                                     rect(row.right() - 84., row.top() + 15., 34., 34.),
                                     Button::new(
                                         RichText::new(if e.pinned { "★" } else { "☆" })
                                             .size(20.)
-                                            .color(if e.pinned { MINT } else { SUB }),
+                                            .color(if e.pinned {
+                                                swatch().accent
+                                            } else {
+                                                swatch().sub
+                                            }),
                                     )
                                     .frame(false),
                                 )
-                                .on_hover_text(if e.pinned {
-                                    "Odebrat z oblíbených"
-                                } else {
-                                    "Přidat k oblíbeným"
-                                })
-                                .clicked()
-                            {
+                                .on_hover_text(favorite)
+                            };
+                            if pin_hit.clicked() {
                                 pin = Some(e.clone());
                             }
-                            let gear = rect(row.right() - 122., row.top() + 15., 34., 34.);
+                            let gear = rect(
+                                row.right() - if fluent { 102. } else { 122. },
+                                row.top() + 15.,
+                                34.,
+                                34.,
+                            );
                             if personal::gear(ui, gear, "home", &e.title) {
                                 settings = Some(e.clone());
                             }
-                            let backup = rect(row.right() - 44., row.top() + 15., 34., 34.);
-                            ui.interact(backup, ui.id().with("backup-help"), Sense::hover())
-                                .on_hover_text("Zálohovat místnost");
-                            if button(ui, backup, "", Some(Icon::Storage), FIELD, SUB) {
-                                transfer = Some(e.clone());
+                            let backup = rect(
+                                row.right() - if fluent { 34. } else { 44. },
+                                row.top() + 15.,
+                                34.,
+                                34.,
+                            );
+                            let menu = sidebar::flat_action(
+                                ui,
+                                backup,
+                                ui.id().with("more"),
+                                "Další možnosti",
+                            );
+                            for offset in [-6., 0., 6.] {
+                                p.circle_filled(
+                                    backup.center() + vec2(offset, 0.),
+                                    1.65,
+                                    if menu.hovered() || menu.has_focus() {
+                                        swatch().accent
+                                    } else {
+                                        swatch().sub
+                                    },
+                                );
                             }
+                            Popup::menu(&menu).show(|ui| {
+                                if ui.button("Zálohovat místnost").clicked() {
+                                    transfer = Some(e.clone());
+                                    ui.close();
+                                }
+                                if ui.button("Spravovat složky…").clicked() {
+                                    edit = Some(FolderEditor::select(folder));
+                                    ui.close();
+                                }
+                            });
+                            menu.on_hover_text("Další možnosti");
                         });
                         ui.add_space(4.);
                     }
@@ -705,15 +1004,19 @@ impl BitWave {
                 });
             }
         }
-        p.hline(22.0..=r.right() - 22., end, Stroke::new(1_f32, BORDER));
+        p.hline(left..=left + w, end, Stroke::new(1_f32, swatch().border));
         if self.session.is_none()
             && button(
                 ui,
-                rect(22., end + 14., w, 40.),
-                "Obnovit ze zálohy místnosti",
+                rect(left, end + 14., w, 40.),
+                "Obnovit místnost ze zálohy",
                 Some(Icon::History),
-                FIELD,
-                TEXT,
+                if fluent {
+                    Color32::from_black_alpha(45)
+                } else {
+                    swatch().field
+                },
+                swatch().text,
             )
         {
             if self.hub.connected() {
@@ -722,36 +1025,41 @@ impl BitWave {
                 self.find.rooms.transfer = Some(Transfer::default());
             }
         }
-        let running = self.nodes.service.as_ref().is_some_and(|s| s.active());
-        let node = running || self.nodes.enabled;
-        if button(
-            ui,
-            rect(22., end + 62., if node { (w - 8.) / 2. } else { w }, 40.),
-            "Nastavení",
-            Some(Icon::Settings),
-            FIELD,
-            TEXT,
-        ) {
+        if !fluent
+            && button(
+                ui,
+                rect(left, end + 62., if node { (w - 8.) / 2. } else { w }, 40.),
+                "Nastavení",
+                Some(Icon::Settings),
+                swatch().field,
+                swatch().text,
+            )
+        {
             self.open_tab(Tab::Voice);
         }
         if node
             && button(
                 ui,
-                rect(26. + w / 2., end + 62., (w - 8.) / 2., 40.),
+                if fluent {
+                    rect(left, end + 62., w, 40.)
+                } else {
+                    rect(left + 4. + w / 2., end + 62., (w - 8.) / 2., 40.)
+                },
                 if running {
                     "Uzel běží"
                 } else {
                     "Síť uzlů"
                 },
                 Some(Icon::Network),
-                SELECTED,
-                MINT,
+                swatch().selected,
+                swatch().accent,
             )
         {
             self.open_tab(Tab::Network);
         }
     }
     pub(super) fn room_dialogs(&mut self, ctx: &Context) {
+        self.custom_dialog(ctx);
         if let Some(mut editor) = self.find.rooms.folders.take() {
             let mut filter = std::mem::take(&mut self.find.rooms.filter);
             let modal = Self::dialog("room-folders")
@@ -779,7 +1087,7 @@ impl BitWave {
                 let save=t.room.is_some();
                 ui.heading(if let Some(e)=&t.room{format!("Záloha · {}",e.title)}else{"Obnovit místnost".into()});
                 settings_ui::card(ui,|ui|{
-                ui.label("Soubor .wrroom obsahuje přístup do místnosti i bez zadání jejího hesla, místní historii a uložené přílohy. Soukromé klíče zálohuj zvlášť v části Identita.");
+                ui.label("Záloha místnosti BitWave obsahuje přístup i bez zadání hesla místnosti, místní historii a uložené přílohy. Soukromé klíče zálohuj zvlášť v části Identita.");
                 if save{ui.label("Před uložením proběhne zkušební obnova v dočasném profilu.");}else{ui.label("Zkušební obnova ověří zálohu v prázdném profilu bez přidání místnosti. Porovnej otisk s původním počítačem.");}
                 });
                 if let Some(rx)=&t.task{
@@ -797,7 +1105,7 @@ impl BitWave {
                     }
                     t.task=None;
                 }
-                if !t.message.is_empty(){ui.colored_label(if t.done{MINT}else{ROSE},&t.message);}
+                if !t.message.is_empty(){ui.colored_label(if t.done{swatch().accent}else{ROSE},&t.message);}
                 if !t.done{
                     ui.add(TextEdit::singleline(&mut *t.password).password(true).margin(Margin::symmetric(10,8)).desired_width(f32::INFINITY).hint_text("Heslo · alespoň 12 znaků").char_limit(256));
                     if save{ui.add(TextEdit::singleline(&mut *t.confirm).password(true).margin(Margin::symmetric(10,8)).desired_width(f32::INFINITY).hint_text("Zopakuj heslo").char_limit(256));}
@@ -807,7 +1115,7 @@ impl BitWave {
                     if t.done && ui.button("Kopírovat otisk").clicked(){ui.ctx().copy_text(t.fingerprint.clone());}
                     let valid=t.password.chars().count()>=12 && (!save || t.password==t.confirm);
                     let check=!save && !t.done && ui.add_enabled(valid,Button::new("Ověřit bez přidání…")).clicked();
-                    let go=!t.done && ui.add_enabled(valid,Button::new(RichText::new(if save{"Uložit zálohu…"}else{"Obnovit…"}).color(INK)).fill(MINT)).clicked();
+                    let go=!t.done && ui.add_enabled(valid,Button::new(RichText::new(if save{"Uložit zálohu…"}else{"Obnovit…"}).color(swatch().ink)).fill(swatch().accent)).clicked();
                     if (go || check) && let Some(file)=identity::choose_file(if save{3}else{2}){
                         t.checking=check;
                         let password=std::mem::take(&mut t.password);
@@ -835,6 +1143,67 @@ impl BitWave {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fluent_lobby_keeps_navigation_and_invitation_reachable_at_minimum_size() {
+        use eframe::egui::Event as InputEvent;
+        let ctx = Context::default();
+        let mut app = BitWave::default();
+        app.find.history = Some(History::default());
+        app.effects.aurora_phase = Some(1.);
+        activate(Appearance::default());
+        let frame = |app: &mut BitWave, events| {
+            let input = RawInput {
+                screen_rect: Some(rect(0., 0., 860., 590.)),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let r = ui.max_rect();
+                    app.lobby(ui, r);
+                    assert!(ui.min_rect().right() <= r.right() + 1.);
+                    assert!(ui.min_rect().bottom() <= r.bottom() + 1.);
+                });
+            })
+        };
+        let first = frame(&mut app, vec![]);
+        assert!(
+            first
+                .textures_delta
+                .set
+                .iter()
+                .any(|(_, delta)| delta.image.size() == [208, 672])
+        );
+        let click = |app: &mut BitWave, pos: Pos2| {
+            for pressed in [true, false] {
+                let _ = frame(
+                    app,
+                    vec![
+                        InputEvent::PointerMoved(pos),
+                        InputEvent::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        click(&mut app, pos2(602., 220.));
+        assert!(app.join && !app.find.active);
+        click(&mut app, pos2(30., 188.));
+        assert!(matches!(app.find.rooms.filter, RoomFilter::Favorites));
+        click(&mut app, pos2(30., 32.));
+        assert!(matches!(app.find.rooms.filter, RoomFilter::All));
+        click(&mut app, pos2(30., 454.));
+        assert!(app.downloads_open && app.join);
+        activate(Appearance {
+            scheme: Scheme::Emerald,
+            ..Default::default()
+        });
+    }
 
     #[test]
     fn folder_editor_blocks_reading_and_room_shortcuts() {

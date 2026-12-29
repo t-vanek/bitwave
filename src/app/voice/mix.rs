@@ -25,18 +25,24 @@ fn stage(ui: &mut Ui, rows: &mut [Listener<'_>], selected: usize) -> Response {
             .clamp(0., 100.) as u8;
     }
     let p = ui.painter();
-    panel(p, r, 10, INPUT, BORDER);
+    panel(p, r, 10, swatch().input, swatch().border);
     let mid = bounds.center();
     for x in [bounds.left(), mid.x, bounds.right()] {
-        p.vline(x, bounds.y_range(), Stroke::new(1_f32, BORDER));
+        p.vline(x, bounds.y_range(), Stroke::new(1_f32, swatch().border));
     }
     for y in [bounds.top(), mid.y, bounds.bottom()] {
-        p.hline(bounds.x_range(), y, Stroke::new(1_f32, BORDER));
+        p.hline(bounds.x_range(), y, Stroke::new(1_f32, swatch().border));
     }
-    center(p, pos2(mid.x, r.top() + 10.), "Dál", 12., SUB);
-    center(p, pos2(mid.x, r.bottom() - 11.), "Blíž k tobě", 12., SUB);
-    center(p, pos2(r.left() + 13., mid.y), "L", 14., SUB);
-    center(p, pos2(r.right() - 13., mid.y), "P", 14., SUB);
+    center(p, pos2(mid.x, r.top() + 10.), "Dál", 12., swatch().sub);
+    center(
+        p,
+        pos2(mid.x, r.bottom() - 11.),
+        "Blíž k tobě",
+        12.,
+        swatch().sub,
+    );
+    center(p, pos2(r.left() + 13., mid.y), "L", 14., swatch().sub);
+    center(p, pos2(r.right() - 13., mid.y), "P", 14., swatch().sub);
     // Draw the selected speaker last, even if several are still centred.
     for i in (0..rows.len()).filter(|&i| i != selected).chain([selected]) {
         let row = &rows[i];
@@ -44,16 +50,49 @@ fn stage(ui: &mut Ui, rows: &mut [Listener<'_>], selected: usize) -> Response {
             mid.x + f32::from(row.value.pan) * bounds.width() / 200.,
             bounds.bottom() - f32::from(row.value.distance) * bounds.height() / 100.,
         );
-        p.circle_filled(at, 18., CARD);
+        p.circle_filled(at, 18., swatch().card);
         avatar(p, at, row.name, row.id);
         if i == selected {
-            p.circle_stroke(at, 19., Stroke::new(2_f32, MINT));
+            p.circle_stroke(at, 19., Stroke::new(2_f32, swatch().accent));
         }
     }
     response.on_hover_cursor(CursorIcon::Crosshair)
 }
 
 impl BitWave {
+    pub(in crate::app) fn member_volume(&mut self, ui: &mut Ui, key: &[u8; 32]) {
+        let temporary = self.find.ephemeral;
+        let mixer = self.session.as_ref().map(|session| &session.mixer);
+        let mut value = mixer
+            .filter(|_| temporary)
+            .and_then(|mix| mix.temporary(key))
+            .unwrap_or_else(|| self.voice_settings.mix.lock().unwrap().get(key));
+        let caption = if temporary {
+            "Hlasitost pro tuto návštěvu"
+        } else {
+            "Hlasitost uživatele"
+        };
+        ui.colored_label(swatch().sub, caption);
+        ui.spacing_mut().slider_width = ui.available_width() - 78.;
+        let level = ui.add_enabled(
+            !temporary || mixer.is_some(),
+            Slider::new(&mut value.volume, 0..=200).suffix(" %"),
+        );
+        if level.changed() {
+            if temporary {
+                if let Some(mix) = mixer {
+                    mix.set_temporary(key, value);
+                }
+            } else {
+                self.voice_settings.mix.lock().unwrap().set(key, value);
+            }
+        }
+        // Apply continuously to the audio mix, but save only once per drag.
+        if !temporary && (level.drag_stopped() || level.changed() && !level.dragged()) {
+            self.save_panel_layout();
+        }
+    }
+
     pub(super) fn voice_mix(&mut self, ui: &mut Ui) {
         let mut settings = self.voice_settings.mix.lock().unwrap().clone();
         settings_ui::heading(ui, "Hlasy účastníků");
@@ -126,9 +165,9 @@ impl BitWave {
                         let name_width = (ui.available_width() * 0.32).min(185.);
                         let name =
                             RichText::new(row.name).color(if settings.spatial && selected == i {
-                                MINT
+                                swatch().accent
                             } else {
-                                TEXT
+                                swatch().text
                             });
                         let name_response = ui
                             .add_sized(
@@ -163,7 +202,8 @@ impl BitWave {
             if settings.spatial {
                 ui.add(
                     Label::new(
-                        RichText::new(format!("Poloha · {}", rows[selected].name)).color(MINT),
+                        RichText::new(format!("Poloha · {}", rows[selected].name))
+                            .color(swatch().accent),
                     )
                     .truncate(),
                 );

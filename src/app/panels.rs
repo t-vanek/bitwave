@@ -1,5 +1,10 @@
 //! Navigation and media controls stay available with the roster closed.
 use super::*;
+use crate::net::social::Presence;
+mod member_card;
+
+mod voice_panel;
+pub(super) use voice_panel::{call_clock, voice_control};
 
 impl BitWave {
     pub(super) fn connection_status(&self) -> (&'static str, &'static str, Color32) {
@@ -24,7 +29,7 @@ impl BitWave {
             } else if self.find.ephemeral {
                 "Offline · bez uložení"
             } else {
-                "Hledám další členy"
+                "Čekám na účastníky"
             }
         } else if self.ticket.starts_with("oz5-") {
             if self.room.members.values().any(|m| m.volunteer) {
@@ -41,7 +46,7 @@ impl BitWave {
         let (short, tint) = if self.ledger.failed {
             (status, ROSE)
         } else if online {
-            ("Připojeno", MINT)
+            ("V místnosti", swatch().accent)
         } else {
             (status, IRIS)
         };
@@ -50,57 +55,184 @@ impl BitWave {
 
     pub(super) fn members_panel(&mut self, ui: &mut Ui, r: Rect, me: Peer) -> bool {
         let p = ui.painter().clone();
-        p.rect_filled(r, 0, INPUT);
-        p.vline(r.left(), r.y_range(), Stroke::new(1_f32, BORDER));
-        p.hline(r.x_range(), r.top() + 72., Stroke::new(1_f32, BORDER));
+        let colors = swatch();
+        let fluent = colors.fluent;
+        let fill = if fluent { colors.panel } else { colors.input };
         let count = self.room.members.len();
-        text(&p, r.left() + 16., r.top() + 36., "Členové", 17., TEXT);
-        text(
-            &p,
-            r.left() + 88.,
-            r.top() + 36.,
-            &format!("{count} / {}", crate::room::CAPACITY),
-            14.,
-            SUB,
-        );
-        let close = icon_button(
-            ui,
-            rect(r.right() - 46., r.top() + 18., 36., 36.),
-            Icon::Close,
-            "Skrýt členy",
-            INPUT,
-            SUB,
-        );
-        let area = r.with_min_y(r.top() + 72.).shrink2(vec2(12., 6.));
+        let cy = r.top() + if fluent { 28. } else { 36. };
+        p.rect_filled(r, 0, fill);
+        p.vline(r.left(), r.y_range(), Stroke::new(1_f32, colors.border));
+        let close = if self.watching() {
+            false
+        } else {
+            text(
+                &p,
+                r.left() + 16.,
+                cy,
+                "Členové",
+                if fluent { 22. } else { 17. },
+                colors.text,
+            );
+            text(
+                &p,
+                r.left() + if fluent { 110. } else { 88. },
+                cy,
+                &format!("{count} / {}", crate::room::CAPACITY),
+                if fluent { 15. } else { 14. },
+                colors.sub,
+            );
+            icon_button(
+                ui,
+                rect(
+                    r.right() - if fluent { 40. } else { 46. },
+                    cy - 18.,
+                    36.,
+                    36.,
+                ),
+                Icon::Close,
+                "Skrýt členy",
+                fill,
+                if fluent { colors.text } else { colors.sub },
+            )
+        };
+        let area = if self.watching() {
+            r.shrink2(vec2(12., 6.))
+        } else if fluent {
+            let foot = r.with_min_y(r.bottom() - self.voice_panel_height(r));
+            self.fluent_voice_panel(ui, foot);
+            Rect::from_min_max(
+                pos2(r.left() + 10., r.top() + 54.),
+                pos2(r.right() - 10., foot.top() - 5.),
+            )
+        } else {
+            p.hline(
+                r.x_range(),
+                r.top() + 72.,
+                Stroke::new(1_f32, colors.border),
+            );
+            r.with_min_y(r.top() + 72.).shrink2(vec2(12., 6.))
+        };
         let mut list = ui.new_child(UiBuilder::new().max_rect(area));
         list.set_clip_rect(area.intersect(ui.clip_rect()));
+        let mut selected = None;
+        let mut card = None;
         ScrollArea::vertical()
-            .id_salt("people")
+            .id_salt(("people", self.tab_id))
             .show(&mut list, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                let height = (area.height() / crate::room::CAPACITY as f32)
-                    .floor()
-                    .clamp(45., 54.);
+                let mut counts = [0; 3];
+                let mut rows = Vec::with_capacity(count);
+                for member in self.room.members.values() {
+                    let info = self.roster_info(member);
+                    let group = if member.listening {
+                        0
+                    } else if info.presence == Some(Presence::Away) {
+                        2
+                    } else {
+                        1
+                    };
+                    counts[group] += 1;
+                    rows.push((group, member, info));
+                }
+                rows.sort_by_key(|row| (row.0, fluent && row.1.id != me));
+                let sections = counts.iter().filter(|&&n| n > 0).count();
+                let height = if fluent {
+                    if r.height() < 495. { 52. } else { 60. }
+                } else {
+                    ((area.height() - 26. * sections as f32) / count.max(1) as f32)
+                        .floor()
+                        .clamp(42., 56.)
+                };
                 let w = ui.available_width();
-                let mut leaving = self.effects.departures().peekable();
-                for m in self.room.members.values() {
-                    while let Some(id) = leaving.next_if(|id| *id < m.id) {
-                        self.effects.leaving(ui, id, w, height);
+                let mut section = None;
+                for (group, m, info) in rows {
+                    if section != Some(group) {
+                        section = Some(group);
+                        let (header, _) = ui.allocate_exact_size(vec2(w, 26.), Sense::hover());
+                        let title = ["V HOVORU", "ONLINE", "PRYČ"][group];
+                        text(
+                            ui.painter(),
+                            header.left() + if fluent { 7. } else { 4. },
+                            header.center().y,
+                            &format!("{title}  ·  {}", counts[group]),
+                            if fluent { 14. } else { 12. },
+                            swatch().sub,
+                        );
                     }
-                    let (rr, member) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+                    let (rr, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
                     if !ui.is_rect_visible(rr) {
                         continue;
                     }
                     let x = rr.left();
                     let cy = rr.center().y;
-                    let at = pos2(x + 20., cy);
-                    self.effects.ripple(ui.painter(), at, m.id);
+                    let hover = ui.rect_contains_pointer(rr);
+                    let sharing = self.room.sharing == Some(m.id);
                     let volume = self
                         .session
                         .as_ref()
-                        .filter(|_| m.mic)
+                        .filter(|_| m.listening && m.mic)
                         .map_or(0., |s| s.mixer.activity(m.id));
-                    if volume > 0. {
+                    let actions = !fluent && hover && info.friend;
+                    let reserved = if actions {
+                        if info.call { 76. } else { 38. }
+                    } else if fluent && sharing {
+                        if volume > 0. { 50. } else { 28. }
+                    } else if m.listening {
+                        28.
+                    } else {
+                        0.
+                    };
+                    let clickable = m.id == me || info.profile;
+                    let hit = if actions {
+                        rr.with_max_x(rr.right() - reserved)
+                    } else {
+                        rr
+                    };
+                    let member = ui.interact(
+                        hit,
+                        ui.id().with(("peer", self.tab_id, m.id, m.profile)),
+                        if clickable {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        },
+                    );
+                    let open = fluent
+                        && info.profile
+                        && Popup::is_id_open(ui.ctx(), Popup::default_response_id(&member));
+                    if fluent && clickable {
+                        member_card::highlight(ui, &member, self.effects.moving, open);
+                    } else if (hover || member.has_focus()) && clickable {
+                        ui.painter()
+                            .rect_filled(rr.shrink(1.), radius(9), swatch().field);
+                    }
+                    let member = if clickable {
+                        member.on_hover_cursor(CursorIcon::PointingHand)
+                    } else {
+                        member
+                    };
+                    if fluent && info.profile && (member.clicked() || open && card.is_none()) {
+                        card = Some((m.id, member.clone()));
+                    } else if member.clicked() {
+                        selected = Some((m.id, false));
+                    }
+                    let at = pos2(x + if fluent { 27. } else { 20. }, cy);
+                    let size = if fluent {
+                        colors.avatar_size.min(height - 8.)
+                    } else {
+                        34.
+                    };
+                    self.effects.ripple(ui.painter(), at, m.id);
+                    if volume > 0. && fluent {
+                        member_card::speaking(
+                            ui,
+                            at,
+                            size,
+                            rr.right(),
+                            volume,
+                            self.effects.moving,
+                        );
+                    } else if volume > 0. {
                         if self.effects.moving {
                             let wave = ui.input(|i| (i.time * 8.0).sin() as f32 * 0.5 + 0.5);
                             let p = ui.painter();
@@ -108,26 +240,40 @@ impl BitWave {
                             p.circle_filled(
                                 at,
                                 19. + (2. + wave * 3.) * pulse,
-                                MINT.gamma_multiply(0.09 * pulse),
+                                swatch().accent.gamma_multiply(0.09 * pulse),
                             );
                             p.circle_stroke(
                                 at,
                                 18.5 + wave * pulse * 2.5,
-                                Stroke::new(1.6 + pulse, MINT.gamma_multiply(pulse)),
+                                Stroke::new(1.6 + pulse, swatch().accent.gamma_multiply(pulse)),
                             );
                             ui.ctx().request_repaint_after(Duration::from_millis(16));
                         } else {
-                            ui.painter()
-                                .circle_stroke(at, 19., Stroke::new(2_f32, MINT));
+                            ui.painter().circle_stroke(
+                                at,
+                                19.,
+                                Stroke::new(2_f32, swatch().accent),
+                            );
                         }
                     }
                     if !self.media.portraits.draw(
                         ui,
                         at,
-                        34.,
+                        size,
                         m.profile.and_then(|key| self.media.names.avatar(&key)),
                     ) {
-                        avatar(ui.painter(), at, &m.name, m.id);
+                        avatar_sized(ui.painter(), at, &m.name, m.id, size);
+                    }
+                    if fluent {
+                        let dot = at + vec2(size * 0.45, size * 0.40);
+                        let tint = match info.presence {
+                            _ if self.room.reconnecting => colors.sub,
+                            Some(Presence::Away) => AMBER,
+                            Some(Presence::Busy) => ROSE,
+                            _ => colors.accent,
+                        };
+                        ui.painter().circle_filled(dot, 7.5, fill);
+                        ui.painter().circle_filled(dot, 5.5, tint);
                     }
                     let route = if m.volunteer {
                         "Přes dobrovolný uzel".into()
@@ -150,13 +296,18 @@ impl BitWave {
                     } else {
                         "Mikrofon ztlumený"
                     };
-                    member.on_hover_text(format!("{} · {microphone}\n{route}", m.name));
-                    let name = rect(
-                        x + 46.,
-                        cy - 20.,
-                        w - if m.listening { 76. } else { 48. },
-                        20.,
-                    );
+                    let hint = if m.id == me {
+                        "\nOtevřít můj profil"
+                    } else if info.friend && !fluent {
+                        "\nOtevřít soukromé zprávy"
+                    } else if info.profile {
+                        "\nZobrazit profil"
+                    } else {
+                        ""
+                    };
+                    let indent = if fluent { 59. } else { 46. };
+                    let name = rect(x + indent, cy - 20., w - indent - 2. - reserved, 20.);
+                    let name_size = if fluent { 16. } else { 15. };
                     let title = if m.id == me {
                         format!("{}  ·  Ty", m.name)
                     } else {
@@ -165,7 +316,11 @@ impl BitWave {
                     if m.id == me
                         && ui
                             .painter()
-                            .layout_no_wrap(title.clone(), FontId::proportional(15.), TEXT)
+                            .layout_no_wrap(
+                                title.clone(),
+                                display_font(ui.painter(), name_size),
+                                swatch().text,
+                            )
                             .size()
                             .x
                             > name.width()
@@ -175,14 +330,27 @@ impl BitWave {
                             ui.painter(),
                             name.with_max_x(suffix - 4.),
                             &m.name,
-                            15.,
-                            TEXT,
+                            name_size,
+                            swatch().text,
                         );
-                        text(ui.painter(), suffix, name.center().y, "Ty", 13., MINT);
+                        text(
+                            ui.painter(),
+                            suffix,
+                            name.center().y,
+                            "Ty",
+                            13.,
+                            swatch().accent,
+                        );
                     } else {
-                        fit_text(ui.painter(), name, &title, 15., TEXT);
+                        let tint = m
+                            .profile
+                            .filter(|_| !self.local.ignore_style)
+                            .map_or(swatch().text, |key| self.media.board.member_tint(key));
+                        fit_text(ui.painter(), name, &title, name_size, tint);
                     }
-                    let role = if self.room.sharing == Some(m.id) {
+                    let role = if fluent && self.room.reconnecting {
+                        "Obnovování spojení…"
+                    } else if sharing && (volume == 0. || !fluent) {
                         "Sdílí obrazovku"
                     } else if volume > 0. {
                         "Mluví"
@@ -190,37 +358,185 @@ impl BitWave {
                         "Ztlumeno"
                     } else if m.listening {
                         "V hovoru"
-                    } else if m.links + 1 < count {
+                    } else if !fluent && m.links + 1 < count {
                         "Připojování…"
+                    } else if info.presence == Some(Presence::Busy) {
+                        "Nerušit"
+                    } else if info.presence == Some(Presence::Away) {
+                        "Pryč"
+                    } else if fluent {
+                        "V místnosti"
                     } else {
                         "V chatu"
                     };
-                    text(
+                    let role_name = m
+                        .profile
+                        .map(|key| self.media.board.role_label(key))
+                        .unwrap_or_default();
+                    let role = if role_name.is_empty() {
+                        role.to_owned()
+                    } else {
+                        format!("{role} · {role_name}")
+                    };
+                    if clickable {
+                        member.widget_info(|| {
+                            WidgetInfo::labeled(
+                                WidgetType::Button,
+                                ui.is_enabled(),
+                                format!("{title} · {role}{hint}"),
+                            )
+                        });
+                    }
+                    if !open {
+                        member.on_hover_text(format!(
+                            "{} · {role} · {microphone}\n{route}{hint}",
+                            m.name
+                        ));
+                    }
+                    fit_text(
                         ui.painter(),
-                        x + 46.,
-                        cy + 10.,
-                        role,
-                        12.5,
-                        if m.listening && m.mic || self.room.sharing == Some(m.id) {
-                            MINT
+                        name.translate(vec2(0., 20.)),
+                        &role,
+                        if fluent { 14. } else { 12.5 },
+                        if (m.listening && m.mic || sharing) && !self.room.reconnecting {
+                            swatch().accent
                         } else {
-                            SUB
+                            swatch().sub
                         },
                     );
-                    if m.listening {
+                    if actions {
+                        let mut tools = ui.new_child(
+                            UiBuilder::new()
+                                .id_salt(("quick-actions", self.tab_id, m.id))
+                                .max_rect(rr),
+                        );
+                        let action = |x| rect(x, cy - 17., 34., 34.);
+                        if icon_button(
+                            &mut tools,
+                            action(hit.right() + 2.),
+                            Icon::Chat,
+                            "Soukromá zpráva",
+                            swatch().action,
+                            swatch().text,
+                        ) {
+                            selected = Some((m.id, false));
+                        }
+                        if info.call
+                            && icon_button(
+                                &mut tools,
+                                action(rr.right() - 36.),
+                                Icon::Phone,
+                                "Zavolat",
+                                swatch().selected,
+                                swatch().accent,
+                            )
+                        {
+                            selected = Some((m.id, true));
+                        }
+                    } else if fluent && sharing {
+                        icon(
+                            ui.painter(),
+                            pos2(rr.right() - reserved + 13., cy),
+                            Icon::Display,
+                            colors.accent,
+                        );
+                    } else if m.listening && (!fluent || volume == 0.) {
                         icon(
                             ui.painter(),
                             pos2(rr.right() - 13., cy),
                             if m.mic { Icon::Mic } else { Icon::Mute },
-                            if m.mic { MINT } else { SUB },
+                            if m.mic { swatch().accent } else { swatch().sub },
                         );
                     }
                 }
-                for id in leaving {
+                for id in self.effects.departures() {
                     self.effects.leaving(ui, id, w, height);
                 }
+                if fluent
+                    && !self.ticket.is_empty()
+                    && count < crate::room::CAPACITY
+                    && !self.media_locked()
+                    && !self.alerts.private
+                    && !self.endpoint.updating()
+                {
+                    self.fluent_invite(ui, w);
+                }
             });
+        if let Some((id, hit)) = card {
+            self.member_card(&hit, id);
+        }
+        if let Some((id, call)) = selected {
+            if id == me {
+                self.open_tab(Tab::Room);
+                self.preferences.editor.section = personal::Section::Badge;
+            } else {
+                self.open_roster_peer(id, call);
+            }
+        }
         close
+    }
+
+    fn fluent_invite(&mut self, ui: &mut Ui, w: f32) {
+        let c = swatch();
+        let copied = self
+            .copied
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(3));
+        let warn = copied.is_some_and(|(_, no_tcp)| no_tcp);
+        let label = if warn {
+            "Kopie bez TCP uzlu"
+        } else if copied.is_some() {
+            "Zkopírováno"
+        } else {
+            "Pozvat přátele"
+        };
+        let tint = if warn { AMBER } else { c.accent };
+        let (r, hit) = ui.allocate_exact_size(vec2(w, 50.), Sense::click());
+        if !ui.is_rect_visible(r) {
+            return;
+        }
+        let p = ui.painter();
+        p.hline(
+            r.shrink(6.).x_range(),
+            r.top() + 1.,
+            Stroke::new(1_f32, c.border),
+        );
+        if hit.hovered() || hit.has_focus() {
+            p.rect_filled(r.shrink2(vec2(0., 6.)), 3, c.selected);
+        }
+        let at = r.left_center() + vec2(17., 0.);
+        if copied.is_some() {
+            icon(p, at, Icon::Check, tint);
+        } else {
+            let stroke = Stroke::new(1.5_f32, tint);
+            p.circle_stroke(at - vec2(3., 4.), 4.2, stroke);
+            p.add(Shape::line(
+                vec![
+                    at + vec2(-11., 8.),
+                    at + vec2(-10., 4.),
+                    at + vec2(-7., 1.),
+                    at + vec2(1., 1.),
+                    at + vec2(4., 4.),
+                    at + vec2(5., 8.),
+                ],
+                stroke,
+            ));
+            p.hline(at.x + 3. ..=at.x + 13., at.y - 1., stroke);
+            p.vline(at.x + 8., at.y - 6. ..=at.y + 4., stroke);
+        }
+        fit_text(p, r.with_min_x(r.left() + 45.), label, 16., tint);
+        hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+        let hint = if crate::net::protected(&self.ticket) {
+            "Kopírovat pozvánku. Heslo předej zvlášť."
+        } else {
+            "Kopírovat pozvánku"
+        };
+        if hit
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            self.copy_room_invite(ui.ctx());
+        }
     }
 
     pub(super) fn room_controls(&mut self, ui: &mut Ui, r: Rect, remote: bool) -> f32 {
@@ -228,14 +544,14 @@ impl BitWave {
         let me = self.me.expect("active room");
         let y = r.center().y;
         let x = r.left() + 12.;
-        let profile = rect(x, y - 20., if r.width() >= 960. { 144. } else { 42. }, 40.);
+        let profile = rect(x, y - 20., 144., 40.);
         let (_, status, tint) = self.connection_status();
         let hit = ui
             .interact(profile, ui.id().with("room-profile"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(format!("{} · Profil v místnosti\n{status}", self.name));
         if hit.hovered() || hit.has_focus() {
-            p.rect_filled(profile, 9, FIELD);
+            p.rect_filled(profile, radius(9), swatch().field);
         }
         let at = pos2(x + 19., y);
         let picture = self.room.members[&me]
@@ -245,21 +561,212 @@ impl BitWave {
             avatar(&p, at, &self.name, me);
         }
         let dot = at + vec2(12., 12.);
-        p.circle_filled(dot, 6., PANEL);
+        p.circle_filled(dot, 6., swatch().panel);
         p.circle_filled(dot, 4., tint);
-        if profile.width() > 42. {
-            fit_text(&p, rect(x + 44., y - 19., 98., 20.), &self.name, 14., TEXT);
-            text(&p, x + 44., y + 10., "Můj profil", 12., SUB);
-        }
+        fit_text(
+            &p,
+            rect(x + 44., y - 19., 98., 20.),
+            &self.name,
+            14.,
+            swatch().text,
+        );
+        text(&p, x + 44., y + 10., "Můj profil", 13., swatch().sub);
         if hit.clicked() {
             self.open_tab(Tab::Room);
+            self.preferences.editor.section = personal::Section::Badge;
+        }
+        if icon_button(
+            ui,
+            rect(profile.right() + 12., y - 18., 40., 36.),
+            Icon::AppSettings,
+            "Nastavení aplikace a zvuku",
+            swatch().field,
+            swatch().text,
+        ) {
+            self.open_tab(Tab::Voice);
+        }
+        let mut start = profile.right() + 58.;
+        if !remote || !self.hub.owner_has_call() {
+            let muted = self.voice_settings.silent();
+            if icon_button(
+                ui,
+                rect(start, y - 18., 40., 36.),
+                if muted { Icon::Silent } else { Icon::Speaker },
+                if muted {
+                    "Zapnout poslech"
+                } else {
+                    "Vypnout poslech hovoru, sdílení a pozadí"
+                },
+                swatch().field,
+                if muted {
+                    swatch().danger
+                } else {
+                    swatch().text
+                },
+            ) {
+                self.toggle_sound();
+            }
+            start += 46.;
         }
         p.vline(
-            profile.right() + 5.,
+            start + 2.,
             y - 13. ..=y + 13.,
-            Stroke::new(1_f32, BORDER),
+            Stroke::new(1_f32, swatch().border),
         );
-        let mut start = profile.right() + 16.;
+        start += 12.;
+        if !remote {
+            let compact = r.width() < 960.;
+            let direct = self.dm_calling();
+            let call = self.social.audio.as_ref().or(self.call.as_ref());
+            let in_call = call.is_some();
+            if let Some(call) = call {
+                let live = call.mic();
+                let ptt = self.use_ptt();
+                let (glyph, name) = if ptt && self.unavailable() {
+                    (Icon::Keyboard, "Nastavit PTT")
+                } else if live {
+                    (Icon::Mic, "Ztlumit mikrofon")
+                } else if ptt && !self.keys.blocked {
+                    (Icon::Push, "PTT · připraveno")
+                } else if ptt {
+                    (Icon::Mute, "Povolit PTT")
+                } else {
+                    (Icon::Mute, "Zapnout mikrofon")
+                };
+                if icon_button(
+                    ui,
+                    rect(start, y - 18., 40., 36.),
+                    glyph,
+                    &format!("{name} · {}", self.mic_hint()),
+                    if live {
+                        swatch().selected
+                    } else {
+                        swatch().field
+                    },
+                    if live {
+                        swatch().accent
+                    } else if ptt && !self.keys.blocked {
+                        swatch().text
+                    } else {
+                        swatch().danger
+                    },
+                ) {
+                    if ptt && self.unavailable() {
+                        self.open_tab(Tab::Shortcuts);
+                    } else {
+                        self.toggle_mic();
+                    }
+                }
+                start += 46.;
+            }
+            if !direct {
+                let share = rect(start, y - 18., if compact { 161. } else { 174. }, 36.);
+                let presenting = self.sharing.is_some() || self.room.sharing == Some(me);
+                if presenting || self.requesting {
+                    let label = if presenting {
+                        "Ukončit sdílení"
+                    } else {
+                        "Zrušit žádost"
+                    };
+                    if button(
+                        ui,
+                        share,
+                        label,
+                        Some(Icon::Stop),
+                        swatch().field,
+                        swatch().danger,
+                    ) {
+                        self.stop_share();
+                    }
+                } else if self.room.sharing.is_some() {
+                    p.rect_filled(share, radius(10), swatch().field);
+                    icon(&p, share.left_center() + vec2(20., 0.), Icon::Display, IRIS);
+                    text(&p, share.left() + 38., y, "Sdílení běží", 14., swatch().sub);
+                    ui.allocate_rect(share, Sense::hover())
+                        .on_hover_text("Probíhá sdílení obrazovky");
+                } else if button(
+                    ui,
+                    share,
+                    "Sdílet obrazovku",
+                    (!compact).then_some(Icon::Display),
+                    swatch().action,
+                    swatch().text,
+                ) {
+                    self.choose_source();
+                }
+                start = share.right() + 8.;
+            }
+            let phone = rect(start, y - 18., if compact { 160. } else { 192. }, 36.);
+            let voices = if direct {
+                0
+            } else {
+                self.room.listener_count()
+            };
+            let (label, fill, ink) = if in_call {
+                (
+                    "Ukončit hovor",
+                    Color32::from_rgb(74, 38, 53),
+                    swatch().danger,
+                )
+            } else if direct {
+                ("Otevřít hovor", swatch().selected, swatch().accent)
+            } else {
+                ("Připojit k hovoru", swatch().selected, swatch().accent)
+            };
+            let phone_hit = button_response(
+                ui,
+                phone,
+                label,
+                (!compact).then_some(Icon::Phone),
+                fill,
+                ink,
+            );
+            phone_hit
+                .widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+            let hint = if in_call || direct {
+                label
+            } else {
+                "Připojit k hovoru se ztlumeným mikrofonem"
+            };
+            if phone_hit.on_hover_text(hint).clicked() {
+                if direct && in_call {
+                    self.finish_direct(true);
+                } else if direct {
+                    self.open_friends(true);
+                } else if in_call {
+                    self.end_call();
+                } else {
+                    self.listen_to_room(false);
+                }
+            }
+            if voices > 0 {
+                let at = phone.right_top() + vec2(-3., 3.);
+                p.circle_filled(at, 10., swatch().action);
+                center(&p, at, &voices.to_string(), 12., swatch().text);
+            }
+            start = phone.right() + 12.;
+            if let Some(call) = self.social.audio.as_ref().or(self.call.as_ref()) {
+                let clock = call_clock(ui.ctx(), call);
+                if direct || r.width() >= 1040. {
+                    let title = self
+                        .social
+                        .audio_friend()
+                        .map_or(self.find.title.as_str(), |(_, name)| name);
+                    fit_text(
+                        &p,
+                        rect(start, y - 19., 125., 20.),
+                        title,
+                        14.,
+                        swatch().accent,
+                    );
+                    text(&p, start, y + 10., &clock, 13., swatch().sub);
+                    start += 134.;
+                } else {
+                    text(&p, start, y, &clock, 13., swatch().text);
+                    start += if clock.len() > 5 { 75. } else { 50. };
+                }
+            }
+        }
         if self.drift_audible() && self.room.sharing.is_none() {
             let waves = rect(start, y - 13., 46., 26.);
             start += 52.;
@@ -277,135 +784,68 @@ impl BitWave {
                 self.open_tab(Tab::Notifications);
             }
         }
-        let in_call = self.call.is_some();
-        if in_call && r.width() >= 1160. && !remote {
-            fit_text(
-                &p,
-                rect(start, y - 19., 125., 20.),
-                &self.find.title,
-                14.,
-                MINT,
-            );
-            text(&p, start, y + 10., "V hovoru", 12., SUB);
-            start += 134.;
-        }
-        let control = |slot: usize| rect(start + slot as f32 * 46., y - 18., 40., 36.);
-        if icon_button(
-            ui,
-            control(0),
-            Icon::Settings,
-            "Nastavení zvuku",
-            FIELD,
-            TEXT,
-        ) {
-            self.open_tab(Tab::Voice);
-        }
-        // A parked call has its own sound button next to the owner.
-        let parked_call = remote && self.hub.owner_has_call();
-        if !parked_call {
-            let muted = self.voice_settings.silent();
-            if icon_button(
-                ui,
-                control(1),
-                if muted { Icon::Silent } else { Icon::Speaker },
-                if muted {
-                    "Zapnout poslech"
-                } else {
-                    "Vypnout poslech hovoru, sdílení a pozadí"
-                },
-                FIELD,
-                if muted { ROSE } else { TEXT },
-            ) {
-                self.toggle_sound();
-            }
-        }
-        if !remote {
-            let voices = self.room.listener_count();
-            let phone = control(if in_call { 4 } else { 3 });
-            if let Some(call) = &self.call {
-                let live = call.mic();
-                let ptt = self.use_ptt();
-                let (glyph, name) = if ptt && self.unavailable() {
-                    (Icon::Keyboard, "Nastavit PTT")
-                } else if live {
-                    (Icon::Mic, "Ztlumit")
-                } else if ptt && !self.keys.blocked {
-                    (Icon::Push, "PTT · připraveno")
-                } else if ptt {
-                    (Icon::Mute, "Povolit PTT")
-                } else {
-                    (Icon::Mute, "Zapnout mikrofon")
-                };
-                if icon_button(
-                    ui,
-                    control(2),
-                    glyph,
-                    &format!("{name} · {}", self.mic_hint()),
-                    if live { SELECTED } else { FIELD },
-                    if live { MINT } else { TEXT },
-                ) {
-                    if ptt && self.unavailable() {
-                        self.open_tab(Tab::Shortcuts);
-                    } else {
-                        self.toggle_mic();
-                    }
-                }
-                if icon_button(
-                    ui,
-                    phone,
-                    Icon::Phone,
-                    "Odejít z hovoru",
-                    Color32::from_rgb(74, 38, 53),
-                    ROSE,
-                ) {
-                    self.end_call();
-                }
-            } else if icon_button(ui, phone, Icon::Phone, "Připojit se k hovoru", MINT, INK) {
-                if self.social.call.is_some() {
-                    self.social.open = true;
-                    self.social.error = "Nejdřív ukonči soukromý hovor.".into();
-                } else {
-                    self.listen_to_room(false);
-                }
-            }
-            if voices > 0 {
-                let at = phone.right_top() + vec2(-3., 3.);
-                p.circle_filled(at, 10., ACTION);
-                center(&p, at, &voices.to_string(), 12., TEXT);
-            }
-            let share = control(if in_call { 3 } else { 2 });
-            match (self.room.sharing, self.requesting) {
-                (Some(id), _) if id == me => {
-                    if icon_button(ui, share, Icon::Stop, "Ukončit sdílení", FIELD, ROSE) {
-                        self.stop_share();
-                    }
-                }
-                (Some(_), _) | (None, true) => {
-                    let hint = if self.requesting {
-                        "Čekám na potvrzení…"
-                    } else {
-                        "Probíhá sdílení obrazovky"
-                    };
-                    icon(&p, share.center(), Icon::Display, IRIS);
-                    ui.allocate_rect(share, Sense::hover()).on_hover_text(hint);
-                }
-                (None, false) => {
-                    if icon_button(ui, share, Icon::Display, "Sdílet obrazovku", ACTION, TEXT) {
-                        self.choose_source();
-                    }
-                }
-            }
-        }
         start
-            + 46.
-                * if parked_call {
-                    1.
-                } else if remote {
-                    2.
-                } else if in_call {
-                    5.
-                } else {
-                    4.
-                }
+    }
+}
+
+#[cfg(test)]
+mod fluent_tests {
+    use super::*;
+
+    #[test]
+    fn member_actions_fit_small_drawer_and_voice_stays_visible_when_full() {
+        let ctx = Context::default();
+        let mut a = BitWave {
+            me: Some(1),
+            ticket: "sample".to_owned(),
+            ..Default::default()
+        };
+        a.room.join(1, "Eva".into()).unwrap();
+        activate(Appearance {
+            scheme: Scheme::Fluent,
+            ..Default::default()
+        });
+        let render = |a: &mut BitWave, w: f32, h: f32| {
+            let area = rect(0., 0., w, h);
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(area),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        a.members_panel(ui, area, 1);
+                    });
+                },
+            )
+        };
+        let shows = |out: &FullOutput, label: &str| {
+            out.shapes.iter().any(|entry| {
+                let Shape::Text(t) = &entry.shape else {
+                    return false;
+                };
+                t.galley.text() == label
+                    && entry
+                        .clip_rect
+                        .expand(1.)
+                        .contains_rect(Rect::from_min_size(t.pos, t.galley.size()))
+            })
+        };
+        let small = render(&mut a, 220., 365.);
+        assert!(shows(&small, "Hlasový chat"));
+        assert!(shows(&small, "Pozvat přátele"));
+        a.alerts.private = true;
+        assert!(!shows(&render(&mut a, 220., 365.), "Pozvat přátele"));
+        a.alerts.private = false;
+        for id in 2..=crate::room::CAPACITY {
+            a.room.join(id as Peer, format!("Host {id}")).unwrap();
+        }
+        let full = render(&mut a, 264., 860.);
+        assert!(shows(&full, "Hlasový chat"));
+        assert!(!shows(&full, "Pozvat přátele"));
+        activate(Appearance {
+            scheme: Scheme::Emerald,
+            ..Default::default()
+        });
     }
 }

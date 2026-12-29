@@ -2,12 +2,18 @@ use super::{distribution::Distribution, *};
 use iroh::EndpointId;
 use std::collections::BTreeSet;
 use tokio::time::Instant;
+#[path = "confirmations.rs"]
+mod confirmations;
+#[path = "file_transfer.rs"]
+mod file_transfer;
 #[path = "nickname.rs"]
 mod nickname;
 #[path = "reconnect.rs"]
 mod reconnect;
 #[path = "relay.rs"]
 mod relay;
+#[path = "room_settings.rs"]
+mod room_settings;
 #[path = "sync_chat.rs"]
 mod sync_chat;
 use super::archive::{Archive, Hash};
@@ -81,6 +87,8 @@ struct Peer {
     next_direct: Instant,
     hybrid_report: Option<(Instant, Vec<EndpointId>)>,
     nick: nickname::PeerName,
+    custom: room_settings::Rate,
+    receipt_rate: Option<(Instant, usize)>,
     social_in: social::Rate,
     social_out: social::Rate,
     volunteer: bool,
@@ -104,6 +112,12 @@ struct Arrival {
     preferred: bool,
 }
 enum Incoming {
+    FileReady(Box<file_transfer::Ready>),
+    FilePeers(
+        Hash,
+        Arc<crate::files::Meta>,
+        oneshot::Sender<Result<Vec<file_transfer::Remote>>>,
+    ),
     Browsed(archive::Direction, Vec<(Id, u64, Frame)>, bool, bool),
     EncoderCaps(u64, u64, Caps),
     Found(Vec<EndpointAddr>),
@@ -295,7 +309,9 @@ struct Mesh {
     ui: Ui,
     room: Room,
     archive: Archive,
+    custom: custom::Store,
     transfers: Transfers,
+    swarm: file_transfer::Swarm,
     me: Id,
     peers: BTreeMap<Id, Peer>,
     recovery: reconnect::Recovery,
@@ -444,6 +460,7 @@ impl Mesh {
             }
             self.report(Event::Welcome(self.me));
             self.open_names();
+            self.flush_custom();
             for post in std::mem::take(&mut self.archive.restored) {
                 self.show_post(post);
             }
@@ -565,6 +582,8 @@ impl Mesh {
                 next_direct: Instant::now() + Duration::from_secs(if upgrade { 90 } else { 20 }),
                 hybrid_report: None,
                 nick: Default::default(),
+                custom: Default::default(),
+                receipt_rate: None,
                 social_in: Default::default(),
                 social_out: Default::default(),
                 volunteer,
@@ -624,6 +643,10 @@ impl Mesh {
     fn incoming(&mut self, input: Incoming) -> Result<()> {
         match input {
             Incoming::Browsed(c, posts, more, failed) => self.browsed(c, posts, more, failed),
+            Incoming::FileReady(ready) => self.file_ready(*ready),
+            Incoming::FilePeers(id, meta, reply) => {
+                let _ = reply.send(self.file_peers(id, &meta));
+            }
             Incoming::ReadPost(who, serial, ids, reply) => {
                 self.serve_history(who, serial, ids, reply)
             }
@@ -684,6 +707,7 @@ impl Mesh {
                     }
                     self.recovery.restored(who);
                     self.start_chat(who);
+                    self.offer_custom(who);
                     if let Some((token, sound)) = live {
                         self.live(who, token, sound);
                     } else if self.room.sharing == Some(who) {
@@ -725,6 +749,8 @@ impl Mesh {
             Wire::NameVote(token, ok) => self.name_vote(who, token, ok),
             Wire::FinishName(token, commit) => self.finish_name(who, token, commit),
             Wire::Roster(list) if list.is_empty() => match extra {
+                Some(Extension::Settings(record)) => self.receive_custom(who, record),
+                Some(Extension::Receipts(items)) => self.receive_receipts(who, items),
                 Some(Extension::Social(signal)) => self.receive_social(who, signal),
                 Some(Extension::Quality(report)) => {
                     self.peers.get_mut(&who).unwrap().quality.receive(report)
@@ -880,7 +906,8 @@ impl Mesh {
         }
     }
     fn request(&mut self, who: Id, token: u64, group: Vec<Id>) {
-        if self.room.sharing.is_some()
+        if !self.may_present(who)
+            || self.room.sharing.is_some()
             || !self.room.members.keys().copied().eq(group)
             || (self.proposal.is_some() && self.me < who)
         {
@@ -892,6 +919,10 @@ impl Mesh {
         self.grant_next();
     }
     fn propose(&mut self, sound: bool) {
+        if !self.may_present(self.me) {
+            self.report(Event::Notice("Role nepovoluje sdílení obrazovky.".into()));
+            return;
+        }
         if self.vote.is_some() || self.room.sharing.is_some() || self.proposal.is_some() {
             self.report(Event::Notice("Obrazovku už sdílí někdo jiný.".into()));
             return;
@@ -944,6 +975,9 @@ impl Mesh {
         }
     }
     fn live(&mut self, who: Id, token: u64, sound: bool) {
+        if !self.may_present(who) {
+            return;
+        }
         if let Some(owner) = self.room.sharing {
             if owner == who && self.distribution.stream == token {
                 return;
@@ -1011,6 +1045,7 @@ impl Mesh {
                 .try_send((self.me, packet, epoch))
                 .is_err()
             {
+                self.ui.metrics.stage(crate::metrics::Stage::NetworkDrop);
                 self.ui.metrics.skip();
             }
         } else {
@@ -1024,6 +1059,7 @@ impl Mesh {
                     .try_send((self.me, packet.clone(), epoch))
                     .is_err()
                 {
+                    self.ui.metrics.stage(crate::metrics::Stage::NetworkDrop);
                     self.ui.metrics.skip();
                 }
             }
@@ -1050,6 +1086,7 @@ impl Mesh {
                 {
                     self.distribution.forwarded += packet.len() as u64;
                 } else {
+                    self.ui.metrics.stage(crate::metrics::Stage::NetworkDrop);
                     self.ui.metrics.skip();
                 }
             }
@@ -1059,6 +1096,7 @@ impl Mesh {
                 continue;
             }
             if self.ui.video.try_send((source, frame)).is_err() {
+                self.ui.metrics.stage(crate::metrics::Stage::DecodeDrop);
                 self.ui.metrics.skip();
                 self.ui.metrics.video.request_repair(source);
             }
@@ -1106,7 +1144,10 @@ impl Mesh {
             return;
         }
         match input {
+            Input::Confirm(to, items, public) => self.send_receipts(to, items, public),
+            Input::RetryPost(r) => self.retry_post(r),
             Input::Social(target, signal) => self.send_social(target, signal),
+            Input::File(request, work) => self.transfer_file(*request, work),
             #[cfg(test)]
             Input::DamageGraph(path) => {
                 self.archive.test_damage(&path).unwrap();
@@ -1155,7 +1196,10 @@ impl Mesh {
             Input::Rotate(_) => unreachable!("rotation is a session boundary"),
             Input::Rename(name) => self.rename(name),
             Input::Avatar(pixels) => self.set_avatar(pixels),
+            Input::Settings(edit) => self.edit_custom(*edit),
             Input::Browse(dir) => self.browse(dir, None),
+            Input::FileScan(scan) => self.archive.scan_files(scan),
+            Input::FileSources(probe) => self.probe_file(probe),
             Input::Scan(scan) => {
                 let selection = self.archive.select(scan.direction());
                 tokio::task::spawn_blocking(move || scan.complete(selection.read()));
@@ -1174,12 +1218,20 @@ impl Mesh {
                     self.chat_error(&err.to_string());
                 }
             }
-            Input::Image(text, bytes) => self.post(
-                self.room.members[&self.me].name.clone(),
-                text.trim().to_owned(),
-                &bytes,
-                None,
-            ),
+            Input::DraftImage {
+                text,
+                bytes,
+                reply,
+                done,
+            } => {
+                let name = self.room.members[&self.me].name.clone();
+                let result = self.publish_post(&name, &text, &bytes, reply, false);
+                let _ = done.send(result.map_err(|error| error.to_string()));
+                crate::wake_background();
+            }
+            Input::Image(text, bytes) => {
+                self.post(self.room.members[&self.me].name.clone(), text, &bytes, None)
+            }
             Input::Do(Action::Chat(text)) => match self.room.apply(self.me, Action::Chat(text)) {
                 Ok(Event::Message(_, name, text)) => {
                     self.post(name, text, &[], None);
@@ -1220,15 +1272,8 @@ impl Mesh {
                 }
             }
             Input::Screen(frame) => self.video_out(frame),
-            Input::Fetch => {
-                let connections = self.peers.values().map(|p| p.link.conn.clone()).collect();
-                let events = self.ui.events.clone();
-                tokio::spawn(async move {
-                    let result = crate::updates::fetch_best(connections)
-                        .await
-                        .map_err(|e| format!("{e:#}"));
-                    let _ = events.try_send(Output::Update(result));
-                });
+            Input::UpdatePeers(reply) => {
+                let _ = reply.send(self.peers.values().map(|p| p.link.conn.clone()).collect());
             }
             #[cfg(test)]
             Input::Stats(tx) => {
@@ -1241,7 +1286,7 @@ impl Mesh {
 
 pub(super) async fn run(
     name: String,
-    (ticket, joining): (Ticket, bool),
+    (ticket, joining, opening): (Ticket, bool, Option<Hash>),
     hint: Option<EndpointAddr>,
     ui: Ui,
     mut cmd: Commands,
@@ -1325,7 +1370,7 @@ pub(super) async fn run(
     let mapping = if ticket.direct()
         && udp
         && autonet::options().mapping
-        && std::env::var_os("OZVENA_PUBLIC_ADDR").is_none()
+        && crate::net::autonet::network_env_os("PUBLIC_ADDR").is_none()
     {
         Some(tokio::spawn(mapping::run(
             ep.clone(),
@@ -1382,8 +1427,10 @@ pub(super) async fn run(
         bus,
     };
     let mut mesh = Mesh {
+        custom: custom::Store::open(&ticket, opening, archive.custom_signer(), ui.remember)?,
         archive,
         transfers: Default::default(),
+        swarm: Default::default(),
         net,
         hub,
 
@@ -1516,6 +1563,7 @@ pub(super) async fn run(
             // pre-lock media from the bounded FIFO even if a new call starts
             // immediately. Still process chat and storage work in sequence.
             if desired.lock_epoch != applied.lock_epoch || desired.locked != applied.locked {
+                mesh.clear_file_sources();
                 stale_inputs = cmd.len();
             }
             mesh.apply_media(applied, desired);
@@ -1578,6 +1626,14 @@ pub(super) async fn run(
                 }
                 match input {
                     Input::Rotate(request)=>{
+                        if mesh.custom.unsaved(){
+                            mesh.chat_error("Před změnou přístupu dokonči zápis nastavení.");
+                            continue;
+                        }
+                        if mesh.custom.view.owner()!=Some(mesh.archive.public()) {
+                            mesh.chat_error("Přístup může změnit jen ověřený vlastník místnosti.");
+                            continue;
+                        }
                         ensure!(mesh.ui.remember||cfg!(test),"Nejdřív ulož místnost.");
                         if let Some(new)=request.transfer {
                             ensure!(mesh.peers.values().any(|p|p.joined && p.chat.key==new.ed) &&
@@ -1604,6 +1660,7 @@ pub(super) async fn run(
                 mesh.expire_names();
                 mesh.flush_names();
                 mesh.flush_avatars();
+                mesh.flush_custom();
                 if mesh.state_pending || mesh.refresh_security() {mesh.state();}
                 let direct = mesh.net.ticket.direct();
                 mesh.recover_links(Instant::now(), udp || !direct)?;
@@ -1708,6 +1765,7 @@ pub(super) async fn run(
                 Input::Do(Action::Chat(_))
                     | Input::Change(_)
                     | Input::Image(_, _)
+                    | Input::DraftImage { .. }
                     | Input::Avatar(_)
                     | Input::Revoke(_)
             )

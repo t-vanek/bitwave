@@ -13,6 +13,7 @@ struct Capture : DeviceUser {
     const UINT color;
     UINT sw = 0, sh = 0, w = 0, h = 0;
     std::shared_ptr<Frame> pool[Depth + 2];
+    UINT64 lastUse[Depth + 2] = {}, sequence = 0;
     Point pending() const {
         if (auto p = preview.cmd.pending(); p.value)
             return p;
@@ -58,9 +59,11 @@ struct Capture : DeviceUser {
         }
         if (w) {
             VALID(w >= 16 && h >= 16 && w <= sw && h <= sh && w <= 8192 && h <= 8192 && w * h <= 8192 * 4320);
-            const D3D_SHADER_MACRO native[] = {
-                {"NATIVE_COLOR", color == HDR10 ? "2" : color == SDR10 ? "1" : "0"}, {nullptr, nullptr}};
-            convert.setup("pack", false, nullptr, source && sw == w && sh == h ? native : nullptr);
+            using media_cs::Kernel;
+            auto kernel = Kernel::Pack;
+            if (source && sw == w && sh == h)
+                kernel = color == HDR10 ? Kernel::NativeHdr : color == SDR10 ? Kernel::Native10 : Kernel::Native8;
+            convert.setup(kernel);
             if (source)
                 convert.view(shared.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 0);
             auto first = next();
@@ -73,14 +76,33 @@ struct Capture : DeviceUser {
         }
     }
     std::shared_ptr<Frame> next() {
-        for (auto &ptr : pool) {
-            if (!ptr)
-                ptr = std::make_shared<Frame>(
-                    Frame{texture((w + 63) & ~63u, (h + 15) & ~15u, videoFormat(color)), w, h});
-            if (ptr.use_count() == 1 && Point{ptr->ready.Get(), ptr->point}.complete())
-                return ptr;
+        const UINT64 grace = vram::underPressure() ? 24 : 180;
+        constexpr UINT count = Depth + 2;
+        UINT reusable = count, empty = count;
+        ++sequence;
+        for (UINT i = 0; i < count; ++i) {
+            auto &ptr = pool[i];
+            if (!ptr) {
+                if (empty == count)
+                    empty = i;
+            } else if (ptr.use_count() == 1 && Point{ptr->ready.Get(), ptr->point}.complete()) {
+                if (reusable == count)
+                    reusable = i;
+                else if (sequence - lastUse[i] >= grace) {
+                    ptr.reset();
+                    ++vram::shrinks;
+                }
+            }
         }
-        return {};
+        if (reusable == count) {
+            if (empty == count)
+                return {};
+            reusable = empty;
+            pool[reusable] = std::make_shared<Frame>(
+                texture((w + 63) & ~63u, (h + 15) & ~15u, videoFormat(color)), w, h);
+        }
+        lastUse[reusable] = sequence;
+        return pool[reusable];
     }
     void submit(ID3D11Texture2D *source) {
         D3D11_TEXTURE2D_DESC desc;
@@ -125,7 +147,7 @@ struct Capture : DeviceUser {
     }
     Tex thumb(UINT tw, UINT th) {
         if (!preview.root) {
-            preview.setup("preview", true);
+            preview.setup(media_cs::Kernel::Preview);
             preview.view(shared.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT, 0);
         }
         if (!preview.cmd.available() || ((preview.w != tw || preview.h != th) && preview.cmd.pending().value))
@@ -155,9 +177,13 @@ API Picture *oz_frame18(Capture *c, ID3D11Texture2D *source, UINT tw, UINT th, I
                         int *busy) {
     try {
         *view = nullptr;
+        VALID(!media71::lost.load());
         if (source)
             c->submit(source);
-        auto pic = c->w ? c->scale(source ? 0 : 1) : Picture{};
+        // A synthetic capture has no preview. Use its otherwise unused width
+        // argument for the benchmark's moving pattern. Live WGC always uses 0.
+        const UINT pattern = source ? 0u : (tw >= 4 ? tw : 1u);
+        auto pic = c->w ? c->scale(pattern) : Picture{};
         Tex thumbnail;
         if (tw && th && source)
             thumbnail = c->thumb(tw, th);
@@ -204,6 +230,7 @@ API int oz_reconfigure(Encoder *e, UINT qp) {
         return 0;
     e->quant = {4 * qp, 4 * qp, 4 * qp};
     e->seq.Flags = D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_RATE_CONTROL_CHANGE;
+    ++vram::reconfigurations;
     return 1;
 }
 API void oz_drop_encoder(Encoder *e) { retire(e); }

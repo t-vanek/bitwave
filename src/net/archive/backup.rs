@@ -10,6 +10,7 @@ pub use check::{Receipt, verify, verify_child};
 use zeroize::Zeroizing;
 
 const MAGIC: &[u8] = b"WaveRoom/room-backup/1\0";
+const V5: &[u8] = b"BitWave/room-backup/v5\0";
 const V4_BACKUP: &[u8] = b"WaveRoom/room-backup/4\0";
 const V3: &[u8] = b"WaveRoom/room-backup/3\0";
 const V2: &[u8] = b"WaveRoom/room-backup/2\0";
@@ -76,15 +77,15 @@ pub fn export(file: &Path, password: &str, saved: Saved) -> Result<Receipt> {
     let source = path(&parse_ticket(&saved.code)?).context("Chybí cesta k místnosti.")?;
     ensure!(
         file.extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("wrroom")),
-        "Použij příponu .wrroom."
+            .is_some_and(|s| s.eq_ignore_ascii_case("bwroom") || s.eq_ignore_ascii_case("wrroom")),
+        "Ulož zálohu místnosti s příponou .bwroom."
     );
     write_verified(
         file,
         password,
         saved,
         &source,
-        V4_BACKUP,
+        V5,
         Some(&std::env::current_exe()?),
     )
 }
@@ -132,7 +133,12 @@ fn write_verified(
         parent,
         storage::Footprint::total(source)?.saturating_add(durable::MARGIN),
     )?;
-    let expected = check::receipt(room, &entries, &graph)?;
+    let settings = if format == V5 {
+        custom::snapshot(&ticket, &custom::alongside(&ticket, source))?
+    } else {
+        Zeroizing::new(Vec::new())
+    };
+    let expected = check::receipt(room, &entries, &graph)?.with_settings(&settings);
     let proof = graph.freeze(room).proof;
     let salt = rand::random::<[u8; 16]>();
     let mut stream = Stream::new(password, &salt, format)?;
@@ -142,11 +148,14 @@ fn write_verified(
         out.write_all(format)?;
         out.write_all(&salt)?;
         let mut header = postcard::to_allocvec(&(saved, graph.len(), proof.len(), entries.len()))?;
+        if format == V5 {
+            header.extend(postcard::to_allocvec(settings.as_slice())?);
+        }
         header.extend(graph.names.encode()?);
         stream.put(&mut out, header)?;
         for i in (0..graph.len()).step_by(CHUNK) {
             let mut nodes = graph.range(i, CHUNK)?;
-            if format == V4_BACKUP {
+            if matches!(format, V4_BACKUP | V5) {
                 let dict = dag::Node::dictionary(&mut nodes)?;
                 stream.put(&mut out, postcard::to_allocvec(&dict)?)?;
             }
@@ -155,7 +164,7 @@ fn write_verified(
             }
             stream.put(&mut out, postcard::to_allocvec(&nodes)?)?;
         }
-        if format == V3 || format == V4_BACKUP {
+        if format == V3 || matches!(format, V4_BACKUP | V5) {
             stream.put(&mut out, postcard::to_allocvec(&graph.groups.len())?)?;
             for cert in graph.groups.certificates() {
                 stream.put(&mut out, postcard::to_allocvec(cert)?)?;
@@ -227,7 +236,9 @@ fn restore_to(
     let mut input = BufReader::new(std::fs::File::open(file)?);
     let mut magic = vec![0; MAGIC.len()];
     input.read_exact(&mut magic)?;
-    let format = if magic == V4_BACKUP {
+    let format = if magic == V5 {
+        V5
+    } else if magic == V4_BACKUP {
         V4_BACKUP
     } else if magic == V3 {
         V3
@@ -252,8 +263,22 @@ fn restore_to(
     epoch::check(&ticket)?;
     let room = scope(&ticket);
     let dest = location(&ticket)?;
+    let (settings, names_data) = if format == V5 {
+        let (data, tail) = postcard::take_from_bytes::<&[u8]>(names_data)?;
+        custom::validate(&ticket, data)?;
+        (data, tail)
+    } else {
+        (&[][..], names_data)
+    };
+    let target = |ext: &str| {
+        if ext == "custom" {
+            custom::alongside(&ticket, &dest)
+        } else {
+            dest.with_extension(ext)
+        }
+    };
     let suffixes = [
-        "posts", "dag", "mirror", "pin", "pin2", "dirty", "resume", "dpapi",
+        "posts", "dag", "mirror", "pin", "pin2", "dirty", "resume", "custom", "dpapi",
     ];
     ensure!(
         !history.entries.iter().any(|e| e.tag() == saved.tag()),
@@ -264,7 +289,7 @@ fn restore_to(
     if !retry {
         for ext in suffixes {
             ensure!(
-                !dest.with_extension(ext).try_exists()?,
+                !target(ext).try_exists()?,
                 "Místní archiv už existuje. Nebyl změněn."
             );
         }
@@ -283,7 +308,7 @@ fn restore_to(
     let mut graph = dag::Graph::default();
     graph.names = names::Names::decode(&room, names_data)?;
     for i in (0..nodes).step_by(CHUNK) {
-        let dict = if format == V4_BACKUP {
+        let dict = if matches!(format, V4_BACKUP | V5) {
             let data = stream.get(&mut input)?;
             let (records, rest) = postcard::take_from_bytes::<Vec<Vec<u8>>>(&data)?;
             ensure!(rest.is_empty() && records.len() <= CHUNK);
@@ -313,7 +338,7 @@ fn restore_to(
         graph.fence.as_ref().is_none_or(|f| f.complete(&graph)),
         "Neúplná historie epochy."
     );
-    if format == V3 || format == V4_BACKUP {
+    if format == V3 || matches!(format, V4_BACKUP | V5) {
         let count: usize = postcard::from_bytes(&stream.get(&mut input)?)?;
         ensure!(count <= graph.groups.waiting());
         for _ in 0..count {
@@ -377,9 +402,15 @@ fn restore_to(
     segments::commit(&stage, &entries, graph.freeze(room))?;
     let (_, rows, checked) = load(&stage, &room)?;
     ensure!(rows.len() == records && checked.heads() == graph.heads());
-    let expected = check::receipt(room, &entries, &graph)?;
+    if !settings.is_empty() {
+        durable::atomic(
+            &stage.with_extension("custom"),
+            &history::protect(settings, true)?,
+        )?;
+    }
+    let expected = check::receipt(room, &entries, &graph)?.with_settings(settings);
     ensure!(
-        expected == check::receipt(room, &rows, &checked)?,
+        expected == check::receipt(room, &rows, &checked)?.with_settings(settings),
         "Neshoda obnovené historie."
     );
     durable::require(parent, durable::MARGIN)?;
@@ -411,7 +442,7 @@ fn restore_to(
     );
     for ext in suffixes {
         let from = pending.join("restore").with_extension(ext);
-        let to = dest.with_extension(ext);
+        let to = target(ext);
         if !parts.contains(&ext) {
             ensure!(!to.try_exists()? && !from.try_exists()?);
             continue;
@@ -423,7 +454,7 @@ fn restore_to(
         }
     }
     ensure!(
-        check::inspect(&dest, room)? == expected,
+        check::inspect(&dest, &ticket)? == expected,
         "Obnovený obsah se liší od zálohy."
     );
     let mut next = history.entries.clone();
@@ -463,7 +494,7 @@ pub(super) fn ready(dest: &Path, ticket: &Ticket) -> Result<()> {
             ensure!(marker.metadata()?.len() < 65536);
             let data = history::protect(&std::fs::read(&marker)?, false)?;
             let (room, expected, _) = postcard::from_bytes::<(Hash, Receipt, Vec<&str>)>(&data)?;
-            ensure!(room == scope(ticket) && check::inspect(dest, room)? == expected);
+            ensure!(room == scope(ticket) && check::inspect(dest, ticket)? == expected);
         }
         clear_pending(&pending)?;
     }
@@ -473,6 +504,60 @@ pub(super) fn ready(dest: &Path, ticket: &Ticket) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn custom_backup_keeps_signed_founder_and_rejects_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut ticket = Ticket(rand::random(), Route::Dht);
+        let nonce = custom::create(&mut ticket)?;
+        let signer = identity::profile_key()?;
+        let mut store = custom::Store::open(&ticket, nonce, &signer, false)?;
+        let me = store.view.owner().unwrap();
+        let edit = store.view.edit(
+            me,
+            custom::Value::Style(custom::Style {
+                title: "Zkouška".into(),
+                ..Default::default()
+            }),
+        );
+        store.edit(&ticket, &signer, edit)?;
+        let data =
+            postcard::to_allocvec(&store.view.records().map(Arc::as_ref).collect::<Vec<_>>())?;
+        let source = dir.path().join("source.dpapi");
+        let mut archive = Archive::new(&ticket);
+        let raw = archive.create("Eva", "Zůstává tu historie", &[], None)?;
+        archive.insert(raw, Origin::Local)?;
+        segments::commit(
+            &source,
+            &archive.entries,
+            archive.graph.freeze(archive.scope),
+        )?;
+        std::fs::write(
+            source.with_extension("custom"),
+            history::protect(&data, true)?,
+        )?;
+        let room = Saved {
+            title: "Klub".into(),
+            code: ticket.code()?,
+            ..Default::default()
+        };
+        let backup = dir.path().join("room.bwroom");
+        let password = "heslo pro dočasnou zkoušku";
+        let expected = write_format(&backup, password, room, &source, V5)?;
+        let dest = dir.path().join("restored.dpapi");
+        let mut h = history::History::open(dir.path().join("saved.dpapi"));
+        assert_eq!(
+            expected,
+            restore_to(&backup, password, &mut h, |_| Ok(dest.clone()))?
+        );
+        assert_eq!(expected, check::inspect(&dest, &ticket)?);
+        let restored = custom::snapshot(&ticket, &dest.with_extension("custom"))?;
+        let view = custom::validate(&ticket, &restored)?;
+        assert_eq!(view.owner(), Some(me));
+        assert_eq!(view.style().unwrap().title, "Zkouška");
+        std::fs::write(dest.with_extension("custom"), history::protect(&[0], true)?)?;
+        assert_ne!(expected, check::inspect(&dest, &ticket)?);
+        Ok(())
+    }
     #[test]
     fn encrypted_room_backup_roundtrip() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -505,14 +590,14 @@ mod tests {
         a.set_avatar(portrait.clone())?;
         let source = root.join("one.dpapi");
         segments::commit(&source, &a.entries, a.graph.freeze(a.scope))?;
-        let backup = root.join("a.wrroom");
+        let backup = root.join("a.bwroom");
         let target = root.join("two.dpapi");
         let hfile = root.join("rooms.dpapi");
         let mut rooms = history::History::open(hfile.clone());
         let password = "dobré heslo jen pro test";
         assert_eq!(write_backup(&backup, password, saved.clone(), &source)?, 45);
         let previous_backup = std::fs::read(&backup)?;
-        durable::FAIL_RENAME.set(Some("wrroom"));
+        durable::FAIL_RENAME.set(Some("bwroom"));
         let failed = write_backup(&backup, password, saved.clone(), &source);
         assert!(durable::FAIL_RENAME.take().is_none() && failed.is_err());
         assert_eq!(std::fs::read(&backup)?, previous_backup);
@@ -612,7 +697,7 @@ mod tests {
         assert!(import(password, &mut rooms).is_err());
         assert!(target.with_extension("dirty").exists());
         assert_eq!(segments::prune::run(&source, a.scope, &a.secret)?, 1);
-        let packed = root.join("packed.wrroom");
+        let packed = root.join("packed.bwroom");
         let dest = root.join("packed.dpapi");
         write_backup(&packed, password, saved.clone(), &source)?;
         let mut h = history::History::open(root.join("packed-rooms.dpapi"));
@@ -695,18 +780,32 @@ mod tests {
         a.insert(raw, Origin::Local)?;
         let source = temp.path().join("room.dpapi");
         segments::commit(&source, &a.entries, a.graph.freeze(a.scope))?;
-        let file = temp.path().join("přenos místnosti.wrroom");
+        let file = temp.path().join("přenos místnosti.bwroom");
         let password = "heslo pro ověření 🐳";
         for permanent in 0..=1 {
             if permanent == 1 {
                 assert_eq!(segments::prune::run(&source, a.scope, &a.secret)?, 1);
+                let mut settings = custom::Store::open(&next, None, &a.secret, false)?;
+                let edit = settings.view.edit(
+                    settings.view.owner().unwrap(),
+                    custom::Value::Style(custom::Style {
+                        title: "Klub po obnově".into(),
+                        ..Default::default()
+                    }),
+                );
+                settings.edit(&next, &a.secret, edit)?;
+                let rows = settings.view.records().map(Arc::as_ref).collect::<Vec<_>>();
+                std::fs::write(
+                    custom::alongside(&next, &source),
+                    history::protect(&postcard::to_allocvec(&rows)?, true)?,
+                )?;
             }
             let expected = write_verified(
                 &file,
                 password,
                 saved.clone(),
                 &source,
-                V4_BACKUP,
+                if permanent == 0 { V4_BACKUP } else { V5 },
                 Some(&exe),
             )?;
             assert_eq!(expected.permanent, permanent);

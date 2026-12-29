@@ -110,6 +110,7 @@ pub mod volunteer;
 pub mod archive;
 pub mod contacts;
 mod continuity;
+pub(crate) mod custom;
 mod distribution;
 pub(crate) mod durable;
 pub(crate) mod epoch;
@@ -120,18 +121,25 @@ mod mesh;
 pub mod nearby;
 mod password;
 mod public_rooms;
+pub(crate) mod receipts;
 pub mod social;
 pub use password::{matches_locked_invite, needs_password, protected, remembered};
 use public_rooms::PublicRoom;
 pub use public_rooms::{RoomOptions, public_title, valid_title};
 
 pub enum Input {
+    Confirm(archive::Hash, Vec<receipts::Receipt>, bool),
+    RetryPost(receipts::Revision),
+    Settings(Box<custom::Edit>),
+    File(Box<crate::files::Request>, crate::files::Work),
     Social(Option<social::Profile>, social::Signal),
     Rotate(epoch::Request),
     Rename(String),
     Avatar(Vec<u8>),
     Browse(archive::Direction),
     Scan(archive::Scan),
+    FileScan(archive::FileScan),
+    FileSources(crate::files::Probe),
     Optimize,
     Attachment(archive::Hash),
     Change(archive::Change),
@@ -152,11 +160,19 @@ pub enum Input {
     BlockDirect(Id, bool),
     Voice(Vec<u8>),
     Sound(Vec<u8>),
-    Fetch,
+    UpdatePeers(std::sync::mpsc::Sender<Vec<iroh::endpoint::Connection>>),
+
     #[cfg(test)]
     Stats(stdq::Sender<(usize, u64)>),
     Screen(Frame),
     Image(String, Frame),
+    // Local confirmation after the signed post has been committed, not a wire message.
+    DraftImage {
+        text: String,
+        bytes: Frame,
+        reply: Option<archive::Hash>,
+        done: std::sync::mpsc::Sender<Result<(), String>>,
+    },
 }
 impl Input {
     // These are the only queue entries that can transmit local media or start
@@ -164,7 +180,9 @@ impl Input {
     fn starts_or_carries_media(&self) -> bool {
         matches!(
             self,
-            Self::Voice(_)
+            Self::File(..)
+                | Self::DraftImage { .. }
+                | Self::Voice(_)
                 | Self::Sound(_)
                 | Self::Screen(_)
                 | Self::Do(
@@ -178,6 +196,7 @@ impl Input {
     }
 }
 pub enum Output {
+    Settings(Arc<custom::Board>),
     Social(social::Profile, social::Signal),
     Rotated(String),
     Names(archive::names::Names),
@@ -191,12 +210,12 @@ pub enum Output {
 
     Report(Event),
     Post(archive::Post),
+    Receipt(receipts::Event),
     Evicted(Vec<archive::Hash>),
     Ledger(Box<identity::Status>),
     ChatError(String),
 
     Failed(String),
-    Update(Result<String, String>),
 }
 // Per-session and memory-only. Media controls must never wait behind a
 // full queue of captured frames. A revision distinguishes a fresh, explicit
@@ -211,6 +230,36 @@ struct MediaIntent {
     lock_epoch: u64,
 }
 
+impl MediaIntent {
+    // Cancel an unconfirmed request even while the old HWND is closing and
+    // normal media actions are blocked. Never re-open the capture gate here.
+    fn cancel_share(&mut self) -> bool {
+        if self.share_sound.take().is_none() {
+            return false;
+        }
+        self.share_revision = self.share_revision.wrapping_add(1);
+        true
+    }
+}
+
+#[test]
+fn cancel_share_preserves_voice_and_never_opens_a_closed_gate() {
+    let (intent, rx) = watch::channel(MediaIntent {
+        locked: true,
+        listening: true,
+        share_sound: Some(true),
+        share_revision: 9,
+        ..Default::default()
+    });
+    let old = *rx.borrow();
+    assert!(intent.send_if_modified(MediaIntent::cancel_share));
+    let now = *rx.borrow();
+    assert!(now.locked && now.listening && !now.mic);
+    assert_eq!(now.share_sound, None);
+    assert_eq!(now.share_revision, old.share_revision + 1);
+    assert!(!intent.send_if_modified(MediaIntent::cancel_share));
+}
+
 pub struct Session {
     media: watch::Sender<MediaIntent>,
     relays: bootstrap::Active,
@@ -220,7 +269,7 @@ pub struct Session {
     pub metrics: Arc<crate::metrics::Metrics>,
     viewer: crate::video::VideoTx,
     pub latest: watch::Receiver<Option<crate::video::Preview>>,
-    pub redraw: Arc<std::sync::OnceLock<eframe::egui::Context>>,
+    pub redraw: Arc<std::sync::Mutex<Option<eframe::egui::Context>>>,
     pub track: crate::app_sound::Track,
     cancel: Option<oneshot::Sender<()>>,
     done: stdq::Receiver<()>,
@@ -228,9 +277,7 @@ pub struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(stop) = self.cancel.take() {
-            let _ = stop.send(());
-        }
+        self.stop_network();
         // Release blocked page senders. A room with a writer must finish its
         // final checkpoint before the process exits or a backup starts.
         self.rx = stdq::channel().1;
@@ -263,6 +310,12 @@ struct Ui {
 type Commands = mpsc::Receiver<Input>;
 
 impl Session {
+    pub(crate) fn stop_network(&mut self) {
+        if let Some(stop) = self.cancel.take() {
+            let _ = stop.send(());
+        }
+    }
+
     // The watch channel has priority over the bounded capture queue. Advancing
     // the epoch also records locks that coincide with an immediate unlock.
     pub fn lock_media(&self) {
@@ -277,6 +330,10 @@ impl Session {
         self.video_visible(false);
         self.track.clear();
         self.mixer.clear();
+    }
+
+    pub(crate) fn cancel_share(&self) {
+        self.media.send_if_modified(MediaIntent::cancel_share);
     }
 
     pub fn unlock_media(&self) {
@@ -357,7 +414,7 @@ impl Session {
     ) -> Self {
         let (tx, cmd) = mpsc::channel(64);
         let (events, rx) = stdq::sync_channel(192);
-        let redraw = Arc::new(std::sync::OnceLock::new());
+        let redraw = Arc::new(std::sync::Mutex::new(None));
         let metrics = Arc::new(crate::metrics::Metrics::default());
         let (video, latest) = crate::video::player(redraw.clone(), metrics.clone());
         let track = crate::app_sound::Track::default();
@@ -435,6 +492,38 @@ impl Session {
     }
 }
 
+/// Only classify a complete external invitation. Password envelopes still need
+/// authentication at join time. Local saved credentials are never invitations.
+pub fn invitation_mode(code: &str) -> Option<bool> {
+    let code = code.trim();
+    if code.starts_with(epoch::PREFIX) {
+        epoch::invitation_mode(code)
+    } else if needs_password(code) {
+        password::mode(code)
+    } else {
+        parse_invite(code)
+            .ok()
+            .map(|(ticket, _)| ticket.live_only())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_home_room() -> String {
+    Ticket([7; 24], Route::Dht).code().unwrap()
+}
+
+#[test]
+fn home_invitation_modes() {
+    for (route, mode) in [(Route::Dht, false), (Route::Live, true)] {
+        let code = Ticket([42; 24], route).code().unwrap();
+        assert_eq!(invitation_mode(&code), Some(mode));
+        assert_eq!(invitation_mode(&code[..code.len() - 4]), None);
+    }
+    for code in ["", "oz5-", "bw1-test", "bw2-test", password::LOCAL] {
+        assert_eq!(invitation_mode(code), None);
+    }
+}
+
 pub fn live_only(code: &str) -> bool {
     if needs_password(code) {
         return password::mode(code).unwrap_or(false);
@@ -460,7 +549,7 @@ fn parse_invite(text: &str) -> Result<(Ticket, volunteer::Catalog)> {
     let code = text
         .strip_prefix("oz5-")
         .or_else(|| text.strip_prefix("oz4-"))
-        .context("Použij pozvánku oz5- nebo oz4-.")?;
+        .context("Vlož celou pozvánku do místnosti BitWave.")?;
     let (ticket, group) = bootstrap::decode(&B64.decode(code)?)?;
     ensure!(
         ticket.envelope().is_none(),
@@ -521,12 +610,26 @@ async fn run(
         return Ok(());
     }
     let mut ticket = ticket;
+    let opening = if joining {
+        None
+    } else {
+        custom::create(&mut ticket)?
+    };
     if ui.remember && joining && ticket.access().is_some() {
         epoch::check(&ticket)?;
         epoch::resume(&mut ticket)?;
     }
     epoch::admit(&ticket, ui.remember)?;
-    mesh::run(name, (ticket, joining), hint, ui, cmd, stop, storage_guard).await
+    mesh::run(
+        name,
+        (ticket, joining, opening),
+        hint,
+        ui,
+        cmd,
+        stop,
+        storage_guard,
+    )
+    .await
 }
 
 async fn write<T: Serialize>(s: &mut SendStream, value: &T) -> Result<()> {
@@ -573,6 +676,8 @@ impl Feedback {
     }
 }
 enum Extension {
+    Receipts(Vec<receipts::Receipt>),
+    Settings(Arc<custom::Record>),
     Social(social::Signal),
     Quality(Feedback),
     Hybrid(Vec<iroh::EndpointId>),
@@ -624,6 +729,10 @@ fn link<T: Serialize + Send + Sync + 'static>(
     tokio::spawn(async move {
         while let Some((msg, extra)) = messages.recv().await {
             let encoded = match extra {
+                Some(Extension::Settings(record)) => {
+                    postcard::to_allocvec(&(msg, *b"RMS1", record.as_ref()))
+                }
+                Some(Extension::Receipts(items)) => postcard::to_allocvec(&(msg, *b"ACK1", items)),
                 Some(Extension::Social(signal)) => postcard::to_allocvec(&(msg, *b"SOC1", signal)),
                 Some(Extension::Quality(report)) => postcard::to_allocvec(&(msg, *b"QOS1", report)),
                 Some(Extension::Hybrid(peers)) => postcard::to_allocvec(&(msg, *b"PQ01", peers)),
@@ -690,6 +799,8 @@ impl Extension {
     fn decode(tail: &[u8]) -> ControlExtra {
         let (tag, bytes) = tail.split_at_checked(4)?;
         match tag {
+            b"RMS1" => custom::Record::decode(bytes).map(|r| Self::Settings(Arc::new(r))),
+            b"ACK1" => receipts::Receipt::decode(bytes).map(Self::Receipts),
             b"SOC1" => social::Signal::decode(tail).map(Self::Social),
             b"QOS1" => Feedback::decode(tail).map(Self::Quality),
             b"NCK1" => {

@@ -242,6 +242,11 @@ impl GraphicsCaptureApi {
 
                 // Get frame content size
                 let frame_content_size = frame.ContentSize()?;
+                // Minimized windows can temporarily have no drawable area.
+                // Keep the existing pool until a non-empty frame arrives.
+                if frame_content_size.Width <= 0 || frame_content_size.Height <= 0 {
+                    return Ok(());
+                }
 
                 // Recreate the pool when the capture content changes size. The current frame's
                 // surface still has the old pool dimensions, so release it and wait for a frame

@@ -1,19 +1,24 @@
 #requires -Version 7.2
 # Run from the project directory after building the release tests and media DLL.
 # ./tools/Video-Fixture.ps1 -Uhd
+# ./tools/Video-Fixture.ps1 -DeviceLoss
+# ./tools/Video-Fixture.ps1 -Resize [-Hdr]
 # ./tools/Video-Fixture.ps1
 # ./tools/Video-Fixture.ps1 -Hdr -Strict60
 # ./tools/Video-Fixture.ps1 -Strict60 -CpuWorkers 6
 # Add -ProbeCapture for 30 seconds of WGC-only timing before the full pipeline.
-param([switch]$Uhd,[switch]$Window,[switch]$Hdr,[switch]$Strict60,[switch]$ProbeCapture,
+param([switch]$Uhd,[switch]$Window,[switch]$Hdr,[switch]$Resize,[switch]$Strict60,[switch]$ProbeCapture,[switch]$DeviceLoss,
       [ValidateRange(0,8)][int]$CpuWorkers=0)
 if($CpuWorkers -gt [Math]::Max(1,[Math]::Floor([Environment]::ProcessorCount/2))){
     throw 'Use at most half the logical processors for this test.'
 }
-if($Hdr -or $Strict60 -or $ProbeCapture){$Uhd=$true}
+if($Resize -and ($Uhd -or $DeviceLoss -or $ProbeCapture -or $Strict60)){
+    throw 'Resize requires the 1920x1080 fixture and can be combined with -Hdr.'
+}
+if(!$Resize -and ($Hdr -or $Strict60 -or $ProbeCapture -or $DeviceLoss)){$Uhd=$true}
 $ErrorActionPreference='Stop'
 if(!$Window){
-    $test=if($Uhd){'capture_uhd_window'}else{'capture_test_window_and_its_audio'}
+    $test=if($Resize){'capture_resizing_window'}elseif($DeviceLoss){'hardware_av1_window_loss'}elseif($Uhd){'capture_uhd_window'}else{'capture_test_window_and_its_audio'}
     cargo test --release --locked --no-run
     if($LASTEXITCODE){throw 'Test build failed.'}
     $opts=@('-NoProfile','-STA','-File',('"' + $PSCommandPath + '"'),'-Window')
@@ -25,7 +30,14 @@ if(!$Window){
     $oldStrict=$env:OZ_TEST_STRICT_60
     $oldProbe=$env:OZ_TEST_CAPTURE_PROBE
     $previous=$env:OZ_FIXTURE_PID
+    $oldProfile=$env:LOCALAPPDATA
+    $oldLoss=$env:BITWAVE_TEST_WINDOW_LOSS
     try {
+        if ($DeviceLoss) {
+            $profilePath=Join-Path $PSScriptRoot "../target/test-window-$([guid]::NewGuid())"
+            $env:LOCALAPPDATA=(New-Item -ItemType Directory -Path $profilePath).FullName
+            $env:BITWAVE_TEST_WINDOW_LOSS='1'
+        }
         $env:OZ_TEST_HDR=if($Hdr){"1"}else{$null}
         $env:OZ_TEST_STRICT_60=if($Strict60){"1"}else{$null}
         $env:OZ_TEST_CAPTURE_PROBE=if($ProbeCapture){"1"}else{$null}
@@ -38,6 +50,8 @@ if(!$Window){
         $env:OZ_TEST_STRICT_60=$oldStrict
         $env:OZ_TEST_CAPTURE_PROBE=$oldProbe
         $env:OZ_FIXTURE_PID=$previous
+        $env:LOCALAPPDATA=$oldProfile
+        $env:BITWAVE_TEST_WINDOW_LOSS=$oldLoss
         if (!$fixture.HasExited) { $fixture.CloseMainWindow() | Out-Null }
         $fixture.WaitForExit(20000) | Out-Null
     }

@@ -14,14 +14,16 @@ enum TabAction {
 #[derive(Default)]
 pub(super) struct Hub {
     pub(super) members_hidden: bool,
+    pub(super) members_shown: bool,
     pub(super) sidebar: rooms::Sidebar,
     rooms: Vec<Slot>,
     pub(super) pip: Option<pip::Pinned>,
     pub background: bool,
     serial: u64,
+    pub(super) navigation: caption::Navigation,
     owner_controls: bool,
     pending: Option<(u64, TabAction)>,
-    restore_audio: bool,
+    pub(super) restore_audio: bool,
     pub(super) silent_before_lock: Option<bool>,
     protected_drafts:
         std::collections::BTreeMap<crate::net::archive::Hash, crate::net::LockedDraft>,
@@ -36,6 +38,7 @@ macro_rules! room_fields {
         struct Slot {
             $($field:$ty,)*
             unread: u32,
+            unread_mentions: u32,
             initial_peers: bool,
             blocked: bool,
             status: String,
@@ -47,6 +50,7 @@ macro_rules! room_fields {
                 $(swap(&mut self.$field,&mut a.$field);)*
                 swap(&mut self.find.history,&mut a.find.history);
                 swap(&mut self.unread,&mut a.alerts.unread);
+                swap(&mut self.unread_mentions,&mut a.alerts.unread_mentions);
                 swap(&mut self.initial_peers,&mut a.alerts.initial_peers);
                 swap(&mut self.status,&mut a.nodes.status);
                 if a.social.audio.is_none() {swap(&mut self.blocked,&mut a.keys.blocked);}
@@ -64,7 +68,7 @@ room_fields! {
     read_room:Option<(Tag, Cursor)>, error:String, call:Option<Call>,
     sharing:Option<Share>, requesting:bool, source:screen::Source, sound:bool,
     share_sound_muted:bool, playback:Option<crate::app_sound::Playback>,
-    updating:bool, update_status:String,
+
 }
 impl Slot {
     fn presenting(&self) -> bool {
@@ -81,14 +85,50 @@ pub(super) struct Online<'a> {
     pub tag: Option<Tag>,
     pub room: &'a Room,
     pub unread: u32,
+    pub unread_mentions: u32,
+    pub notices: crate::net::history::ambience::Notices,
     pub calling: bool,
     pub requesting: bool,
     pub presenting: bool,
 }
 
 impl Hub {
+    pub(super) fn backgrounds(&self) -> impl Iterator<Item = (&str, &crate::files::Downloads)> {
+        self.rooms
+            .iter()
+            .map(|r| (r.find.title.as_str(), &r.media.downloads))
+    }
+
+    pub(super) fn background_downloads(
+        &mut self,
+    ) -> impl Iterator<Item = (&str, &mut crate::files::Downloads)> {
+        self.rooms
+            .iter_mut()
+            .map(|r| (r.find.title.as_str(), &mut r.media.downloads))
+    }
+
+    pub(super) fn update_sessions(&self) -> impl Iterator<Item = &Session> {
+        self.rooms.iter().filter_map(|s| s.session.as_ref())
+    }
+    pub(super) fn video_stats(&self) -> Option<(u64, bool, &crate::metrics::Metrics)> {
+        let s = self
+            .rooms
+            .iter()
+            .filter(|s| s.room.sharing.is_some() && s.session.is_some())
+            .max_by_key(|s| s.presenting())?;
+        Some((s.tab_id, s.presenting(), &s.session.as_ref()?.metrics))
+    }
+    pub(super) fn update_busy(&self) -> bool {
+        self.rooms
+            .iter()
+            .any(|s| s.owns_media() || s.room.sharing.is_some() || s.find.rooms.blocks_chat())
+    }
     pub fn owner_has_call(&self) -> bool {
         self.owner().is_some_and(|i| self.rooms[i].call.is_some())
+    }
+    pub(super) fn parked_audio(&self) -> Option<(&Call, Option<&Session>)> {
+        let owner = &self.rooms[self.owner()?];
+        Some((owner.call.as_ref()?, owner.session.as_ref()))
     }
     pub fn parked(&self) -> impl Iterator<Item = Online<'_>> {
         self.rooms.iter().map(|s| Online {
@@ -97,6 +137,8 @@ impl Hub {
             tag: s.ticket_tag,
             room: &s.room,
             unread: s.unread,
+            unread_mentions: s.unread_mentions,
+            notices: s.local.notices,
             calling: s.call.is_some(),
             requesting: s.requesting,
             presenting: s.presenting(),
@@ -125,6 +167,7 @@ impl Hub {
             })
             .map(|r| r.tab_id)
     }
+    #[cfg(test)]
     pub fn total(&self, current: u32) -> u32 {
         self.rooms
             .iter()
@@ -265,6 +308,9 @@ impl BitWave {
             resume.leave(id);
             reason = resume.error.clone().unwrap_or_default();
         }
+        if let Err(message) = self.media.downloads.clear() {
+            reason = message;
+        }
         self.reset(reason);
     }
     pub(super) fn return_from_pip(&mut self) {
@@ -328,6 +374,19 @@ impl BitWave {
                 .iter()
                 .any(|slot| covers_desktop(slot.requesting, slot.sharing.is_some(), &slot.source))
     }
+    pub(super) fn owner_ptt(&self) -> (bool, bool) {
+        if self.social.audio.is_none()
+            && let Some(i) = self.hub.owner()
+        {
+            let slot = &self.hub.rooms[i];
+            (
+                slot.local.audio.ptt.unwrap_or(self.keys.config.ptt),
+                slot.blocked,
+            )
+        } else {
+            (self.use_ptt(), self.keys.blocked)
+        }
+    }
     pub(super) fn active_mic(&self) -> bool {
         self.social.audio.as_ref().is_some_and(Call::mic)
             || self.call.as_ref().is_some_and(Call::mic)
@@ -369,6 +428,12 @@ impl BitWave {
         self.alerts.tab = self.tab_id;
     }
     fn blur(&mut self) {
+        self.sync_room_draft(true);
+        if !self.preferences.chat.keep_drafts {
+            self.draft.clear();
+            self.media.discard_draft();
+        }
+        self.members_drawer = false;
         self.hub.sidebar.clear();
         self.close_tabs();
         self.close_picker();
@@ -489,6 +554,9 @@ impl BitWave {
                 Some(Ok(event)) => Some(event),
                 Some(Err(std::sync::mpsc::TryRecvError::Empty))
                     if !slot.owns_media()
+                        && !slot.media.sending_attachments()
+                        && !slot.media.delivery.needs_tick()
+                        && !slot.media.downloads.needs_tick()
                         && self.hub.pip.as_ref().is_none_or(|p| p.tab != slot.tab_id) =>
                 {
                     continue;
@@ -523,27 +591,47 @@ impl BitWave {
     }
 
     pub(super) fn room_bar(&mut self, ui: &mut Ui, r: Rect) -> Rect {
-        if !self.in_room() && !self.hub.connected() {
+        self.draw_room_bar(ui, r, self.in_room())
+    }
+
+    pub(super) fn draw_room_bar(&mut self, ui: &mut Ui, r: Rect, current: bool) -> Rect {
+        if !current && !self.hub.connected() {
+            return r;
+        }
+        if current && self.watching() && !self.remote_media() && self.social.call.is_none() {
+            return r;
+        }
+        if current && swatch().fluent && self.room_layout(r).members.is_some() {
+            // Profile and media controls are in the two side panels.
             return r;
         }
         let y = r.bottom() - 52.;
-        let p = ui.painter().clone();
-        p.rect_filled(r.with_min_y(y), 0, PANEL);
-        p.hline(r.x_range(), y, Stroke::new(1_f32, BORDER));
-        let b = |x, w| rect(x, y + 9., w, 34.);
-        let current = self.in_room();
-        let mut end = r.right() - 12.;
-        if current {
-            end -= 40.;
-            if icon_button(ui, b(end, 40.), Icon::Exit, "Opustit místnost", FIELD, ROSE) {
-                self.leave_room();
-                return r.with_max_y(y);
-            }
-            end -= 124.;
-            self.social_button(ui, b(end, 116.));
-            end -= 8.;
-        }
         let owner = self.hub.owner();
+        let mut footer = ui.new_child(
+            UiBuilder::new()
+                .id_salt((
+                    "room-controls",
+                    self.tab_id,
+                    owner.map(|i| self.hub.rooms[i].tab_id),
+                    self.dm_calling(),
+                    self.social.audio.is_some(),
+                    self.call.is_some(),
+                ))
+                .max_rect(r.with_min_y(y)),
+        );
+        if self.media_locked()
+            || self.alerts.private
+            || self.endpoint.updating()
+            || self.room_dialog_open()
+        {
+            footer.disable();
+        }
+        let ui = &mut footer;
+        let p = ui.painter().clone();
+        p.rect_filled(r.with_min_y(y), 0, swatch().panel);
+        p.hline(r.x_range(), y, Stroke::new(1_f32, swatch().border));
+        let b = |x, w| rect(x, y + 9., w, 34.);
+        let mut end = r.right() - 12.;
         if let Some(i) = owner {
             let slot = &self.hub.rooms[i];
             let has_call = slot.call.is_some();
@@ -560,52 +648,66 @@ impl BitWave {
             let mut toggle = false;
             let mut silent = false;
             if shares {
-                stop = if current && has_call && r.width() < 1040. {
-                    end -= 40.;
-                    icon_button(ui, b(end, 40.), Icon::Stop, "Zastavit sdílení", FIELD, ROSE)
-                } else {
-                    end -= 126.;
-                    button(ui, b(end, 126.), "Zastavit", Some(Icon::Stop), FIELD, ROSE)
-                };
+                end -= 126.;
+                stop = button_response(
+                    ui,
+                    b(end, 126.),
+                    "Zastavit",
+                    Some(Icon::Stop),
+                    swatch().field,
+                    swatch().danger,
+                )
+                .on_hover_text("Zastavit sdílení obrazovky v původní místnosti")
+                .clicked();
                 end -= 6.;
             }
             if has_call {
-                end -= 40.;
-                leave = button(ui, b(end, 40.), "", Some(Icon::Phone), FIELD, ROSE);
-                ui.allocate_rect(b(end, 40.), Sense::hover())
-                    .on_hover_text("Odejít z hovoru");
+                end -= 146.;
+                leave = button_response(
+                    ui,
+                    b(end, 146.),
+                    "Ukončit hovor",
+                    Some(Icon::Phone),
+                    Color32::from_rgb(74, 38, 53),
+                    swatch().danger,
+                )
+                .on_hover_text("Ukončit hovor v původní místnosti")
+                .clicked();
                 end -= 46.;
-                silent = button(
+                silent = icon_button(
                     ui,
                     b(end, 40.),
-                    "",
-                    Some(if self.voice_settings.silent() {
+                    if self.voice_settings.silent() {
                         Icon::Silent
                     } else {
                         Icon::Speaker
-                    }),
-                    FIELD,
-                    MINT,
+                    },
+                    if self.voice_settings.silent() {
+                        "Zapnout poslech"
+                    } else {
+                        "Vypnout poslech"
+                    },
+                    swatch().field,
+                    if self.voice_settings.silent() {
+                        swatch().danger
+                    } else {
+                        swatch().accent
+                    },
                 );
-                ui.allocate_rect(b(end, 40.), Sense::hover())
-                    .on_hover_text("Zapnout nebo vypnout poslech");
                 end -= 46.;
-                toggle = button(
+                toggle = icon_button(
                     ui,
                     b(end, 40.),
-                    "",
-                    Some(if mic {
+                    if mic {
                         Icon::Mic
                     } else if ptt && !blocked {
                         Icon::Push
                     } else {
                         Icon::Mute
-                    }),
-                    FIELD,
-                    if mic || (ptt && !blocked) { MINT } else { ROSE },
-                );
-                ui.allocate_rect(b(end, 40.), Sense::hover())
-                    .on_hover_text(if ptt && blocked {
+                    },
+                    if ptt && self.unavailable() {
+                        "Nastavit Push to Talk"
+                    } else if ptt && blocked {
                         "Povolit Push to Talk"
                     } else if ptt {
                         "Zablokovat Push to Talk"
@@ -613,12 +715,19 @@ impl BitWave {
                         "Ztlumit mikrofon"
                     } else {
                         "Zapnout mikrofon"
-                    });
+                    },
+                    swatch().field,
+                    if mic || (ptt && !blocked) {
+                        swatch().accent
+                    } else {
+                        swatch().danger
+                    },
+                );
                 end -= 6.;
             }
             end -= 176.;
             let status = b(end, 176.);
-            p.rect_filled(status, 9, SELECTED);
+            p.rect_filled(status, radius(9), swatch().selected);
             icon(
                 &p,
                 status.left_center() + vec2(18., 0.),
@@ -628,37 +737,54 @@ impl BitWave {
                 } else if presenting {
                     AMBER
                 } else {
-                    MINT
+                    swatch().accent
                 },
+            );
+            let clock = slot
+                .call
+                .as_ref()
+                .map(|call| panels::call_clock(ui.ctx(), call));
+            let detail = if reconnecting {
+                "Obnovuji spojení"
+            } else if shares && !presenting {
+                "Čekám na sdílení"
+            } else if shares && has_call {
+                "Hovor a sdílení"
+            } else if shares {
+                "Sdílíš obrazovku"
+            } else {
+                clock.as_deref().unwrap_or("V hovoru")
+            };
+            let lines = status.shrink2(vec2(5., 0.)).with_min_x(end + 36.);
+            fit_text(
+                &p,
+                lines.with_max_y(status.center().y + 1.),
+                &name,
+                14.,
+                swatch().text,
             );
             fit_text(
                 &p,
-                status.shrink(5.).with_min_x(end + 36.),
-                &name,
-                14.,
-                TEXT,
+                lines.with_min_y(status.center().y),
+                detail,
+                12.,
+                swatch().accent,
             );
             if ui
                 .interact(status, ui.id().with("owner"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(format!(
-                    "{} · {name}\nKliknutím se vrátíš do místnosti.",
-                    if reconnecting {
-                        "Obnovuji spojení v původní místnosti"
-                    } else if shares && !presenting {
-                        "Čekám na sdílení"
-                    } else if shares && has_call {
-                        "Hovor a sdílení"
-                    } else if shares {
-                        "Sdílíš obrazovku"
-                    } else {
-                        "Hovor"
-                    }
+                    "{detail} · {name}\nKliknutím se vrátíš do místnosti."
                 ))
                 .clicked()
             {
                 self.hub.select(id);
             }
             end -= 10.;
+            if toggle && ptt && self.unavailable() {
+                self.open_tab(Tab::Shortcuts);
+                toggle = false;
+            }
             if stop || leave || toggle || silent {
                 self.with_owner(|a| {
                     if stop {
@@ -679,14 +805,23 @@ impl BitWave {
             }
         }
         if current {
+            if self.members_drawer && swatch().fluent && owner.is_none() {
+                center(
+                    &p,
+                    r.with_min_y(y).center(),
+                    "Ovládání hovoru je v panelu členů",
+                    14.,
+                    swatch().sub,
+                );
+                return r.with_max_y(y);
+            }
             let start = self.room_controls(ui, r.with_min_y(y), owner.is_some());
-            if owner.is_some() {
-                self.room_settings(ui, b(start, 110.), true);
-            } else {
-                end -= 110.;
-                self.room_settings(ui, b(end, 110.), false);
+            if owner.is_none() {
                 let (short, full, color) = self.connection_status();
-                let width = (end - start - 8.).min(200.);
+                let width = (end - start - 8.).clamp(0., 200.);
+                if width < 40. {
+                    return r.with_max_y(y);
+                }
                 let status = b(end - width, width);
                 p.circle_filled(status.left_center() + vec2(10., 0.), 3.8, color);
                 fit_text(
@@ -702,7 +837,7 @@ impl BitWave {
         }
         // The lobby has its own saved list. Keep all parked sessions reachable
         // there, including temporary rooms with no saved entry.
-        center(&p, b(12., 131.).center(), "Připojeno", 14., SUB);
+        center(&p, b(12., 131.).center(), "Připojeno", 14., swatch().sub);
         let mut strip =
             ui.new_child(UiBuilder::new().max_rect(rect(153., y + 8., end - 153., 42.)));
         let mut tabs = self
@@ -733,17 +868,17 @@ impl BitWave {
                                 tile,
                                 9,
                                 if active {
-                                    SELECTED
+                                    swatch().selected
                                 } else if hit.hovered() {
-                                    ACTION
+                                    swatch().action
                                 } else {
-                                    FIELD
+                                    swatch().field
                                 },
                             );
                             p.circle_filled(
                                 tile.left_center() + vec2(12., 0.),
                                 3.5,
-                                if active { MINT } else { IRIS },
+                                if active { swatch().accent } else { IRIS },
                             );
                             let extra =
                                 rooms::unread_badge(ui, tile.right() - 36., tile.center().y, n);
@@ -753,7 +888,11 @@ impl BitWave {
                                     .with_max_x(tile.right() - 37. - extra),
                                 name,
                                 14.,
-                                if active { MINT } else { TEXT },
+                                if active {
+                                    swatch().accent
+                                } else {
+                                    swatch().text
+                                },
                             );
                         }
                         let gear = tile.with_min_x(tile.right() - 32.).shrink(2.);
@@ -844,6 +983,60 @@ mod tests {
         a.poll(ctx);
     }
     #[test]
+    fn footer_labels_fit_and_settings_stay_beside_the_profile() {
+        let ctx = Context::default();
+        let mut a = BitWave {
+            me: Some(1),
+            ..Default::default()
+        };
+        a.room.join(1, "Alice".into()).unwrap();
+        let frame = |app: &mut BitWave, width, events| {
+            let screen = rect(0., 0., width, 590.);
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let end = app.room_controls(ui, screen.with_min_y(538.), false);
+                        assert!(end < width - 150.);
+                    });
+                },
+            )
+        };
+        for width in [860., 959., 960., 1040., 1440.] {
+            let out = frame(&mut a, width, vec![]);
+            for label in ["Můj profil", "Sdílet obrazovku", "Připojit k hovoru"] {
+                assert!(
+                    out.shapes.iter().any(|entry| matches!(&entry.shape,
+                    Shape::Text(t) if t.galley.text() == label && entry.clip_rect.expand(1.)
+                        .contains_rect(Rect::from_min_size(t.pos, t.galley.size())))),
+                    "{width}: {label}"
+                );
+            }
+        }
+        let pos = pos2(188., 564.);
+        for pressed in [true, false] {
+            frame(
+                &mut a,
+                1040.,
+                vec![
+                    EventInput::PointerMoved(pos),
+                    EventInput::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(a.preferences.tab, Some(Tab::Voice));
+    }
+
+    #[test]
     fn gear_targets_parked_room_and_keeps_owner_audio_and_alerts_separate() {
         let ctx = Context::default();
         let mut a = BitWave::default();
@@ -863,7 +1056,7 @@ mod tests {
         click(&ctx, &mut a, 32., 36.);
         bar(&ctx, &mut a, vec![]);
         bar(&ctx, &mut a, vec![]);
-        click(&ctx, &mut a, 240., 218.);
+        click(&ctx, &mut a, 240., 337.);
         assert_eq!(a.tab_id, first);
         assert_eq!(a.preferences.tab, Some(Tab::Room));
         assert_eq!(a.preferences.editor.draft.audio.volume, Some(29));
@@ -874,8 +1067,10 @@ mod tests {
     #[test]
     fn roster_follows_selected_chat_while_share_stays_with_owner() {
         let ctx = Context::default();
-        let mut a = BitWave::default();
-        a.me = Some(1);
+        let mut a = BitWave {
+            me: Some(1),
+            ..Default::default()
+        };
         a.room.join(1, "Alice".into()).unwrap();
         a.room.join(2, "Bob".into()).unwrap();
         a.room.sharing = a.me;
@@ -884,6 +1079,7 @@ mod tests {
         a.me = Some(1);
         a.room.join(1, "Eva".into()).unwrap();
         a.room.join(2, "Lukáš".into()).unwrap();
+        a.room.members.get_mut(&2).unwrap().listening = true;
         let roster = |a: &mut BitWave| {
             let out = ctx.run(RawInput::default(), |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
@@ -900,6 +1096,9 @@ mod tests {
         };
         let names = roster(&mut a);
         assert!(names.iter().any(|name| name == "Lukáš"));
+        let position = |label: &str| names.iter().position(|name| name == label).unwrap();
+        assert!(position("V HOVORU  ·  1") < position("Lukáš"));
+        assert!(position("Lukáš") < position("ONLINE  ·  1"));
         assert!(!names.iter().any(|name| name == "Bob"));
         assert_eq!(a.hub.owner(), Some(0));
         assert!(a.room.sharing.is_none());
@@ -1374,8 +1573,21 @@ mod tests {
         assert_eq!(a.hub.total(a.alerts.unread), 2);
         assert!(a.hub.rooms[0].media.unread.is_some());
         assert_eq!(a.hub.by_code(&first), Some(0));
-        bar(&ctx, &mut a, vec![]);
-        click(&ctx, &mut a, 32., 103.);
+        let first_tile = bar(&ctx, &mut a, vec![])
+            .shapes
+            .into_iter()
+            .find_map(|s| {
+                if let Shape::Text(t) = s.shape
+                    && t.galley.text() == "A"
+                    && t.pos.x < 64.
+                {
+                    Some(t.pos + t.galley.size() * 0.5)
+                } else {
+                    None
+                }
+            })
+            .expect("Alfa in compact navigation");
+        click(&ctx, &mut a, first_tile.x, first_tile.y);
         assert_eq!(a.ticket, first);
         assert_eq!(a.draft, "Jen do první");
         assert!(a.chat.iter().any(|l| l.body == "Zpráva A"));
@@ -1508,12 +1720,149 @@ mod tests {
         assert_eq!(viewer.latest.borrow().as_ref().unwrap().0, sender);
         assert!(other.latest.borrow().is_none() && a.room.sharing.is_none());
         bar(&ctx, &mut a, vec![]);
-        click(&ctx, &mut a, 612., 565.);
+        click(&ctx, &mut a, 785., 565.);
         wait(&ctx, &mut a, |a| {
             !a.remote_media() && viewer.latest.borrow().is_none()
         });
         assert_eq!(a.find.title, "Jiná místnost");
         assert!(other.latest.borrow().is_none());
+    }
+
+    fn caption_frame(ctx: &Context, a: &mut BitWave, events: Vec<EventInput>) -> FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(rect(0., 0., 1200., 680.)),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                a.test_caption(ctx);
+                a.notices(ctx);
+            },
+        )
+    }
+
+    fn caption_click(ctx: &Context, a: &mut BitWave, label: &str) {
+        let out = caption_frame(ctx, a, vec![]);
+        let point = out
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with(label) => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        caption_frame(ctx, a, vec![EventInput::PointerMoved(point)]);
+        for pressed in [true, false] {
+            caption_frame(
+                ctx,
+                a,
+                vec![
+                    EventInput::PointerMoved(point),
+                    EventInput::PointerButton {
+                        pos: point,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn caption_notice_opens_original_room_and_keeps_other_drafts() {
+        let ctx = Context::default();
+        let mut a = BitWave::default();
+        create(&ctx, &mut a, "Zdroj");
+        let target = a.tab_id;
+        a.notify_chat("Eva", "Zdravím");
+        a.add_room();
+        create(&ctx, &mut a, "Chat");
+        let chat = a.tab_id;
+        a.draft = "Moje zpráva".into();
+        a.alerts.center_open = true;
+        for _ in 0..4 {
+            caption_frame(&ctx, &mut a, vec![]);
+        }
+        caption_click(&ctx, &mut a, "Nová zpráva");
+        assert!(!a.alerts.center_open);
+        assert_eq!(a.alerts.center_unread(), 0);
+        a.poll_rooms(&ctx);
+        assert!(a.alerts.jump);
+        assert_eq!(a.tab_id, target);
+        a.activate(chat);
+        assert_eq!(a.draft, "Moje zpráva");
+    }
+
+    #[test]
+    fn caption_history_traverses_live_rooms_and_home_without_moving_drafts_or_sharing() {
+        let ctx = Context::default();
+        let mut a = BitWave::default();
+        let draw = |a: &mut BitWave, events| caption_frame(&ctx, a, events);
+        let key = |key| {
+            [true, false]
+                .into_iter()
+                .map(|pressed| EventInput::Key {
+                    key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::ALT,
+                })
+                .collect()
+        };
+        draw(&mut a, vec![]);
+        create(&ctx, &mut a, "Alfa");
+        let first = a.tab_id;
+        a.draft = "zpráva A".into();
+        a.requesting = true;
+        draw(&mut a, vec![]);
+        a.add_room();
+        draw(&mut a, vec![]);
+        create(&ctx, &mut a, "Beta");
+        a.draft = "zpráva B".into();
+        let second = a.tab_id;
+        draw(&mut a, vec![]);
+        a.quick.open = true;
+        draw(&mut a, key(Key::ArrowLeft));
+        assert_eq!(a.tab_id, second);
+        a.quick.open = false;
+        draw(&mut a, key(Key::ArrowLeft));
+        assert!(a.session.is_none() && a.remote_media());
+        draw(&mut a, key(Key::ArrowLeft));
+        assert_eq!(
+            (a.tab_id, a.draft.as_str(), a.requesting),
+            (first, "zpráva A", true)
+        );
+        draw(&mut a, key(Key::ArrowRight));
+        assert!(a.session.is_none());
+        let mouse = |button, pressed| {
+            vec![EventInput::PointerButton {
+                pos: pos2(362., 135.),
+                button,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }]
+        };
+        draw(&mut a, mouse(PointerButton::Extra2, true));
+        draw(&mut a, mouse(PointerButton::Extra2, false));
+        assert_eq!((a.tab_id, a.draft.as_str()), (second, "zpráva B"));
+        caption_click(&ctx, &mut a, "Zastavit");
+        assert!(!a.remote_media());
+        assert_eq!((a.tab_id, a.draft.as_str()), (second, "zpráva B"));
+        draw(&mut a, mouse(PointerButton::Extra1, true));
+        draw(&mut a, mouse(PointerButton::Extra1, false));
+        assert!(a.session.is_none());
+        a.preferences.appearance.custom_title = false;
+        draw(&mut a, key(Key::ArrowLeft));
+        assert_eq!(a.tab_id, first);
+        a.activate(second);
+        draw(&mut a, vec![]);
+        draw(&mut a, key(Key::ArrowRight));
+        assert_eq!(a.tab_id, second);
     }
 
     #[test]
@@ -1529,7 +1878,7 @@ mod tests {
         for hidden in [false, true] {
             a.hub.members_hidden = hidden;
             let out = bar(&ctx, &mut a, vec![]);
-            for label in ["Soukromá", "Hovor · 0", "Zdroj"] {
+            for label in ["Čekám na sdílení", "Zdroj", "Zastavit"] {
                 assert!(
                     out.shapes.iter().any(|entry| matches!(&entry.shape,
                     Shape::Text(t) if t.pos.y >= 538. && t.galley.text() == label)),
@@ -1537,10 +1886,8 @@ mod tests {
                 );
             }
         }
-        a.with_owner(|owner| {
-            assert_eq!(owner.find.title, "Zdroj");
-            owner.stop_share();
-        });
+        a.with_owner(|owner| assert_eq!(owner.find.title, "Zdroj"));
+        a.test_thumbnail_click(5);
         assert!(!a.remote_media());
         assert_eq!(a.ticket, current);
         a.hub.rooms[0].requesting = true;
@@ -1606,6 +1953,12 @@ mod tests {
             assert_eq!(owner.ticket, first);
             assert!(!owner.call.as_ref().unwrap().mic());
         });
+        let chat = a.tab_id;
+        caption_click(&ctx, &mut a, "Hovor");
+        a.poll_rooms(&ctx);
+        assert_eq!(a.ticket, first);
+        assert!(a.call.is_some() && a.voice_settings.silent());
+        a.activate(chat);
         a.reset(String::new());
         assert!(a.remote_media());
         bar(&ctx, &mut a, vec![]);

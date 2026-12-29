@@ -62,13 +62,7 @@ pub(super) struct Record {
 }
 impl Record {
     pub fn path() -> Result<PathBuf> {
-        Ok(PathBuf::from(
-            std::env::var_os("LOCALAPPDATA")
-                .filter(|p| !p.is_empty())
-                .context("Chybí cesta k profilu Windows.")?,
-        )
-        .join("OzvenaP2P")
-        .join("endpoint.dpapi"))
+        Ok(crate::vault::root()?.join("endpoint.dpapi"))
     }
     fn check(&self) -> Result<()> {
         ensure!(

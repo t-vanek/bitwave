@@ -22,6 +22,22 @@ struct BitWaveClipboard {
         return false;
     }
 };
+// Owned by the BitWave window thread. Publish all representations while
+// holding a single clipboard lock, with Unicode available even on fallback.
+extern "C" int bw_copy_message(const wchar_t* text, UINT units, const char* html,
+                               UINT bytes, const char* source, UINT length) {
+    if (!text || !html || !source || !units || !bytes || !length ||
+        units > 1024*1024 || bytes > 4*1024*1024 || length > 1024*1024 ||
+        text[units-1] || html[bytes-1] || source[length-1]) return 0;
+    const UINT rich = RegisterClipboardFormatW(L"HTML Format");
+    const UINT md = RegisterClipboardFormatW(L"BitWave.Markdown.1");
+    BitWaveClipboard clip(tray.window);
+    if (!clip.open || !EmptyClipboard() ||
+        !BitWaveClipboard::put(CF_UNICODETEXT, text, SIZE_T(units)*sizeof(wchar_t))) return 0;
+    if (rich) BitWaveClipboard::put(rich, html, bytes);
+    if (md) BitWaveClipboard::put(md, source, length);
+    return 1;
+}
 // This state belongs to the window thread. A native timer keeps expiry
 // working during file pickers and when egui is hidden in the tray.
 static DWORD invitationSequence = 0;

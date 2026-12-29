@@ -45,9 +45,26 @@ pub(super) fn receipt(room: Hash, entries: &[Entry], graph: &dag::Graph) -> Resu
     })
 }
 
-pub(super) fn inspect(file: &Path, room: Hash) -> Result<Receipt> {
+impl Receipt {
+    pub(super) fn with_settings(mut self, data: &[u8]) -> Self {
+        if !data.is_empty() {
+            self.fingerprint = B64.encode(digest(
+                &[
+                    b"BitWave/room-receipt/2\0".as_slice(),
+                    self.fingerprint.as_bytes(),
+                    &digest(data),
+                ]
+                .concat(),
+            ));
+        }
+        self
+    }
+}
+pub(super) fn inspect(file: &Path, ticket: &Ticket) -> Result<Receipt> {
+    let room = scope(ticket);
+    let data = custom::snapshot(ticket, &custom::alongside(ticket, file))?;
     let (_, rows, graph) = load(file, &room)?;
-    receipt(room, &rows, &graph)
+    Ok(receipt(room, &rows, &graph)?.with_settings(&data))
 }
 
 const PREFIX: &str = "bitwave-check-";
@@ -102,7 +119,7 @@ fn child() -> Result<Receipt> {
             && std::env::var_os("LOCALAPPDATA").map(PathBuf::from).as_ref() == Some(&root)
     );
     if let Some(file) = std::env::args_os().nth(2) {
-        ensure!(!root.join("OzvenaP2P").try_exists()?);
+        ensure!(!crate::vault::root()?.try_exists()?);
         let mut password = Zeroizing::new(Vec::new());
         std::io::stdin().take(1025).read_to_end(&mut password)?;
         ensure!(password.len() <= 1024);
@@ -118,10 +135,7 @@ fn child() -> Result<Receipt> {
         "Seznam místností nelze znovu načíst."
     );
     let ticket = parse_ticket(&h.entries[0].code)?;
-    inspect(
-        &path(&ticket).context("Chybí cesta k místnosti.")?,
-        scope(&ticket),
-    )
+    inspect(&path(&ticket).context("Chybí cesta k místnosti.")?, &ticket)
 }
 
 pub fn verify_child() -> i32 {

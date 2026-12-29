@@ -69,7 +69,7 @@ impl BitWave {
             ui.set_width(398.);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(24., 28.), Sense::hover());
-                icon(ui.painter(), r.center(), Icon::Shield, MINT);
+                icon(ui.painter(), r.center(), Icon::Shield, swatch().accent);
                 ui.heading(if creating {
                     "Nastavit heslo"
                 } else {
@@ -145,9 +145,9 @@ impl BitWave {
                     };
                     let ok = ui.add_enabled(
                         valid,
-                        Button::new(RichText::new(label).color(INK).size(15.))
-                            .fill(MINT)
-                            .corner_radius(9)
+                        Button::new(RichText::new(label).color(swatch().ink).size(15.))
+                            .fill(swatch().accent)
+                            .corner_radius(radius(9))
                             .min_size(vec2(198., 38.)),
                     );
                     submit = valid && (ok.clicked() || enter);
@@ -195,6 +195,19 @@ pub(super) struct Edit {
     error: String,
 }
 
+impl Edit {
+    pub(super) fn unsaved(&self) -> bool {
+        !self.pending
+            && self.open
+            && (self.agreed
+                || self.transfer.is_some()
+                || !self.fields.password.is_empty()
+                || !self.fields.confirm.is_empty())
+    }
+    pub(super) fn pending(&self) -> bool {
+        self.pending
+    }
+}
 impl BitWave {
     pub(super) fn access_options(&mut self, ui: &mut Ui) {
         let Some(info) = epoch::info(&self.ticket) else {
@@ -210,7 +223,7 @@ impl BitWave {
             if let Some(owner) = info.owner {
                 let role = if mine { "Vlastník" } else { "Člen" };
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(MINT, format!("Epocha {}", info.log.len()));
+                    ui.colored_label(swatch().accent, format!("Epocha {}", info.log.len()));
                     ui.label(format!(
                         "· {role} · Vlastník {}",
                         identity::short(&owner.fp)
@@ -246,12 +259,18 @@ impl BitWave {
                     return;
                 }
             } else {
-                ui.label("Místnost zatím nemá ověřeného vlastníka. Domluvte se, kdo ji převede. Ostatní při vstupu potvrdí jeho otisk.");
-                ui.label(format!(
-                    "Můj otisk   {}",
-                    identity::combined(&self.ledger.own)
-                        .map_or_else(|| "…".into(), |fp| identity::fingerprint(&fp))
-                ));
+                let Some(owner) = self.media.board.owner() else {
+                    settings_ui::hint(
+                        ui,
+                        "Chybí ověřený vlastník. Po synchronizaci můžeš na kartě Správa založit novou místnost s vlastní pozvánkou.",
+                    );
+                    return;
+                };
+                ui.label(format!("Vlastník · {}", identity::short(&owner)))
+                    .on_hover_text(identity::fingerprint(&owner));
+                if owner != self.ledger.own {
+                    return;
+                }
             }
             if self.find.ephemeral
                 || self.find.saved().error.is_some()
@@ -278,7 +297,7 @@ impl BitWave {
                     .button(if mine {
                         "Změnit heslo a zneplatnit přístupy"
                     } else {
-                        "Převést místnost pod mou identitu"
+                        "Přidat heslo a vyměnit pozvánku"
                     })
                     .clicked()
                 {
@@ -300,7 +319,7 @@ impl BitWave {
                 return;
             }
             if let Some(to) = edit.transfer {
-                ui.colored_label(ROSE,"Po převodu ztratíš práva vlastníka. Novou pozvánku i heslo předej novému vlastníkovi.");
+                ui.colored_label(ROSE,"Po převodu ztratíš práva vlastníka. Role a vzhled se obnoví na výchozí. Novou pozvánku i heslo předej novému vlastníkovi.");
                 ui.label(identity::fingerprint(&to.fp));
             }
             ui.label("Nové heslo");
@@ -320,7 +339,7 @@ impl BitWave {
                 if mine {
                     "Potvrzuji odpojení ostatních a změnu přístupu."
                 } else {
-                    "Po dohodě se členy přebírám vlastnictví a měním přístup."
+                    "Potvrzuji nastavení hesla a vydání nové pozvánky."
                 },
             );
             let ready = !self.ledger.failed
@@ -347,7 +366,8 @@ impl BitWave {
                 if ui
                     .add_enabled(
                         valid,
-                        Button::new(RichText::new("Potvrdit změnu přístupu").color(INK)).fill(MINT),
+                        Button::new(RichText::new("Potvrdit změnu přístupu").color(swatch().ink))
+                            .fill(swatch().accent),
                     )
                     .clicked()
                 {

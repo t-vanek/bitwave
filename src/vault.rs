@@ -5,7 +5,6 @@ use crate::net::{
     history::{dpapi, save_bootstrap},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -16,12 +15,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 mod crypto;
+mod envelope;
 mod files;
 mod header;
 mod hello;
+mod inventory;
 mod tpm;
 use crypto::{DATA, PREFIX, open, seal};
-use header::Header;
+use envelope::Header;
 pub(crate) const OVERHEAD: usize = crypto::OVERHEAD;
 pub(crate) type Key = Zeroizing<[u8; 32]>;
 const HEADER: &str = "vault.dpapi";
@@ -106,13 +107,28 @@ pub(crate) enum Status {
     Migrating,
     Active,
 }
-fn root() -> Result<PathBuf> {
-    Ok(PathBuf::from(
+const LEGACY_PROFILE: &str = "OzvenaP2P";
+
+pub(crate) fn root() -> Result<PathBuf> {
+    #[cfg(all(feature = "microsoft-store", not(test)))]
+    if std::env::args_os()
+        .nth(1)
+        .is_none_or(|a| a != "--verify-room-copy")
+    {
+        // The isolated room verifier checks its own temporary LOCALAPPDATA.
+        // A regular Store launch must never fall back to the desktop profile.
+        return Ok(crate::store::DATA
+            .get()
+            .context("Chybí úložiště MSIX.")?
+            .join("BitWave"));
+    }
+    let base = PathBuf::from(
         std::env::var_os("LOCALAPPDATA")
             .filter(|p| !p.is_empty())
             .context("Chybí cesta k profilu Windows.")?,
-    )
-    .join("OzvenaP2P"))
+    );
+    ensure!(base.is_absolute(), "Neplatná cesta k profilu Windows.");
+    Ok(base.join("BitWave"))
 }
 fn check_flag(path: &Path, expected: &[u8]) -> Result<bool> {
     if !path.try_exists()? {
@@ -244,8 +260,57 @@ pub(crate) enum Action {
 }
 
 pub(crate) fn claim_profile() -> Result<fs::File> {
-    let dir = root()?;
-    fs::create_dir_all(&dir)?;
+    claim_at(&root()?)
+}
+
+// Startup is the only migration entry point. Merely resolving a path (including
+// a restore verifier or an uninstall callback) must never touch a real profile.
+fn profile_exists(dir: &Path) -> Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                "Cesta profilu není běžná složka: {}",
+                dir.display()
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn claim_at(dir: &Path) -> Result<fs::File> {
+    let old = dir.with_file_name(LEGACY_PROFILE);
+    let exists = profile_exists(dir)?;
+    if profile_exists(&old)? {
+        ensure!(
+            !exists,
+            "Existují dvě složky profilu. Nic se nepřepsalo. Před dalším spuštěním zálohuj obě složky a ověř, kterou chceš používat.\n{}\n{}",
+            old.display(),
+            dir.display()
+        );
+        // A running older release owns profile.lock exclusively. Close our
+        // probe before moving the parent directory on Windows.
+        let previous_lock = old.join("profile.lock");
+        if previous_lock.try_exists()? {
+            drop(
+                lock_file(&previous_lock)
+                    .context("Nejdřív ukonči starší verzi BitWave ve všech relacích Windows.")?,
+            );
+        }
+        // One same-volume rename, with no overwrite, copy or decryption.
+        durable::publish(&old, dir, false)
+            .context("Profil se nepodařilo přesunout. Ukonči ostatní instance a ověř přístup k oběma složkám.")?;
+    } else if !exists {
+        fs::create_dir(dir).context("Složku profilu BitWave nelze vytvořit.")?;
+    }
+    ensure!(
+        profile_exists(dir)?,
+        "Složka profilu BitWave není dostupná."
+    );
     lock_file(&dir.join("profile.lock"))
         .context("Ukonči jinou relaci BitWave se stejným profilem a ověř přístup ke složce.")
 }

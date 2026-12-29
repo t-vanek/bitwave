@@ -202,14 +202,20 @@ impl Window {
         }
         let action = info.with_min_x(info.right() - 150.);
         if self.pending.is_some() {
-            center(ui.painter(), action.center(), "Načítám historii…", 13., SUB);
+            center(
+                ui.painter(),
+                action.center(),
+                "Načítám historii…",
+                13.,
+                swatch().sub,
+            );
         } else {
             let label = if unread == 0 {
                 "K nejnovějším".into()
             } else {
                 format!("Na konec · {}", unread.min(999))
             };
-            if button(ui, action, &label, None, FIELD, MINT) {
+            if button(ui, action, &label, None, swatch().field, swatch().accent) {
                 if self.newer {
                     self.request(session, Direction::Latest);
                 } else {
@@ -260,6 +266,9 @@ impl Window {
                 for post in rows {
                     let line = draw(ui, post);
                     let y = line.top() - ui.clip_rect().top();
+                    if reading::preserve(ui) {
+                        self.anchor = Some((post.details.id, y.max(0.)));
+                    }
                     if visible.is_none() && ui.is_rect_visible(line) {
                         visible = Some((post.details.id, y));
                     }

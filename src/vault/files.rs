@@ -10,55 +10,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandle,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Item {
-    Root,
-    Keys,
-    Chat,
-    Import,
-    Scratch,
-    Dag,
-    Posts,
-    Blob,
-    WriterLock,
-}
-
-impl Item {
-    fn child(self, name: &str, directory: bool) -> Option<Self> {
-        use Item::*;
-        let name = name.to_ascii_lowercase();
-        let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
-        match self {
-            Root => match name.as_str() {
-                "wallet.dpapi" | "rooms.dpapi" | "rooms.tabs" | "rooms.ambience"
-                | "rooms.folders" | "rooms.read" | "tcp-relays.dpapi" => Some(Blob),
-                "epochs" | "identity-keys" | "friends" => Some(Keys),
-                "chat" => Some(Chat),
-                _ => None,
-            },
-            Keys if ext == "dpapi" => Some(Blob),
-            Dag if matches!(ext, "idx" | "seg" | "ml32") => Some(Blob),
-            Posts if matches!(ext, "body" | "ref" | "list") => Some(Blob),
-            Chat if ext == "importing" => Some(Import),
-            // Backup restore stages files in a private tempfile directory
-            // before publishing the durable *.importing journal.
-            Chat if directory && name.starts_with(".tmp") => Some(Import),
-            Chat if ext.starts_with("work-") => Some(Scratch),
-            Import if name == "manifest" => Some(Blob),
-            Import if stem != "restore" => None,
-            Scratch if stem != "next" => None,
-            Chat | Scratch | Import => match ext {
-                "dpapi" | "mirror" | "pin" | "pin2" | "resume" | "prune" | "scratch"
-                | "savings" => Some(Blob),
-                "dag" => Some(Dag),
-                "posts" => Some(Posts),
-                "dirty" => Some(WriterLock),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-}
+use super::inventory::Item;
 
 fn check(attributes: u32, links: u32, directory: bool) -> Result<()> {
     ensure!(
@@ -135,18 +87,29 @@ mod tests {
     #[test]
     fn inventory_covers_active_storage_and_interrupted_publication() -> Result<()> {
         let root = tempfile::tempdir()?;
+        let room = format!("attachments/{}", "a".repeat(64));
+        let manifest = format!("{room}/{}.dpapi", "b".repeat(64));
+        let unrelated = format!("{room}/note.dpapi");
         let expected = [
+            manifest.as_str(),
             "wallet.dpapi",
             "rooms.DPAPI",
             "rooms.tabs",
+            "rooms.drafts",
             "rooms.read",
             "rooms.ambience",
             "rooms.folders",
+            "rooms.favorites",
             "friends/user.dpapi",
             "tcp-relays.dpapi",
+            "klipy.dpapi",
+            "spelling.dpapi",
+            "compose.dpapi",
             "epochs/key.dpapi",
             "identity-keys/key.dpapi",
             "chat/a.dpapi",
+            "chat/a.custom",
+            "chat/a.importing/restore.custom",
             "chat/a.pin",
             "chat/a.pin2",
             "chat/a.mirror",
@@ -170,6 +133,8 @@ mod tests {
             "chat/a.work-abc/next.dag/b.ml32",
         ];
         let skipped = [
+            unrelated.as_str(),
+            "attachments/other/unknown/0.dpapi",
             "endpoint.dpapi",
             "endpoint.configured",
             "vault.dpapi",
@@ -177,6 +142,7 @@ mod tests {
             "notifications.json",
             "start.log",
             "BitWave.bwupdate",
+            "backup.bwroom",
             "backup.wrroom",
             "chat/a.dirty",
             "chat/a.importing/restore.dirty",

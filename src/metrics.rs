@@ -1,3 +1,8 @@
+mod profiles;
+mod timing;
+pub use profiles::{Priority, Profile, priority, profile};
+pub use timing::{QueueMode, Report, Stage, queue_bounds};
+
 use std::{
     sync::Mutex,
     time::{Duration, Instant},
@@ -18,6 +23,11 @@ pub struct Counters {
     pub in_flight: usize,
     pub limit: usize,
     pub latency_us: u64,
+    pub receive_wait_us: u64,
+    pub jitter_us: u64,
+    pub receive_limit: usize,
+    pub received_to_ui_us: u64,
+    pub audio_target_ms: u32,
     pub bytes: u64,
     pub skipped: u64,
     pub video_error: bool,
@@ -43,8 +53,11 @@ pub struct Metrics {
     pub simulate_slow_direct: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub trace: crate::live_tests::FrameTrace,
+    pub hdr_requested: std::sync::atomic::AtomicBool,
+    pub video_epoch: std::sync::atomic::AtomicU64,
     pub mapping: Mutex<String>,
     pub topology: Mutex<Vec<Edge>>,
+    timing: Mutex<timing::Timeline>,
     state: Mutex<Counters>,
     pub video: crate::video::negotiation::Shared,
 }
@@ -53,7 +66,22 @@ impl Metrics {
     pub fn snapshot(&self) -> Counters {
         *self.state.lock().unwrap()
     }
+    pub fn receive_wait(&self, wait: Duration, jitter: Duration, limit: usize) {
+        let mut s = self.state.lock().unwrap();
+        s.receive_wait_us = wait.as_micros() as u64;
+        s.jitter_us = jitter.as_micros() as u64;
+        s.receive_limit = limit;
+    }
+    pub fn handed_to_ui(&self, age: Duration, audio_target_ms: u32) {
+        self.stage(Stage::Presented);
+        let mut s = self.state.lock().unwrap();
+        s.received_to_ui_us = age.as_micros() as u64;
+        s.audio_target_ms = audio_target_ms;
+    }
     pub fn new_stream(&self) {
+        self.hdr_requested
+            .store(false, std::sync::atomic::Ordering::Release);
+        *self.timing.lock().unwrap() = Default::default();
         let mut s = self.state.lock().unwrap();
         *s = Counters {
             link: s.link,
@@ -62,11 +90,10 @@ impl Metrics {
         };
     }
     pub fn frame(&self, size: (u32, u32), bytes: usize, target: u32, scale: &'static str) {
+        self.stage(Stage::Complete);
         let mut s = self.state.lock().unwrap();
         s.video_error = false;
         s.frames += 1;
-        #[cfg(test)]
-        self.trace.mark("complete");
         s.bytes += bytes as u64;
         s.size = size;
         s.target = target;

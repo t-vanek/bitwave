@@ -21,9 +21,23 @@ pub fn sprite() -> Markup {
             symbol id="download" viewBox="0 0 24 24" {
                 path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4" {}
             }
-            symbol id="play" viewBox="0 0 24 24" {
-                circle cx="12" cy="12" r="9.5" {}
-                path d="M10 8.7 15.5 12 10 15.3z" stroke-width="1.2" fill="currentColor" {}
+            symbol id="palette" viewBox="0 0 24 24" {
+                path d="M12 2a10 10 0 1 0 0 20c1.9 0 2.8-1.6 1.8-3.1-1.1-1.7-.4-3.4 1.6-3.4H18c2.6 0 4-2.1 4-4.4C22 6 17.4 2 12 2Z" {}
+                path d="M6.4 12h.1m2.2-4.7h.1m5-.7h.1m3.7 3.6h.1" stroke-width="2.6" {}
+            }
+            symbol id="compare" viewBox="0 0 24 24" {
+                path d="M12 2v20M8 5H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h4M16 5h4a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-4" {}
+            }
+            symbol id="clock" viewBox="0 0 24 24" {
+                circle cx="12" cy="12" r="9" {}
+                path d="M12 7v5l3 2" {}
+            }
+            symbol id="film" viewBox="0 0 24 24" {
+                rect x="2" y="3" width="20" height="18" rx="2" {}
+                path d="M7 3v18M17 3v18M2 12h20M2 7.5h5m10 0h5M2 16.5h5m10 0h5" {}
+            }
+            symbol id="gamepad" viewBox="0 0 24 24" {
+                path d="M6.5 5.5h11c2.4 0 3.2 2.2 3.7 4.3l1 5.4c.7 4.2-2.2 5.2-4.1 3.1L15.5 15h-7l-2.6 3.3c-1.9 2.1-4.8 1.1-4.1-3.1l1-5.4c.5-2.1 1.3-4.3 3.7-4.3ZM5.5 10.4h4m-2-2v4m8-1.2h.1m2.5-2.1h.1" {}
             }
             symbol id="lock" viewBox="0 0 24 24" {
                 rect x="4.5" y="10" width="15" height="11" rx="2.5" {}

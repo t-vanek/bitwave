@@ -1,18 +1,21 @@
 #pragma once
 static Tex resource(D3D12_RESOURCE_DESC desc, D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON,
                     D3D12_HEAP_TYPE type = D3D12_HEAP_TYPE_DEFAULT,
-                    D3D12_HEAP_FLAGS flags = D3D12_HEAP_FLAG_NONE) {
+                    D3D12_HEAP_FLAGS flags = D3D12_HEAP_FLAG_NONE, bool optional = false) {
     D3D12_HEAP_PROPERTIES heap = {type};
     Tex result;
-    CHECK(device->CreateCommittedResource(&heap, flags, &desc, state, nullptr, IID_PPV_ARGS(&result)));
+    auto hr = device->CreateCommittedResource(&heap, flags, &desc, state, nullptr, IID_PPV_ARGS(&result));
+    if (optional && hr == E_OUTOFMEMORY)
+        return {};
+    CHECK(hr);
     return result;
 }
 static Tex texture(UINT w, UINT h, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE,
-                   UINT layers = 1) {
+                   UINT layers = 1, bool optional = false) {
     D3D12_RESOURCE_DESC d = {
         D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0,    w, h, (UINT16)layers, 1, format, {1, 0},
         D3D12_TEXTURE_LAYOUT_UNKNOWN,       flags};
-    return resource(d);
+    return resource(d, D3D12_RESOURCE_STATE_COMMON, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_FLAG_NONE, optional);
 }
 static Tex buffer(UINT bytes, bool read = false, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
     D3D12_RESOURCE_DESC d = {
@@ -55,7 +58,10 @@ template <class T> struct Commands {
     }
     void begin() {
         auto &allocator = allocators[tick % Depth];
-        VALID(available() && fence->GetCompletedValue() != UINT64_MAX);
+        const auto done = fence->GetCompletedValue();
+        if (done == UINT64_MAX)
+            media71::removed();
+        VALID(!media71::lost.load() && done >= slotFence[tick % Depth]);
         if (slotFence[tick % Depth])
             timing.sample(UINT(tick % Depth));
         CHECK(allocator->Reset());
@@ -83,9 +89,13 @@ template <class T> struct Commands {
             }
         }
         CHECK(list->Close());
+        VALID(!media71::lost.load());
         ID3D12CommandList *batch[] = {list.Get()};
         queue->ExecuteCommandLists(1, batch);
-        CHECK(queue->Signal(fence.Get(), tick + 1));
+        auto hr = queue->Signal(fence.Get(), tick + 1);
+        if (FAILED(hr) && FAILED(device->GetDeviceRemovedReason()))
+            media71::removed();
+        CHECK(hr);
         slotFence[tick % Depth] = tick + 1;
         ++tick;
     }

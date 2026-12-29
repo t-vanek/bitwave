@@ -57,7 +57,7 @@ impl Preview {
 struct PreviewCapture {
     filter: crate::av1::Filter,
     tx: mpsc::SyncSender<Surface>,
-    last: Option<Instant>,
+    last: Option<(Instant, (u32, u32))>,
 }
 
 impl GraphicsCaptureApiHandler for PreviewCapture {
@@ -80,15 +80,16 @@ impl GraphicsCaptureApiHandler for PreviewCapture {
             return Ok(());
         }
         let now = Instant::now();
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(200))
-            || frame.width() < 16
-            || frame.height() < 16
+        let size = (frame.width(), frame.height());
+        if size.0 < crate::video::MIN_FRAME
+            || size.1 < crate::video::MIN_FRAME
+            || self.last.is_some_and(|(last, previous)| {
+                previous == size && now.duration_since(last) < Duration::from_millis(200)
+            })
         {
             return Ok(());
         }
-        self.last = Some(now);
+        self.last = Some((now, size));
         let (_, Some(image)) = self
             .filter
             .process(frame, 0, 0, true, crate::video::Color::Sdr8)?

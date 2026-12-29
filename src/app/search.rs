@@ -2,6 +2,7 @@
 //! on a query change also discards any outstanding result from the old scan.
 use super::*;
 use crate::net::archive::{Cursor, PAGE, Page, Scan, names::Names};
+use quick_find::fold;
 use std::sync::mpsc;
 
 #[derive(Default)]
@@ -33,6 +34,15 @@ impl Search {
         };
         self.restart(Duration::ZERO);
     }
+    pub(super) fn start_query(&mut self, query: String) {
+        *self = Self {
+            open: true,
+            query,
+            focus: true,
+            ..Default::default()
+        };
+        self.restart(Duration::ZERO);
+    }
     fn restart(&mut self, delay: Duration) {
         self.waiting = None;
         self.before = None;
@@ -56,7 +66,7 @@ impl Search {
     }
 
     fn accept(&mut self, page: Page, names: &Names) {
-        let q = self.query.trim().to_lowercase();
+        let q = fold(self.query.trim());
         let mut posts = page.posts.into_iter().rev().peekable();
         while let Some(p) = posts.next() {
             self.before = Some((p.stamp, p.details.id));
@@ -64,10 +74,7 @@ impl Search {
                 continue;
             }
             let line = Line::from(p);
-            if q.is_empty()
-                || line.body.to_lowercase().contains(&q)
-                || line.display_name(names).to_lowercase().contains(&q)
-            {
+            if matches(&line, names, &q) {
                 self.rows.push(line);
                 if self.rows.len() == PAGE {
                     self.more = page.older || posts.peek().is_some();
@@ -143,8 +150,16 @@ impl Search {
                     rect(head.left() + i as f32 * 138., head.top(), 130., 38.),
                     label,
                     Some(glyph),
-                    if active { SELECTED } else { FIELD },
-                    if active { MINT } else { SUB },
+                    if active {
+                        swatch().selected
+                    } else {
+                        swatch().field
+                    },
+                    if active {
+                        swatch().accent
+                    } else {
+                        swatch().sub
+                    },
                 ) && !active
                 {
                     self.begin(i == 1);
@@ -155,8 +170,8 @@ impl Search {
                 rect(head.right() - 38., head.top(), 38., 38.),
                 "×",
                 None,
-                FIELD,
-                SUB,
+                swatch().field,
+                swatch().sub,
             );
             ui.add_space(4.);
             let (r, _) = ui.allocate_exact_size(vec2(width, 42.), Sense::hover());
@@ -167,7 +182,7 @@ impl Search {
                 if self.pins {
                     "Filtrovat připnuté zprávy…"
                 } else {
-                    "Text zprávy nebo jméno autora…"
+                    "Text zprávy, jméno nebo odkaz na zprávu…"
                 },
                 128,
                 false,
@@ -177,6 +192,17 @@ impl Search {
             }
             if edit.changed() {
                 self.restart(Duration::from_millis(220));
+            }
+            if !self.pins
+                && let Some(target) = reading::parse_link(&self.query)
+            {
+                settings_ui::hint(ui, "Odkaz se hledá pouze v historii této místnosti.");
+                if ui.button("Přejít na zprávu").clicked()
+                    || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                {
+                    selected = Some(target);
+                }
+                return;
             }
             self.poll(ctx, names, send);
             let busy = self.waiting.is_some() || self.start.is_some();
@@ -226,18 +252,18 @@ impl Search {
                         p,
                         r,
                         10,
-                        CARD,
+                        swatch().card,
                         if hit.hovered() || hit.has_focus() {
-                            MINT
+                            swatch().accent
                         } else {
-                            BORDER
+                            swatch().border
                         },
                     );
                     let x = r.left() + 14.;
                     let y = r.top() + 19.;
                     let pinned = meta.details.pin().is_some();
                     if pinned {
-                        icon(p, pos2(x + 8., y), Icon::Pin, MINT);
+                        icon(p, pos2(x + 8., y), Icon::Pin, swatch().accent);
                     }
                     let offset = if pinned { 25. } else { 0. };
                     fit_text(
@@ -245,7 +271,7 @@ impl Search {
                         rect(x + offset, y - 10., r.width() - 175. - offset, 20.),
                         line.display_name(names),
                         14.,
-                        MINT,
+                        swatch().accent,
                     );
                     let date = line
                         .day
@@ -256,16 +282,21 @@ impl Search {
                         Align2::RIGHT_CENTER,
                         format!("{date}  ·  {}", line.time),
                         FontId::proportional(12.),
-                        SUB,
+                        swatch().sub,
                     );
-                    let snippet = preview(&line.body, self.query.trim());
+                    let text = line
+                        .meta
+                        .as_ref()
+                        .and_then(|m| m.details.file.as_ref())
+                        .map(|f| format!("📎 {}  {}", f.name, line.body));
+                    let snippet = preview(text.as_deref().unwrap_or(&line.body), self.query.trim());
                     crate::emoji::inline(
                         &p.with_clip_rect(r.shrink(8.).intersect(ui.clip_rect())),
                         x,
                         r.top() + 43.,
                         &snippet,
                         15.,
-                        TEXT,
+                        swatch().text,
                     );
                     if hit.clicked() {
                         selected = Some((line.stamp, meta.details.id));
@@ -291,13 +322,27 @@ impl Search {
     }
 }
 
-fn preview(text: &str, query: &str) -> String {
+pub(super) fn matches(line: &Line, names: &Names, query: &str) -> bool {
+    line.meta.as_ref().is_some_and(|meta| {
+        !meta.details.deleted
+            && (query.is_empty()
+                || fold(&line.body).contains(query)
+                || meta
+                    .details
+                    .file
+                    .as_ref()
+                    .is_some_and(|f| fold(&f.name).contains(query))
+                || fold(line.display_name(names)).contains(query))
+    })
+}
+
+pub(super) fn preview(text: &str, query: &str) -> String {
     if text.is_empty() {
         return "Obrázek nebo GIF".into();
     }
-    let lower = text.to_lowercase();
+    let lower = fold(text);
     let at = lower
-        .find(&query.to_lowercase())
+        .find(&fold(query))
         .map_or(0, |i| lower[..i].chars().count());
     let skip = at.saturating_sub(18);
     let excerpt: String = text
@@ -382,6 +427,25 @@ mod tests {
         assert!(preview(&format!("{}začátek", "ř".repeat(90)), "začátek").ends_with("začátek"));
     }
 
+    #[test]
+    fn palette_search_keeps_the_query_and_seeks_the_verified_archive() {
+        let mut s = Search::default();
+        s.start_query("Vylet".into());
+        assert!(s.open && s.focus && s.start.is_some());
+        let mut removed = post(4, "Výlet");
+        removed.details.deleted = true;
+        s.accept(
+            batch(vec![post(1, "Nepodstatné"), removed], true),
+            &Names::default(),
+        );
+        assert!(s.rows.is_empty() && s.start.is_some());
+        s.accept(
+            batch(vec![post(2, "Vy\u{301}let na hory")], false),
+            &Names::default(),
+        );
+        assert_eq!(s.rows.len(), 1);
+        assert_eq!(history::cursor(&s.rows[0]), Some((2, [2; 32])));
+    }
     #[test]
     fn pins_exclude_deleted_messages_and_update_when_removed() {
         let mut s = Search::default();

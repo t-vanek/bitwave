@@ -8,15 +8,21 @@ struct Job {
     Picture frame;
     Tex data, metadata, resolved, cpu, stats;
     UINT capacity = 0, readSize = 0, copied = 0;
+    UINT64 lastUse = 0;
+    av1_buffers::Capacity readPolicy;
     uint8_t *info = nullptr, *bytes = nullptr;
     D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA pic = {};
     bool key = false;
     Point end;
-    void reserve(UINT n) {
-        if (readSize >= n)
+    void resizeReadback(UINT n) {
+        if (readSize == n)
             return;
-        cpu = buffer(n, true);
-        bytes = mapped(cpu.Get());
+        auto next = buffer(n, true);
+        auto ptr = mapped(next.Get());
+        if (n < readSize)
+            ++vram::shrinks;
+        cpu = std::move(next);
+        bytes = ptr;
         readSize = n;
     }
     void prepare(UINT size, UINT meta) {
@@ -32,7 +38,8 @@ struct Job {
         }
     }
 } jobs[Depth];
-UINT capacity = 0, metaSize = 0, forecast = 65536;
+UINT capacity = 0, metaSize = 0;
+av1_buffers::Forecast forecast;
 UINT64 head = 0, tail = 0;
 Commands<ID3D12VideoEncodeCommandList2> cmd;
 Graphics copy;
@@ -75,11 +82,26 @@ void barrier(UINT slot, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES afte
             cmd.transition(refs[slot].Get(), before, after, slot + 2 * plane);
 }
 bool push(const Picture &inputFrame, bool force) {
+    VALID(!media71::lost.load());
     if (tail - head == Depth || !cmd.available() || !copy.available()) {
         ++pressure;
         return false;
     }
+    const bool tight = vram::underPressure();
     auto &j = jobs[tail % Depth];
+    // [head,tail) owns the submitted jobs. Only pop() can advance head,
+    // after the final copy fence has completed and the packet is packed.
+    // Prefer the hottest free slot. E.g. a one-frame pipeline needs just one
+    // bitstream buffer even though the submission ring can handle four.
+    for (UINT64 i = tail + 1; i < head + Depth; ++i) {
+        auto &idle = jobs[i % Depth];
+        if (idle.lastUse > j.lastUse)
+            std::swap(idle, j);
+        if (idle.lastUse && tail - idle.lastUse >= (tight ? 12u : 180u)) {
+            idle = Job{};
+            ++vram::shrinks;
+        }
+    }
     j.prepare(capacity, metaSize);
     j.frame = inputFrame;
     auto input = inputFrame->tex.Get();
@@ -90,8 +112,8 @@ bool push(const Picture &inputFrame, bool force) {
     if (key)
         step = 0;
     j.key = key;
-    j.copied = std::min(capacity, key ? std::max(262144u, forecast) : forecast);
-    j.reserve(j.copied);
+    j.copied = std::min({capacity, NetworkPayload, forecast.bytes[key]});
+    j.resizeReadback(j.readPolicy.target(j.readSize, j.copied, tight));
     auto &pic = j.pic;
     pic = {};
     pic.FrameType = (D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE)(key ? 0 : 1);
@@ -162,7 +184,9 @@ bool push(const Picture &inputFrame, bool force) {
     copy.list->CopyBufferRegion(j.cpu.Get(), 0, data.Get(), 0, j.copied);
     copy.submit();
     j.end = copy.point();
-    ++tail;
+    j.lastUse = ++tail;
+    if (tight)
+        ++vram::tightFrames;
     seq.Flags = {};
     index ^= 1;
     ++step;
@@ -206,15 +230,22 @@ int pop(int *isKey) {
         length += tile[i].bSize;
     }
     if (length > j.copied) {
-        j.reserve(std::bit_ceil(UINT(length)));
+        // The first readback has finished. Copy only the missing suffix if the
+        // committed buffer still fits, otherwise populate a new buffer in full.
+        const UINT offset = j.readSize >= length ? j.copied : 0;
+        if (!offset) {
+            j.resizeReadback(std::bit_ceil(UINT(length)));
+            j.readPolicy.quiet = 0;
+        }
         copy.begin();
-        copy.list->CopyBufferRegion(j.cpu.Get(), 0, j.data.Get(), 0, length);
+        copy.list->CopyBufferRegion(j.cpu.Get(), offset, j.data.Get(), offset, length - offset);
         copy.submit();
+        ++vram::extraCopies;
         j.end = copy.point();
         j.copied = UINT(length);
         return 0;
     }
-    forecast = std::clamp(std::bit_ceil(UINT(length)), 65536u, capacity);
+    forecast.observe(key, UINT(length));
     if (count == 1)
         pack(pic, *vals, j.bytes + tile->bStartOffset, length - tile->bStartOffset, key, 0);
     else {

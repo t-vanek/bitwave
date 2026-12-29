@@ -70,10 +70,55 @@ fn record_process(window: Window, pid: u32, cancel: &AtomicBool, tx: Sender<Inpu
     Ok(())
 }
 
-#[derive(Default, Clone)]
-pub struct Track(Arc<Mutex<VecDeque<[f32; 2]>>>);
+#[derive(Clone)]
+pub struct Track(
+    Arc<Mutex<VecDeque<[f32; 2]>>>,
+    Arc<std::sync::atomic::AtomicU32>,
+    Arc<std::sync::atomic::AtomicU8>,
+);
+
+impl Default for Track {
+    fn default() -> Self {
+        Self(
+            Default::default(),
+            Default::default(),
+            Arc::new(std::sync::atomic::AtomicU8::new(100)),
+        )
+    }
+}
+
+// The voice mixer is separate. Only adapt the window's stereo playout.
+// Small drift corrections avoid large queue trims when local video slows.
+fn playback_rate(buffered: usize, target: usize) -> u32 {
+    let delta = (buffered as i64 - target as i64).clamp(-2400, 2400);
+    if delta.abs() <= 480 {
+        48000
+    } else {
+        (48000 + delta / 10) as u32
+    }
+}
 impl Track {
+    pub fn volume(&self) -> u8 {
+        self.2.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_volume(&self, percent: u8) {
+        self.2
+            .store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn align(&self, age: std::time::Duration) -> u32 {
+        use std::sync::atomic::Ordering;
+        let old = self.1.load(Ordering::Relaxed);
+        let old = if old == 0 { 40 } else { old };
+        // The local clocks cover only the receiver. Keep at least 30 ms
+        // for the capture packet cadence and clamp long video stalls.
+        let observed = (age.as_millis().min(75) as u32 + 10).clamp(30, 85);
+        let target = old.saturating_add_signed((observed as i32 - old as i32).clamp(-1, 1));
+        self.1.store(target, Ordering::Relaxed);
+        target
+    }
     pub fn clear(&self) {
+        self.1.store(0, std::sync::atomic::Ordering::Relaxed);
         self.0.lock().unwrap().clear();
     }
     pub fn push(&self, p: &[u8]) {
@@ -145,11 +190,14 @@ fn speaker<T: SizedSample + FromSample<f32>>(
             let Ok(mut q) = track.0.try_lock() else {
                 return;
             };
-            if !playing && q.len() < 1920 {
+            let target = track.1.load(std::sync::atomic::Ordering::Relaxed) as usize;
+            let target = if target == 0 { 1920 } else { target * 48 };
+            if !playing && q.len() < target {
                 return;
             }
             playing = true;
-            let gain = controls.output_gain();
+            let step = playback_rate(q.len(), target);
+            let gain = controls.output_gain() * f32::from(track.volume()) / 100.;
             for frame in buf.chunks_exact_mut(channels) {
                 while phase >= rate {
                     let Some(next) = q.pop_front() else {
@@ -173,7 +221,7 @@ fn speaker<T: SizedSample + FromSample<f32>>(
                     }
                     phase -= rate;
                 }
-                phase += 48000;
+                phase += step;
                 if channels == 1 {
                     frame[0] = T::from_sample((value[0] + value[1]) * 0.5);
                 } else {
@@ -187,4 +235,24 @@ fn speaker<T: SizedSample + FromSample<f32>>(
         },
         None,
     )?)
+}
+
+#[test]
+fn application_audio_tracks_only_bounded_local_video_delay() {
+    use std::time::Duration;
+    let track = Track::default();
+    assert_eq!(track.align(Duration::from_secs(2)), 41);
+    for _ in 0..100 {
+        track.align(Duration::from_secs(2));
+    }
+    assert_eq!(track.align(Duration::from_secs(2)), 85);
+    for _ in 0..100 {
+        track.align(Duration::ZERO);
+    }
+    assert_eq!(track.align(Duration::ZERO), 30);
+    assert_eq!(playback_rate(2400, 2300), 48000);
+    assert_eq!(playback_rate(5000, 2000), 48240);
+    assert_eq!(playback_rate(0, 3000), 47760);
+    track.clear();
+    assert_eq!(track.align(Duration::ZERO), 39);
 }

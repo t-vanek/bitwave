@@ -151,6 +151,9 @@ impl Invitation {
     }
 }
 impl Access {
+    pub(super) fn owner(&self) -> Owner {
+        self.invite.last().change.owner
+    }
     pub fn scope(&self) -> Hash {
         self.invite.last().change.room
     }
@@ -326,6 +329,12 @@ fn read(code: &str) -> Result<(Packet, Vec<u8>, usize)> {
     let start = raw.len() - tail.len();
     ensure!(postcard::to_allocvec(&p)? == raw[..start]);
     Ok((p, raw, start))
+}
+// Decode the whole packet for form feedback without deriving keys or
+// authenticating it. Unlock still validates the credentials and chain.
+pub(super) fn invitation_mode(code: &str) -> Option<bool> {
+    let (packet, _, _) = read(code).ok()?;
+    (packet.sealed.len() >= 16).then_some(packet.envelope.live_only)
 }
 pub(super) fn preview(code: &str) -> Option<Envelope> {
     let s = code.trim().strip_prefix(PREFIX)?;
@@ -634,6 +643,7 @@ pub(super) fn rotate(
         let _guard = LOCK.lock().map_err(|_| anyhow::anyhow!(STALE))?;
         let file = path(archive.scope)?;
         check(old)?;
+        custom::rotate(old, &next, &signer)?;
         advance(&file, &next, Some((nearby::tag(old), next.code()?)))?;
     }
     Ok((next, seal))
@@ -768,6 +778,9 @@ mod tests {
         let last = branch(&next, &other, NEW)?;
         let fork = branch(&one, &owner, NEW)?;
         let code = next.share()?;
+        assert_eq!(super::super::invitation_mode(&code), Some(true));
+        assert!(preview(&code[..96]).is_some());
+        assert_eq!(super::super::invitation_mode(&code[..96]), None);
         let (packet, mut raw, _) = read(&code)?;
         assert!(
             !raw.windows(32)

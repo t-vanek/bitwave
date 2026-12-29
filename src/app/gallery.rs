@@ -47,7 +47,7 @@ impl Tile {
         }
     }
     fn draw(&self, p: &Painter, r: Rect) {
-        p.rect_filled(r, 6, BG);
+        p.rect_filled(r, radius(6), swatch().bg);
         if let Some(texture) = &self.texture {
             let size = texture.size_vec2();
             let scale = (r.width() / size.x).min(r.height() / size.y);
@@ -65,7 +65,7 @@ impl Tile {
             } else {
                 "Načítám…"
             };
-            center(p, r.center(), msg, 13., SUB);
+            center(p, r.center(), msg, 13., swatch().sub);
         }
     }
 }
@@ -126,13 +126,7 @@ impl Gallery {
         ui.horizontal(|ui| {
             for (windows, title) in [(false, "Monitory"), (true, "Okna")] {
                 let active = windows == self.windows;
-                let label = RichText::new(title)
-                    .size(15.)
-                    .color(if active { MINT } else { SUB });
-                let tab = Button::new(label)
-                    .fill(if active { SELECTED } else { FIELD })
-                    .corner_radius(8);
-                if ui.add_sized([106., 34.], tab).clicked() && !active {
+                if tab_button(ui, 106., title, active).clicked() && !active {
                     self.windows = windows;
                     self.load(0);
                     *sound = false;
@@ -141,19 +135,19 @@ impl Gallery {
         });
         let (cards, _) = ui.allocate_exact_size(vec2(WIDTH, 3. * CARD_H + 16.), Sense::hover());
         if self.visible.is_empty() {
-            ui.painter().rect_filled(cards, 12, CARD);
+            ui.painter().rect_filled(cards, radius(12), swatch().card);
             icon(
                 ui.painter(),
                 cards.center() - vec2(0., 25.),
                 Icon::Display,
-                SUB,
+                swatch().sub,
             );
             center(
                 ui.painter(),
                 cards.center(),
                 "Žádné dostupné zdroje",
                 14.,
-                SUB,
+                swatch().sub,
             );
         }
         for (i, tile) in self.visible.iter_mut().enumerate() {
@@ -173,18 +167,34 @@ impl Gallery {
                 *sound = false;
             }
             let active = self.selected == i;
+            res.widget_info(|| {
+                WidgetInfo::selected(
+                    WidgetType::RadioButton,
+                    ui.is_enabled(),
+                    active,
+                    tile.source.title.as_str(),
+                )
+            });
             let p = ui.painter();
+            let c = swatch();
+            let highlighted = res.hovered() || res.has_focus();
             panel(
                 p,
                 r,
                 9,
-                if active { SELECTED } else { CARD },
                 if active {
-                    MINT
-                } else if res.hovered() {
+                    c.selected
+                } else if c.fluent && highlighted {
+                    c.action
+                } else {
+                    c.card
+                },
+                if active || (c.fluent && highlighted) {
+                    c.accent
+                } else if highlighted {
                     IRIS
                 } else {
-                    BORDER
+                    c.border
                 },
             );
             tile.draw(p, rect(r.left() + 4., r.top() + 4., WIDTH - 8., 86.));
@@ -195,14 +205,18 @@ impl Gallery {
                 caption.center().y,
                 &tile.source.title,
                 13.,
-                if active { MINT } else { TEXT },
+                if active {
+                    swatch().accent
+                } else {
+                    swatch().text
+                },
             );
             if active {
                 icon(
                     p,
                     pos2(r.right() - 16., caption.center().y),
                     Icon::Check,
-                    MINT,
+                    swatch().accent,
                 );
             }
         }
@@ -233,7 +247,10 @@ impl Gallery {
             });
         }
         if ui
-            .add_sized([WIDTH, 32.], Button::new("Obnovit seznam").corner_radius(8))
+            .add_sized(
+                [WIDTH, 32.],
+                Button::new("Obnovit seznam").corner_radius(radius(8)),
+            )
             .clicked()
         {
             self.sources = screen::sources();
@@ -250,10 +267,14 @@ impl Gallery {
                 .map_or("Vyber zdroj", |t| &t.source.title);
             ui.add_sized(
                 [352., 34.],
-                Label::new(RichText::new(title).size(18.).color(TEXT)).truncate(),
+                Label::new(RichText::new(title).size(18.).color(swatch().text)).truncate(),
             )
             .on_hover_text(title);
-            ui.label(RichText::new("Náhled jen pro tebe").size(14.).color(MINT));
+            ui.label(
+                RichText::new("Náhled jen pro tebe")
+                    .size(14.)
+                    .color(swatch().accent),
+            );
         });
         let (area, _) = ui.allocate_exact_size(
             vec2(
@@ -283,19 +304,52 @@ impl Gallery {
                     area.center() + vec2(0., 29.),
                     "Obnov okno z minimalizace nebo vyber jiný zdroj.",
                     13.,
-                    SUB,
+                    swatch().sub,
                 );
             }
         } else {
-            panel(ui.painter(), area, 8, BG, BORDER);
+            panel(ui.painter(), area, 8, swatch().bg, swatch().border);
             center(
                 ui.painter(),
                 area.center(),
                 "Otevři okno a obnov seznam.",
                 15.,
-                SUB,
+                swatch().sub,
             );
             ui.add_space(45.);
         }
+    }
+}
+
+#[test]
+fn fluent_source_tabs_switch_without_starting_capture_or_carrying_over_audio() {
+    let ctx = Context::default();
+    activate(Appearance::default());
+    let mut gallery = Gallery::new(vec![Source::default()]);
+    let mut sound = true;
+    for (x, windows) in [(165., true), (53., false)] {
+        let at = pos2(x, 17.);
+        for pressed in [None, Some(true), Some(false)] {
+            let mut input = RawInput::default();
+            input.events.push(Event::PointerMoved(at));
+            if let Some(pressed) = pressed {
+                input.events.push(Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    settings_ui::style(ui);
+                    gallery.list(ui, &mut sound);
+                });
+            });
+        }
+        assert_eq!(gallery.windows, windows);
+        assert!(!sound);
+        assert!(gallery.selected().is_none());
+        sound = true;
     }
 }

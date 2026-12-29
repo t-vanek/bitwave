@@ -191,8 +191,7 @@ fn poll_pair(a: &mut BitWave, b: &mut BitWave, done: impl Fn(&Chat, &Chat) -> bo
     }
 }
 
-#[test]
-fn friends_exchange_private_messages_presence_and_typing_separately_from_the_room() {
+fn connected_friends() -> (BitWave, BitWave, Profile, Profile) {
     // Launch the second Session where its thread-local test signer lives.
     // Neither client opens a device, sends a toast or loads the Windows profile.
     let ka = test_profile();
@@ -212,6 +211,158 @@ fn friends_exchange_private_messages_presence_and_typing_separately_from_the_roo
     poll_pair(&mut alice, &mut bob, |a, b| {
         a.connected && b.connected && a.presence.is_some() && b.presence.is_some()
     });
+
+    (alice, bob, ka, kb)
+}
+
+#[test]
+fn receipts_private_opt_in_visible_only() {
+    use crate::net::receipts::Revision;
+    let (mut a, mut b, ka, kb) = connected_friends();
+    assert!(
+        a.social.links[&kb]
+            .session
+            .action(Action::Chat("Zpráva pro B".into()))
+    );
+    poll_pair(&mut a, &mut b, |x, y| {
+        x.messages.len() == 1
+            && y.messages.len() == 1
+            && x.delivery.counts(Revision::of(&x.messages[0])) == (0, 1, 1)
+    });
+    let r = Revision::of(&a.social.links[&kb].messages[0]);
+    b.preferences.chat.receipts.read = true;
+    b.social.open = true;
+    b.social.choose(ka);
+    b.alerts.focused = false;
+    let ctx = Context::default();
+    for i in 0..28 {
+        b.alerts.focused = i >= 14;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(rect(0., 0., 1024., 750.)),
+                time: Some(i as f64 / 10.),
+                focused: i >= 14,
+                ..Default::default()
+            },
+            |ctx| b.social_ui(ctx),
+        );
+        if i == 13 {
+            assert!(!b.social.links[&ka].delivery.has_pending());
+        }
+    }
+    assert!(b.social.links[&ka].delivery.has_pending());
+    poll_pair(&mut a, &mut b, |x, _| x.delivery.counts(r) == (1, 1, 1));
+}
+#[test]
+fn file_transfer_in_private_chat() {
+    use crate::files::Job;
+    let (mut alice, mut bob, ka, kb) = connected_friends();
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("poznámky.txt");
+    let dst = dir.path().join("přijato.txt");
+    let data = "Jen pro tebe.".as_bytes();
+    std::fs::write(&src, data).unwrap();
+    let chat = alice.social.links.get_mut(&kb).unwrap();
+    chat.draft = "Soukromá příloha".into();
+    chat.stage_file(src);
+    chat.confirm_file();
+    let attachments::Attachment::Transfer { job, .. } = std::mem::take(&mut chat.attachment) else {
+        panic!("{}", chat.problem);
+    };
+    poll_pair(&mut alice, &mut bob, |_, b| {
+        !job.active() && (job.failed() || b.messages.iter().any(|m| m.details.file.is_some()))
+    });
+    job.result().unwrap().unwrap();
+    let chat = &bob.social.links[&ka];
+    let post = chat
+        .messages
+        .iter()
+        .find(|m| m.details.file.is_some())
+        .unwrap();
+    let id = post.details.id;
+    assert_eq!(post.body, "Soukromá příloha");
+    let file = post.details.file.as_deref().unwrap();
+    assert!(!file.expired());
+    assert!(!file.validity_label().is_empty());
+    let job = Job::download(&chat.session, id, dst.clone(), file).unwrap();
+    poll_pair(&mut alice, &mut bob, |_, _| !job.active());
+    job.result().unwrap().unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), data);
+    assert!(alice.chat.is_empty() && bob.chat.is_empty());
+    alice.social.links[&kb]
+        .session
+        .tx
+        .try_send(crate::net::Input::Change(
+            crate::net::archive::Change::StopSharing(id),
+        ))
+        .unwrap();
+    poll_pair(&mut alice, &mut bob, |_, b| {
+        b.messages.iter().any(|m| {
+            m.details.id == id
+                && m.details.file.is_none()
+                && !m.details.deleted
+                && m.body.contains("Soukromá příloha")
+        })
+    });
+    assert_eq!(std::fs::read(&dst).unwrap(), data);
+    alice.social.links[&kb]
+        .session
+        .tx
+        .try_send(crate::net::Input::Change(
+            crate::net::archive::Change::Delete(id),
+        ))
+        .unwrap();
+    poll_pair(&mut alice, &mut bob, |_, b| {
+        b.messages
+            .iter()
+            .any(|m| m.details.id == id && m.details.deleted)
+    });
+}
+
+#[test]
+fn file_queue_in_private_chat_preserves_the_pending_upload_and_caption() {
+    let (mut alice, mut bob, ka, kb) = connected_friends();
+    let dir = tempfile::tempdir().unwrap();
+    for (index, name) in ["A.txt", "B.txt"].into_iter().enumerate() {
+        let src = dir.path().join(name);
+        std::fs::write(&src, name).unwrap();
+        let job =
+            crate::files::Job::upload(&alice.social.links[&kb].session, src, name.into(), None)
+                .unwrap();
+        poll_pair(&mut alice, &mut bob, |_, b| {
+            !job.active() && (job.failed() || b.messages.len() > index && b.downloads_bound)
+        });
+        job.result().unwrap().unwrap();
+    }
+
+    let chat = bob.social.links.get_mut(&ka).unwrap();
+    chat.stage_file(dir.path().join("A.txt"));
+    chat.draft = "Rozepsaný popisek".into();
+    for post in &chat.messages {
+        let file = post.details.file.as_deref().unwrap();
+        let target = dir.path().join(format!("staženo-{}", file.name));
+        chat.downloads
+            .enqueue(post.details.id, file, target)
+            .unwrap();
+        assert!(chat.downloads.has(post.details.id));
+    }
+    let a = dir.path().join("staženo-A.txt");
+    let b = dir.path().join("staženo-B.txt");
+    poll_pair(&mut alice, &mut bob, |_, _| a.exists() && b.exists());
+    assert_eq!(std::fs::read(a).unwrap(), b"A.txt");
+    assert_eq!(std::fs::read(b).unwrap(), b"B.txt");
+    let chat = &bob.social.links[&ka];
+    assert!(matches!(
+        chat.attachment,
+        attachments::Attachment::Pending { .. }
+    ));
+    assert_eq!(chat.draft, "Rozepsaný popisek");
+    assert!(alice.social.links[&kb].downloads.is_empty());
+}
+
+#[test]
+fn friends_exchange_private_messages_presence_and_typing_separately_from_the_room() {
+    let (mut alice, mut bob, ka, kb) = connected_friends();
 
     // The same verified friend is present in the shared room. Room controls
     // must not start a private call or change the private presence.
@@ -288,6 +439,22 @@ fn cancel_is_scoped_to_pending_request_and_verified_sender() {
 }
 
 #[test]
+fn thumbnail_can_decline_a_call_without_opening_audio() {
+    let mut app = friend(test_profile(), BOB, rand::random());
+    app.ensure_links();
+    app.social.links.get_mut(&BOB).unwrap().connected = true;
+    app.direct_signal(BOB, Some(Signal::Ring(77)));
+    assert!(app.social.call.is_some());
+    // The friend fixture starts with a private desktop.
+    app.test_thumbnail_click(6);
+    assert!(app.social.call.is_some());
+    app.alerts.protect_notices(false);
+    app.test_thumbnail_click(6);
+    assert!(app.social.call.is_none() && app.social.audio.is_none());
+    assert!(!app.active_mic());
+}
+
+#[test]
 fn ring_cannot_open_an_audio_device_and_lock_closes_the_private_link() {
     let mut app = friend(test_profile(), BOB, rand::random());
     app.ensure_links();
@@ -321,8 +488,9 @@ fn muted_direct_call_keeps_ptt_blocked_across_room_switches() {
     app.session = Some(Session::start("Test".into(), None));
     app.ensure_links();
     app.social.links.get_mut(&BOB).unwrap().connected = true;
+    app.alerts.protect_notices(false);
     app.direct_signal(BOB, Some(Signal::Ring(7)));
-    app.answer_direct();
+    app.test_thumbnail_click(2);
     assert!(app.social.audio.is_some(), "{}", app.social.error);
     assert!(!app.active_mic() && app.keys.blocked);
     let original = app.tab_id;

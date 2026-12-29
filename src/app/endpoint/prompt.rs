@@ -243,7 +243,11 @@ impl Challenge {
                 .as_millis()
                 .div_ceil(1000)
         });
-        ui.heading(RichText::new(self.purpose.title()).color(TEXT).size(23.));
+        ui.heading(
+            RichText::new(self.purpose.title())
+                .color(swatch().text)
+                .size(23.),
+        );
         ui.add_space(6.);
         let explanation = match self.step {
             Step::Hello => "Potvrď tuto akci pomocí Windows Hello.",
@@ -256,7 +260,7 @@ impl Challenge {
                 "Nouzové obnovení přepne ochranu na Standardní profil s místním heslem. Windows Hello pak můžeš znovu zapnout v nastavení."
             }
         };
-        ui.label(RichText::new(explanation).color(if recovery { ROSE } else { SUB }));
+        ui.label(RichText::new(explanation).color(if recovery { ROSE } else { swatch().sub }));
         ui.add_space(8.);
         let mut enter = false;
         if !hello && !waiting {
@@ -317,10 +321,10 @@ impl Challenge {
             if ui
                 .add_enabled(
                     enabled,
-                    Button::new(RichText::new(label).color(INK).strong())
-                        .fill(MINT)
+                    Button::new(RichText::new(label).color(swatch().ink).strong())
+                        .fill(swatch().accent)
                         .min_size(vec2(ui.available_width(), 40.))
-                        .corner_radius(10),
+                        .corner_radius(radius(10)),
                 )
                 .clicked()
                 || (enabled && enter)
@@ -358,16 +362,22 @@ impl BitWave {
             return;
         }
         let mut command = Command::Wait;
-        CentralPanel::default().frame(Frame::NONE.fill(BG)).show(ctx,|ui|{
+        CentralPanel::default().frame(Frame::NONE.fill(swatch().bg)).show(ctx,|ui|{
             let r=ui.max_rect();
+            if swatch().fluent {
+                glass_header(ui,r.with_max_y(r.top()+r.height()*0.72));
+            }
             let width=(r.width()-72.).clamp(280.,392.);
             let mut box_ui=ui.new_child(UiBuilder::new().max_rect(rect(r.center().x-width/2.-26.,(r.center().y-196.).max(r.top()+12.),width+52.,440.)));
-            Frame::new().fill(PANEL).stroke(Stroke::new(1.0_f32,BORDER)).corner_radius(18).inner_margin(26).show(&mut box_ui,|ui|{
+            let frame=if swatch().fluent {window_frame().fill(swatch().panel)} else {
+                Frame::new().fill(swatch().panel).stroke(Stroke::new(1.0_f32,swatch().border)).corner_radius(18)
+            };
+            frame.inner_margin(26).show(&mut box_ui,|ui|{
                 ui.set_width(width);
                 ui.horizontal(|ui|{
                     let (r,_)=ui.allocate_exact_size(vec2(24.,26.),Sense::hover());
-                    icon(ui.painter(),r.center(),Icon::Shield,MINT);
-                    ui.label(RichText::new("BitWave   /   Zabezpečení").strong().color(MINT));
+                    icon(ui.painter(),r.center(),Icon::Shield,swatch().accent);
+                    ui.label(RichText::new("BitWave   /   Zabezpečení").strong().color(swatch().accent));
                 });
                 ui.add_space(16.);
                 if let Some(e)=&self.endpoint.fault {

@@ -343,6 +343,152 @@ fn measure_input(target: crate::screen::Target) {
     assert!(!rates.contains(&0), "No input for a full second");
 }
 
+// End-to-end resize of the synthetic fixture only, checked by PID and title.
+// The same share, capture session and two local peers stay alive throughout.
+#[test]
+#[ignore = "requires tools/Video-Fixture.ps1 -Resize and hardware AV1"]
+fn capture_resizing_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+        ShowWindowAsync,
+    };
+    let pid: u32 = std::env::var("OZ_FIXTURE_PID").unwrap().parse().unwrap();
+    let w = Window::from_name("BitWave controlled media fixture").unwrap();
+    let target = crate::screen::Target::Window(w, pid);
+    assert!(target.valid());
+    let source = Source {
+        title: w.title().unwrap(),
+        target,
+    };
+    let resize = |width: i32, height: i32| {
+        assert_eq!(w.process_id().unwrap(), pid);
+        // SAFETY: this is the dedicated fixture window, never a desktop or user window.
+        assert_ne!(
+            unsafe {
+                SetWindowPos(
+                    w.as_raw_hwnd(),
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                )
+            },
+            0
+        );
+    };
+    let host = Session::start("host".into(), None);
+    let Output::Invite(code) = host.rx.recv_timeout(Duration::from_secs(8)).unwrap() else {
+        panic!("no invitation")
+    };
+    let guest = Session::start("guest".into(), Some(code));
+    for peer in [&host, &guest] {
+        crate::network_tests::full(peer, 2);
+    }
+    host.tx.try_send(Input::Do(Action::Share(true))).unwrap();
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        if let Output::Report(Event::State(r)) =
+            guest.rx.recv_timeout(Duration::from_secs(8)).unwrap()
+            && r.sharing.is_some()
+        {
+            break;
+        }
+    }
+    let hdr = std::env::var_os("OZ_TEST_HDR").is_some();
+    let quality = Quality {
+        color: if hdr {
+            crate::video::Color::Hdr10
+        } else {
+            crate::video::Color::Sdr8
+        },
+        ..Default::default()
+    };
+    resize(1280, 720);
+    let share = Share::start(
+        host.tx.clone(),
+        source,
+        false,
+        quality,
+        host.metrics.clone(),
+    );
+    let expect_size = |expected| {
+        let start = Instant::now();
+        let initial = guest.metrics.snapshot().frames;
+        loop {
+            if let Ok(error) = share.errors.try_recv() {
+                panic!("{error}");
+            }
+            let got = guest.metrics.snapshot();
+            if got.size == expected && got.frames >= initial + 2 {
+                let mode = host.metrics.video.applied().flatten().unwrap();
+                assert_eq!(mode.dimensions(), expected);
+                assert_eq!(mode.color, quality.color);
+                println!(
+                    "decoded {expected:?} {:?} after {:?}",
+                    mode.color,
+                    start.elapsed()
+                );
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(6),
+                "expected {expected:?}, got {:?}, native {:?}, mode {:?}, pause {:?}",
+                got.size,
+                share.video.native.lock().map(|n| *n),
+                host.metrics.video.applied(),
+                share.video.window_pause(target)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    expect_size((1280, 720));
+    resize(1920, 1080);
+    expect_size((1920, 1080));
+    resize(1280, 720);
+    expect_size((1280, 720));
+    resize(980, 720);
+    expect_size((980, 720));
+    resize(1001, 701);
+    expect_size((1000, 700));
+
+    let mut during_drag = std::collections::BTreeSet::new();
+    for step in 0..48 {
+        resize(1024 + step * 16, 720 + step * 6);
+        std::thread::sleep(Duration::from_millis(28));
+        during_drag.insert(guest.metrics.snapshot().size);
+    }
+    println!("decoded while dragging: {during_drag:?}");
+    assert!(
+        during_drag.len() >= 3,
+        "video stalled during continuous resize"
+    );
+    resize(1280, 800);
+    expect_size((1280, 800));
+    assert_eq!(w.process_id().unwrap(), pid);
+    // SAFETY: only minimize and restore the synthetic window from this test.
+    unsafe { ShowWindowAsync(w.as_raw_hwnd(), SW_MINIMIZE) };
+    let start = Instant::now();
+    while !target.minimized() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    let before = host.metrics.snapshot().frames;
+    std::thread::sleep(Duration::from_millis(1150));
+    assert_eq!(host.metrics.snapshot().frames, before);
+    assert!(share.video.window_pause(target).is_some());
+    assert_eq!(w.process_id().unwrap(), pid);
+    // SAFETY: restore only the original fixture after verifying its owner.
+    unsafe { ShowWindowAsync(w.as_raw_hwnd(), SW_RESTORE) };
+    expect_size((1280, 800));
+    resize(1920, 1080);
+    expect_size((1920, 1080));
+    assert!(!guest.metrics.snapshot().video_error);
+}
+
 // Controlled fixture, two peers and a real WGC window. No capture of the desktop.
 #[test]
 #[ignore = "requires dedicated BitWave controlled media fixture at 3840x2160"]
@@ -388,6 +534,10 @@ fn capture_uhd_window() {
         kbps: 45000,
         ..Default::default()
     };
+    guest.metrics.hdr_requested.store(
+        color == crate::video::Color::Hdr10,
+        std::sync::atomic::Ordering::Release,
+    );
     let share = Share::start(host.tx.clone(), source, false, hd, host.metrics.clone());
     // Still exercise color, preview and live resize after a timing violation.
     let mut violations = Vec::new();
@@ -402,6 +552,8 @@ fn capture_uhd_window() {
             panic!("{e}");
         }
         let gpu_start = crate::av1::timings();
+        let memory_start = crate::av1::memory();
+        let stats_start = crate::av1::stats();
         let (a, b) = (host.metrics.snapshot(), guest.metrics.snapshot());
         host.metrics.trace.start();
         guest.metrics.trace.start();
@@ -471,6 +623,29 @@ fn capture_uhd_window() {
             sent.latency_us,
             got.latency_us
         );
+        let memory = crate::av1::memory();
+        println!(
+            "DXGI local {} / {} MiB, shrinks {}, extra AV1 copies {}, encoders {}, QP changes {}, tight frames {}",
+            memory[0] >> 20,
+            memory[1] >> 20,
+            memory[3] - memory_start[3],
+            memory[4] - memory_start[4],
+            memory[5] - memory_start[5],
+            memory[6] - memory_start[6],
+            memory[7] - memory_start[7]
+        );
+        let stats = crate::av1::stats();
+        println!(
+            "HDR slots {}, mapped to SDR only {}, new GPU events {}, reused events {}, pending {}",
+            stats[0],
+            stats[3] - stats_start[3],
+            stats[4] - stats_start[4],
+            stats[5] - stats_start[5],
+            stats[6]
+        );
+        if color == crate::video::Color::Hdr10 {
+            assert!(stats[0] > 0);
+        }
         assert_eq!(gpu[7], gpu_start[7]);
         assert!(gpu[6] > gpu_start[6]);
         let image = guest.latest.borrow();

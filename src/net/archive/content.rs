@@ -309,7 +309,16 @@ impl Entry {
     }
     pub fn post(&self, scope: &Hash, me: EndpointId, legacy: Option<EndpointId>) -> Result<Post> {
         let bytes = self.bytes()?;
-        let b = Bundle::parse(scope, &bytes)?;
+        self.post_from(scope, me, legacy, &bytes)
+    }
+    pub(super) fn post_from(
+        &self,
+        scope: &Hash,
+        me: EndpointId,
+        legacy: Option<EndpointId>,
+        bytes: &[u8],
+    ) -> Result<Post> {
+        let b = Bundle::parse(scope, bytes)?;
         let m = &b.doc.message;
         ensure!(
             b.doc.id == self.id
@@ -325,7 +334,11 @@ impl Entry {
             key: *m.author.as_bytes(),
             stamp: m.stamp,
             name: m.name.to_owned(),
-            body: m.text.to_owned(),
+            body: b
+                .doc
+                .file()
+                .map_or(m.text, |(_, caption)| caption)
+                .to_owned(),
             historical: true,
             image: (!m.image.is_empty()).then(|| Arc::new(m.image.to_vec())),
         })

@@ -18,7 +18,7 @@ struct Hit {
     personal: bool,
 }
 
-fn starts_here(before: &str) -> bool {
+pub(super) fn starts_here(before: &str) -> bool {
     before
         .chars()
         .next_back()
@@ -99,7 +99,7 @@ impl Roster {
                 let x = *first.get_or_insert(glyph.pos.x);
                 let last = offset + c.len_utf8() >= hit.bytes.end;
                 if last || i + 1 == row.glyphs.len() {
-                    let tint = if hit.personal { MINT } else { IRIS };
+                    let tint = if hit.personal { swatch().accent } else { IRIS };
                     let r = rect(
                         at.x + row.pos.x + x,
                         at.y + row.pos.y,
@@ -179,11 +179,12 @@ impl Suggestions {
 
 impl BitWave {
     fn mention_choices(&mut self, ui: &Ui, id: Id) -> Option<Suggestions> {
-        if self.media.preview_open()
+        if self.media.modal_open()
             || self.preferences.tab.is_some()
             || self.confirm
             || self.social.open
             || self.media.menu.is_some()
+            || self.media.files.open
             || self.media.search.open
             || !self.draft.contains('@')
         {
@@ -234,8 +235,12 @@ impl BitWave {
                 picker.selected = Some(picker.selected.map_or(0, |i| (i + 1) % count));
             } else if input.consume_key(Modifiers::NONE, Key::ArrowUp) {
                 picker.selected = Some((picker.selected.unwrap_or(0) + count - 1) % count);
-            } else if picker.selected.is_some() && input.consume_key(Modifiers::NONE, Key::Enter) {
-                return picker.selected;
+            } else if !input.events.iter().any(|e| matches!(e, eframe::egui::Event::Ime(_) | eframe::egui::Event::Paste(_)))
+                && let Some(i) = input.events.iter().position(|event| matches!(event,
+                    eframe::egui::Event::Key { key: Key::Enter, pressed:true, repeat:false, modifiers, .. } if modifiers.is_none()))
+            {
+                input.events.remove(i);
+                return Some(picker.selected.unwrap_or(0));
             }
             None
         });
@@ -286,17 +291,13 @@ impl BitWave {
                 let area =
                     Rect::from_min_size(ui.min_rect().min, vec2(width, count as f32 * 33. + 38.));
                 ui.set_min_size(area.size());
-                panel(ui.painter(), area, 12, PANEL, BORDER);
+                panel(ui.painter(), area, 12, swatch().panel, swatch().border);
                 fit_text(
                     ui.painter(),
                     rect(area.left() + 14., area.top() + 5., width - 28., 24.),
-                    if picker.selected.is_some() {
-                        "Zmínky   ·   Enter doplní   ·   Esc zavře"
-                    } else {
-                        "Zmínky   ·   Vyber kliknutím nebo šipkami ↑ ↓"
-                    },
+                    "Zmínky   ·   Enter doplní   ·   Esc zavře",
                     12.,
-                    SUB,
+                    swatch().sub,
                 );
                 for i in start..start + count {
                     let name = &choices.names[i];
@@ -309,8 +310,8 @@ impl BitWave {
                     let response = ui
                         .interact(r, ui.id().with(i), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
-                    if response.hovered() || picker.selected == Some(i) {
-                        ui.painter().rect_filled(r, 7, SELECTED);
+                    if response.hovered() || picker.selected.unwrap_or(0) == i {
+                        ui.painter().rect_filled(r, radius(7), swatch().selected);
                     }
                     let label = if name == EVERYONE {
                         "@everyone  ·  Všichni v místnosti".into()
@@ -322,7 +323,11 @@ impl BitWave {
                         r.shrink2(vec2(8., 0.)),
                         &label,
                         15.,
-                        if name == EVERYONE { MINT } else { TEXT },
+                        if name == EVERYONE {
+                            swatch().accent
+                        } else {
+                            swatch().text
+                        },
                     );
                     if response.clicked() {
                         chosen = Some(i);
@@ -429,14 +434,23 @@ mod tests {
                         ui.memory_mut(|m| m.request_focus(id));
                     }
                     app.mention_keys(ui, id, ui.memory(|m| m.has_focus(id)));
-                    let response = field(
+                    let editor = app.preferences.chat.measure(
+                        ui,
+                        id,
+                        &app.draft,
+                        composer.width(),
+                        100.,
+                        false,
+                    );
+                    let (response, submit) = editor.show(
                         ui,
                         composer,
                         &mut app.draft,
                         "Napiš zprávu…",
-                        CHAT_LIMIT,
-                        false,
+                        true,
+                        spell::Input::room(&mut app.spellbook, app.tab_id, &app.room),
                     );
+                    assert!(!submit);
                     app.mention_picker(ui, composer, &response);
                     if !ui.input(|i| i.pointer.any_down()) {
                         assert!(response.has_focus());

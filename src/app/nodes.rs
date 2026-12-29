@@ -35,7 +35,7 @@ impl BitWave {
                 .nodes
                 .monitor
                 .get_or_insert_with(crate::net::autonet::Monitor::start);
-            ui.colored_label(MINT, monitor.summary());
+            ui.colored_label(swatch().accent, monitor.summary());
             ui.ctx().request_repaint_after(Duration::from_secs(2));
             if self.ticket.starts_with("oz5-") {
                 let peers = self.room.members.values().filter(|m| Some(m.id) != self.me);
@@ -74,7 +74,7 @@ impl BitWave {
                             }else if let Some(hop)=member.via.and_then(|id|self.room.members.get(&id)){
                                 format!("přes {}",hop.name)
                             }else{"přímo".to_string()};
-                            ui.colored_label(MINT,format!("Já → {via} → {}",member.name));
+                            ui.colored_label(swatch().accent,format!("Já → {via} → {}",member.name));
                             let remote=row.remote.map_or_else(||"—".into(),|n|format!("{:.2} Mb/s",n as f32/1000.));
                             ui.label(format!("{} ms · {:.1} % · odesílám {:.2} Mb/s · člen celkem {remote}",row.ms,row.loss,row.upload as f32/1000.));
                         }
@@ -93,13 +93,13 @@ impl BitWave {
             } else {
                 ui.label("Používám nastavení připojení podle pozvánky.");
             }
-            if std::env::var("OZVENA_STUN")
+            if crate::net::autonet::network_env("STUN")
                 .is_ok_and(|s| s.is_empty() || s.eq_ignore_ascii_case("off"))
             {
                 ui.label("STUN je vypnutý v nastavení prostředí.");
             }
-            if std::env::var_os("OZVENA_UDP_PORT").is_some()
-                || std::env::var_os("OZVENA_PUBLIC_ADDR").is_some()
+            if crate::net::autonet::network_env_os("UDP_PORT").is_some()
+                || crate::net::autonet::network_env_os("PUBLIC_ADDR").is_some()
             {
                 ui.label("Ruční nastavení UDP portu nebo veřejné adresy má přednost.");
             }
@@ -126,7 +126,7 @@ impl BitWave {
                 ui.label("Nastavení připojení můžeš změnit po opuštění všech místností.");
             }
             if self.nodes.discover() {
-                ui.colored_label(MINT, "Automatický výběr uzlů");
+                ui.colored_label(swatch().accent, "Automatický výběr uzlů");
                 hint(
                     ui,
                     "Bez UDP potřebuješ pozvánku s dostupným TCP uzlem nebo uložený kontakt. Uložené kontakty platí sedm dní.",
@@ -136,7 +136,10 @@ impl BitWave {
                     if count == 0 {
                         ui.label("Pro členy bez UDP zkopíruj pozvánku až po připojení k uzlu.");
                     } else {
-                        ui.colored_label(MINT, format!("Veřejné TCP uzly v pozvánce · {count}"));
+                        ui.colored_label(
+                            swatch().accent,
+                            format!("Veřejné TCP uzly v pozvánce · {count}"),
+                        );
                     }
                 }
             }
@@ -145,7 +148,7 @@ impl BitWave {
                 if !crate::net::volunteer::valid_target(&self.nodes.tcp) {
                     ui.colored_label(ROSE, "Zkontroluj adresy a porty TCP uzlů.");
                 } else if self.nodes.enabled {
-                    ui.colored_label(MINT, "Používáš pouze vlastní uzly");
+                    ui.colored_label(swatch().accent, "Používáš pouze vlastní uzly");
                 } else {
                     hint(ui, "Pro použití zadaných uzlů povol záložní spojení.");
                 }
@@ -167,7 +170,7 @@ impl BitWave {
             ui.label("Vstupní uzly DHT · až 8 adres IPv4:port oddělených čárkou. Prázdné pole ponechá veřejné výchozí uzly.");
             if ui.add_enabled(enabled,TextEdit::singleline(&mut opts.bootstrap).desired_width(500.).char_limit(200)).changed(){self.find.browser=None;}
             if autonet::bootstrap(&opts.bootstrap).is_err(){ui.colored_label(ROSE,"Neplatné kontakty. DHT nebude k dispozici.");}
-            ui.label("Proměnné OZVENA_STUN a OZVENA_DHT_BOOTSTRAP mají u klienta přednost. Změny platí po zavření nastavení pro nové připojení.");
+            ui.label("Nastavení STUN a vstupních uzlů DHT v proměnných prostředí má přednost. Změny platí po zavření nastavení pro nové připojení.");
             ui.add_enabled(enabled,Checkbox::new(&mut opts.mapping,"Povolit dočasné mapování UDP portu přes PCP / NAT-PMP"));
             ui.label("Router může zpřístupnit UDP port místnosti z internetu. Týká se jen přímého spojení, pravidla firewallu se nemění.");
         });
@@ -185,7 +188,7 @@ impl BitWave {
         });
             let running = self.nodes.service.as_ref().is_some_and(Service::active);
             if running {
-                ui.colored_label(MINT, "Tvůj TCP uzel je spuštěný");
+                ui.colored_label(swatch().accent, "Tvůj TCP uzel je spuštěný");
             }
             ui.collapsing("Provoz vlastního TCP uzlu",|ui|{
         ui.label("Uzel musí být dostupný na TCP 42541. Pro soukromé použití předej adresu členům. Zveřejnění v DHT nabídne uzel ostatním i pro skupinové spojení.");

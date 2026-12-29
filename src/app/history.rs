@@ -21,6 +21,7 @@ pub(super) struct Window {
     visible: Option<(Hash, f32)>,
     previous: f32,
     width: f32,
+    height: f32,
     error: String,
     latest: bool,
 }
@@ -114,17 +115,25 @@ fn divider(ui: &mut Ui, width: f32, unread: bool, label: impl FnOnce() -> String
         return;
     }
     let p = ui.painter();
-    let color = if unread { MINT } else { SUB };
-    let label = p.layout_no_wrap(label(), FontId::proportional(13.), color);
+    let color = if unread {
+        swatch().accent
+    } else {
+        swatch().sub
+    };
+    let label = p.layout_no_wrap(
+        label(),
+        FontId::proportional(if swatch().fluent { 14. } else { 13. }),
+        color,
+    );
     let half = label.size().x * 0.5 + 14.;
     let c = r.center();
     if half < width * 0.5 {
         let stroke = Stroke::new(
             1_f32,
             if unread {
-                MINT.gamma_multiply(0.6)
+                swatch().accent.gamma_multiply(0.6)
             } else {
-                BORDER
+                swatch().border
             },
         );
         p.hline(r.left()..=c.x - half, c.y, stroke);
@@ -166,7 +175,7 @@ pub(super) fn show(
     // Reflow can move the first visible message by many rows when the roster
     // opens. Preserve its position unless we are following the latest message.
     if me.is_some()
-        && window.width != width
+        && (window.width != width || (swatch().fluent && window.height != max))
         && !media.at_end
         && !jump
         && media.seek.is_none()
@@ -175,6 +184,7 @@ pub(super) fn show(
         window.anchor = window.anchor.or(window.visible);
     }
     window.width = width;
+    window.height = max;
     let anchor = window.anchor.take();
     let latest = std::mem::take(&mut window.latest);
     let mut jump = jump || latest;
@@ -200,6 +210,19 @@ pub(super) fn show(
         ui.painter(),
         area.with_max_y(area.top() + max.min(area.height())),
     );
+    if !media.hide_art
+        && let Some(crate::net::custom::Value::Wall(art)) =
+            media.board.get(crate::net::custom::Slot::Wall)
+    {
+        media.art.draw(
+            ui,
+            area.with_max_y(area.top() + max.min(area.height())),
+            art,
+            true,
+            media.moving,
+            68,
+        );
+    }
     let mut scroll = ScrollArea::vertical()
         .id_salt(if me.is_some() { "chat" } else { "saved-chat" })
         .max_height(max)
@@ -252,12 +275,20 @@ pub(super) fn show(
                     previous = None;
                 }
                 let grouped = previous.is_some_and(|prev| l.continues(prev));
-                ui.add_space(match (media.look.compact, grouped) {
-                    (true, true) => 1.,
-                    (true, false) => 5.,
-                    (false, true) => 4.,
-                    (false, false) => 12.,
-                });
+                ui.add_space(
+                    swatch().density
+                        * match (
+                            media.look.compact || swatch().chat_style == ChatStyle::Compact,
+                            grouped,
+                        ) {
+                            (true, true) => 1.,
+                            (true, false) => 5.,
+                            (false, false) if swatch().fluent && previous.is_none() => 4.,
+                            (false, false) if swatch().fluent => 16.,
+                            (false, true) => 4.,
+                            (false, false) => 12.,
+                        },
+                );
                 let y = ui.cursor().min.y;
                 l.draw(ui, w, me, media, lines, grouped);
                 previous = Some(l);
@@ -269,6 +300,9 @@ pub(super) fn show(
                     // Prepending a page can turn the first row into a continuation.
                     // Anchor the message content, which stays even when its header disappears.
                     let pos = y + Line::content_top(grouped) - ui.clip_rect().top();
+                    if reading::preserve(ui) {
+                        window.anchor = Some((id, pos.max(0.)));
+                    }
                     let stationary = window
                         .visible
                         .is_some_and(|(key, old)| key == id && (pos - old).abs() < 1.);
@@ -325,6 +359,38 @@ pub(super) fn show(
             request = last.map(Dir::Newer);
         }
     }
+    if !window.newer && distance > 70. && !locating && idle && !jump {
+        let r = scroll.inner_rect;
+        let hit = ui
+            .interact(
+                rect(r.right() - 39., r.bottom() - 42., 34., 34.),
+                scroll.id.with("down"),
+                Sense::click(),
+            )
+            .on_hover_text("K nejnovějším zprávám")
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let at = hit.rect.center();
+        ui.painter().circle_filled(
+            at,
+            17.,
+            if hit.hovered() {
+                swatch().selected
+            } else {
+                swatch().action
+            },
+        );
+        ui.painter().add(Shape::line(
+            vec![at + vec2(-6., -2.), at + vec2(0., 4.), at + vec2(6., -2.)],
+            Stroke::new(1.7_f32, swatch().accent),
+        ));
+        hit.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "K nejnovějším zprávám")
+        });
+        if hit.clicked() {
+            window.latest = true;
+            ui.ctx().request_repaint();
+        }
+    }
     if window.newer
         && !locating
         && idle
@@ -339,8 +405,8 @@ pub(super) fn show(
                 ),
                 "K nejnovějším",
                 None,
-                FIELD,
-                MINT,
+                swatch().field,
+                swatch().accent,
             ))
     {
         request = Some(Dir::Latest);
@@ -462,9 +528,141 @@ mod tests {
     }
 
     #[test]
+    fn fluent_threads_keep_each_author_text_and_clock_on_the_same_side() {
+        check_fluent_thread(276., false);
+        check_fluent_thread(520., false);
+        check_fluent_thread(520., true);
+        check_fluent_thread(880., true);
+    }
+
+    fn check_fluent_thread(width: f32, paragraph: bool) {
+        crate::design::activate(Appearance {
+            scheme: Scheme::Fluent,
+            ..Default::default()
+        });
+        let ctx = Context::default();
+        let mut panel = media::Panel::default();
+        let mut lines = VecDeque::new();
+        for (i, mut post) in page(1, Dir::Latest).posts.into_iter().take(2).enumerate() {
+            post.name = if i == 0 { "Tomáš" } else { "Klára" }.into();
+            post.mine = i == 0;
+            if post.mine && paragraph {
+                post.body = "Takto se zobrazuje víceřádková zpráva napravo. Její jednotlivé řádky musí pořád začínat u stejného levého okraje.".into();
+            }
+            post.historical = false;
+            post.details.editable = true;
+            lines.push_back(Line::from(post));
+        }
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(rect(0., 0., width, 380.)),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    for line in &lines {
+                        line.draw(ui, width, Some(1), &mut panel, &lines, false);
+                    }
+                });
+            },
+        );
+        crate::design::activate(Appearance {
+            scheme: Scheme::Emerald,
+            ..Default::default()
+        });
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let Shape::Text(t) = &s.shape {
+                    Some((t.galley.text(), Rect::from_min_size(t.pos, t.galley.size())))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        for (i, name) in ["Tomáš", "Klára"].into_iter().enumerate() {
+            let (_, r) = labels
+                .iter()
+                .find(|(t, _)| *t == name)
+                .expect("author header");
+            let mine = i == 0;
+            let edge = |bounds: &Rect| {
+                if !mine {
+                    bounds.left()
+                } else {
+                    width - bounds.right()
+                }
+            };
+            let (_, body) = labels
+                .iter()
+                .find(|(t, _)| *t == lines[i].body)
+                .expect("message body");
+            if !mine {
+                assert!((r.left() - body.left()).abs() < 1.);
+            } else {
+                let (_, time) = labels
+                    .iter()
+                    .find(|(t, _)| *t == lines[i].time)
+                    .expect("outgoing time");
+                assert!(time.center().y > r.bottom());
+                assert!(time.right() <= r.right() - 19.);
+                if paragraph {
+                    assert!(time.top() >= body.bottom() - 1.);
+                } else {
+                    assert!(time.left() > body.right());
+                }
+            }
+            if !mine || paragraph {
+                assert!((edge(body) - 64.).abs() < 1.);
+            }
+            if width < 725. && mine && paragraph {
+                // The compact rail and its 6 pt bridge remain outside the wrapped paragraph.
+                assert!(body.width() > width * 0.66 && body.width() <= width - 147.);
+            } else {
+                assert!(body.width() <= width * 0.72 + 1.);
+            }
+            if mine && paragraph {
+                let text = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == lines[i].body => Some(&t.galley),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(text.rows.len() > 1);
+                assert!(text.rows.iter().all(|row| row.pos.x.abs() < 1.));
+            }
+            if !mine {
+                assert!(labels.iter().any(|(t, time)| {
+                    let gap = time.left() - r.right();
+                    *t == lines[i].time
+                        && (time.center().y - r.center().y).abs() < 6.
+                        && (7.0..15.).contains(&gap)
+                }));
+            }
+        }
+    }
+
+    #[test]
     fn hover_actions_target_the_individual_grouped_message() {
+        check_grouped_actions(Scheme::Emerald);
+    }
+
+    #[test]
+    fn fluent_actions_work_on_both_sides_of_the_chat() {
+        check_grouped_actions(Scheme::Fluent);
+    }
+
+    fn check_grouped_actions(scheme: Scheme) {
         use message_actions::Menu;
-        // A quotation at this width fills the bubble, leaving the toolbar at x=0.
+        let previous = Appearance {
+            scheme: Scheme::Emerald,
+            ..Default::default()
+        };
+        crate::design::activate(Appearance { scheme, ..previous });
+        // Exercise grouped rows with a quote and a stable scroll height.
         let ctx = Context::default();
         let mut panel = media::Panel::default();
         let mut lines = VecDeque::new();
@@ -487,13 +685,13 @@ mod tests {
             }
             let _ = ctx.run(
                 RawInput {
-                    screen_rect: Some(rect(0., 0., 520., 380.)),
+                    screen_rect: Some(rect(0., 0., 640., 380.)),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
                     CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        lines[1].draw(ui, 520., me, panel, lines, true);
+                        lines[1].draw(ui, 640., me, panel, lines, true);
                         let h = ui.cursor().min.y;
                         assert_eq!(*height.get_or_insert(h), h);
                     });
@@ -501,7 +699,7 @@ mod tests {
             );
         };
         let mut click = |panel: &mut media::Panel, lines: &VecDeque<Line>, me, x, button| {
-            for x in [220., 130., x] {
+            for x in [320., x] {
                 frame(panel, lines, me, pos2(x, 22.), None);
             }
             for pressed in [true, false] {
@@ -510,35 +708,27 @@ mod tests {
         };
         let id = [2; 32];
         let primary = PointerButton::Primary;
-        click(&mut panel, &lines, Some(1), 18., primary);
+        // The 310 pt quote determines the actual tile, even in a grouped row.
+        let incoming = 64. + 310. + 9. + 6.;
+        let own = 640. - incoming - 132.;
+        click(&mut panel, &lines, Some(1), own + 18., primary);
         assert!(matches!(panel.menu.take(),Some(Menu::React(h)) if h==id));
-        click(&mut panel, &lines, Some(1), 48., primary);
+        click(&mut panel, &lines, Some(1), own + 50., primary);
         assert_eq!(panel.reply.take(), Some(id));
         assert!(panel.focus);
-        click(&mut panel, &lines, Some(1), 78., primary);
-        assert_eq!(
-            panel.reaction.take(),
-            Some((id, crate::net::archive::PIN.into()))
-        );
-        click(&mut panel, &lines, Some(1), 108., primary);
-        assert!(
-            matches!(panel.menu.take(),Some(Menu::Edit(h,text)) if h==id && text==lines[1].body)
-        );
-        click(&mut panel, &lines, Some(1), 138., primary);
-        assert!(matches!(panel.menu.take(),Some(Menu::Delete(h)) if h==id));
-        click(&mut panel, &lines, Some(1), 200., PointerButton::Secondary);
+        click(&mut panel, &lines, Some(1), own + 82., primary);
+        assert!(matches!(panel.menu.take(),Some(Menu::Edit(h,text)) if h==id&&text==lines[1].body));
+        click(&mut panel, &lines, Some(1), 360., PointerButton::Secondary);
         assert!(matches!(panel.menu.take(),Some(Menu::Choose(h)) if h==id));
-        click(&mut panel, &lines, None, 200., PointerButton::Secondary);
+        click(&mut panel, &lines, None, 360., PointerButton::Secondary);
         assert!(panel.menu.is_none());
         lines[1].meta.as_mut().unwrap().mine = false;
-        click(&mut panel, &lines, Some(1), 446., primary);
+        click(&mut panel, &lines, Some(1), incoming + 18., primary);
         assert!(matches!(panel.menu.take(),Some(Menu::React(h)) if h==id));
-        click(&mut panel, &lines, Some(1), 506., primary);
-        assert_eq!(
-            panel.reaction.take(),
-            Some((id, crate::net::archive::PIN.into()))
-        );
+        click(&mut panel, &lines, Some(1), incoming + 50., primary);
+        assert_eq!(panel.reply.take(), Some(id));
         assert!(panel.menu.is_none());
+        crate::design::activate(previous);
     }
 
     #[test]

@@ -7,9 +7,16 @@ use std::{ffi::c_void, ptr, sync::OnceLock};
 use wgpu::hal::api::Dx12;
 use windows58::{Win32::Graphics::Direct3D12::ID3D12Resource, core::Interface};
 
+pub mod benchmark;
+
 type Handle = *mut c_void;
 struct Api {
     bind: unsafe extern "C" fn(Handle, Handle) -> i32,
+    rebind: unsafe extern "C" fn(Handle, Handle) -> i32,
+    unbind: unsafe extern "C" fn() -> i32,
+    health: unsafe extern "C" fn() -> i32,
+    stats: unsafe extern "C" fn(*mut u64),
+    request_hdr: unsafe extern "C" fn(Handle, u32),
     reconfigure: unsafe extern "C" fn(Handle, u32) -> i32,
     encoder: unsafe extern "C" fn(u32, u32, u32, u32, u32) -> Handle,
     decoder: unsafe extern "C" fn() -> Handle,
@@ -21,6 +28,8 @@ struct Api {
     output: unsafe extern "C" fn(Handle, *mut Handle, *mut Handle) -> i32,
     arm: unsafe extern "C" fn(Handle, i32, extern "C" fn(Handle), Handle) -> i32,
     metrics: unsafe extern "C" fn(*mut u64),
+    memory: unsafe extern "C" fn(*mut u64),
+    pressure: unsafe extern "C" fn() -> u32,
     #[cfg(test)]
     retain: unsafe extern "C" fn(Handle) -> Handle,
     rates: unsafe extern "C" fn(u32, u32, u32, u32) -> u32,
@@ -50,7 +59,11 @@ fn api() -> Option<&'static Api> {
         } else {
             root
         };
-        let path = root.join("media").join("ozmedia.dll");
+        let media = root.join("media");
+        let mut path = media.join("BitWave.Media.dll");
+        if !path.try_exists().ok()? {
+            path = media.join("ozmedia.dll");
+        }
         // SAFETY: the installed bridge is built from media/dx12.cpp. Resolve only
         // from its absolute location and System32, never the current directory.
         unsafe {
@@ -62,6 +75,11 @@ fn api() -> Option<&'static Api> {
                 .ok()?;
             Some(Api {
                 bind: *lib.get(b"oz_set_device").ok()?,
+                rebind: *lib.get(b"oz_rebind71").ok()?,
+                unbind: *lib.get(b"oz_unbind71").ok()?,
+                health: *lib.get(b"oz_health71").ok()?,
+                stats: *lib.get(b"oz_stats71").ok()?,
+                request_hdr: *lib.get(b"oz_hdr71").ok()?,
                 reconfigure: *lib.get(b"oz_reconfigure").ok()?,
                 encoder: *lib.get(b"oz_encoder17").ok()?,
                 decoder: *lib.get(b"oz_decoder").ok()?,
@@ -73,6 +91,8 @@ fn api() -> Option<&'static Api> {
                 output: *lib.get(b"oz_output19").ok()?,
                 arm: *lib.get(b"oz_arm19").ok()?,
                 metrics: *lib.get(b"oz_metrics19").ok()?,
+                memory: *lib.get(b"oz_memory70").ok()?,
+                pressure: *lib.get(b"oz_pressure70").ok()?,
                 #[cfg(test)]
                 retain: *lib.get(b"oz_retain19").ok()?,
                 rates: *lib.get(b"oz_rates18").ok()?,
@@ -102,16 +122,48 @@ pub fn rates(w: u32, h: u32, color: Color, encode: bool) -> u8 {
 pub fn hdr_active() -> bool {
     api().is_some_and(|a| unsafe { (a.hdr_active)() != 0 })
 }
+pub fn bridge_loaded() -> bool {
+    api().is_some()
+}
+static SUPPORTED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
 pub fn available() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| Codec::decoder().is_some())
+    if device_lost() {
+        return false;
+    }
+    *SUPPORTED
+        .lock()
+        .unwrap()
+        .get_or_insert_with(|| Codec::decoder().is_some())
 }
 
-static RENDER: OnceLock<RenderState> = OnceLock::new();
-pub fn bind(render: &RenderState) -> Result<()> {
+static RENDER: std::sync::Mutex<Option<RenderState>> = std::sync::Mutex::new(None);
+fn render_state() -> Option<RenderState> {
+    RENDER.lock().unwrap().clone()
+}
+
+// Called only after the old native window has been torn down and all video
+// producers stopped. Leave the old owner intact while native users drain.
+pub fn unbind() -> Result<()> {
+    let Some(api) = api() else { return Ok(()) };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while unsafe { (api.unbind)() } != 1 {
+        ensure!(
+            std::time::Instant::now() < deadline,
+            "Staré zařízení GPU stále používá video."
+        );
+        thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let old = RENDER.lock().unwrap().take();
+    drop(old);
+    *SUPPORTED.lock().unwrap() = None;
+    Ok(())
+}
+pub fn bind(render: &RenderState, recovering: bool) -> Result<()> {
     let api = api().ok_or_else(|| anyhow::anyhow!("Chybí modul videa DirectX 12."))?;
-    // SAFETY: RENDER retains the device and queue for the lifetime of the
-    // process. Native media objects take their own references while active.
+    // SAFETY: RENDER owns the native device and queue until oz_unbind71
+    // confirms there are no remaining media clients.
+    let mut slot = RENDER.lock().unwrap();
+    ensure!(slot.is_none());
     unsafe {
         let d = render
             .device
@@ -119,12 +171,17 @@ pub fn bind(render: &RenderState) -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("Vyžadováno DirectX 12"))?;
         let luid = d.raw_device().GetAdapterLuid();
         windows_capture::d3d11::set_capture_adapter(luid.LowPart, luid.HighPart);
-        ensure!((api.bind)(d.raw_device().as_raw(), d.raw_queue().as_raw()) == 1);
+        let attach = if recovering { api.rebind } else { api.bind };
+        ensure!(
+            attach(d.raw_device().as_raw(), d.raw_queue().as_raw()) == 1,
+            "Nelze připojit video ke grafickému zařízení."
+        );
     }
-    ensure!(RENDER.set(render.clone()).is_ok());
+    *slot = Some(render.clone());
     Ok(())
 }
 pub struct Surface {
+    pub received: Option<std::time::Instant>,
     pub color: Color,
     hdr: Option<ID3D12Resource>,
     raw: ID3D12Resource,
@@ -137,6 +194,7 @@ impl Surface {
         Self {
             color: Color::Sdr8,
             hdr: None,
+            received: None,
             raw: unsafe { ID3D12Resource::from_raw(ptr) },
             size: [w as usize, h as usize],
             source_size,
@@ -199,6 +257,9 @@ impl Texture {
         }
     }
 
+    pub fn has_hdr(&self) -> bool {
+        self.hdr.is_some()
+    }
     pub fn id(&self) -> egui::TextureId {
         self.id
     }
@@ -206,7 +267,7 @@ impl Texture {
         self.size
     }
     pub fn show(target: &mut Option<Self>, image: &Surface) {
-        let Some(render) = RENDER.get() else { return };
+        let Some(render) = render_state() else { return };
         // A decoder slot may be reused even when the last UI update is
         // several frames old. Resource identity alone cannot detect a repaint.
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -275,14 +336,39 @@ impl Drop for Texture {
         if self._texture.is_none() {
             return;
         }
-        RENDER
-            .get()
-            .unwrap()
-            .renderer
-            .write()
-            .free_texture(&self.id);
+        if let Some(render) = render_state() {
+            render.renderer.write().free_texture(&self.id);
+        }
     }
 }
+pub fn adapter_name() -> Option<String> {
+    render_state().map(|r| r.adapter.get_info().name)
+}
+
+pub fn memory() -> [u64; 8] {
+    let mut values = [0; 8];
+    if let Some(api) = api() {
+        // SAFETY: oz_memory70 writes exactly eight UINT64 values, synchronously.
+        unsafe { (api.memory)(values.as_mut_ptr()) };
+    }
+    values
+}
+
+pub fn stats() -> [u64; 8] {
+    let mut values = [0; 8];
+    if let Some(api) = api() {
+        // SAFETY: oz_stats71 writes eight UINT64 values synchronously.
+        unsafe { (api.stats)(values.as_mut_ptr()) };
+    }
+    values
+}
+pub fn device_lost() -> bool {
+    api().is_some_and(|api| unsafe { (api.health)() != 0 })
+}
+pub fn memory_pressure() -> bool {
+    api().is_some_and(|api| unsafe { (api.pressure)() != 0 })
+}
+
 pub fn timings() -> [u64; 9] {
     let mut values = [0; 9];
     if let Some(api) = api() {
@@ -356,6 +442,14 @@ impl Codec {
             handle,
             size: (0, 0),
         })
+    }
+    pub fn request_hdr(&mut self, enabled: bool) {
+        debug_assert_eq!(self.size.0, 0);
+        if self.size.0 == 0 {
+            unsafe {
+                (self.api.request_hdr)(self.handle, u32::from(enabled));
+            }
+        }
     }
     pub fn arm(&self) -> Result<()> {
         if self.alarm.armed.swap(true, Ordering::AcqRel) {
@@ -433,7 +527,9 @@ impl Codec {
         let mut surface = unsafe { Surface::take(gpu, w, h, (w, h)) };
         surface.color = color;
         surface.hdr = (!hdr.is_null()).then(|| unsafe { ID3D12Resource::from_raw(hdr) });
-        ensure!(surface.hdr.is_some() == (color == Color::Hdr10));
+        // An HDR input can be tone mapped directly to SDR. Queued frames
+        // retain the display mode that was requested at submit time.
+        ensure!(surface.hdr.is_none() || color == Color::Hdr10);
         Ok(Some(surface))
     }
 }
@@ -572,4 +668,54 @@ pub fn noise(color: Color) -> Pixels {
         height: 2160,
         color,
     }
+}
+
+#[test]
+#[ignore = "4K HDR lazy output, compositor mode changes and GPU event reuse"]
+fn hardware_av1_hdr_demand() -> Result<()> {
+    use crate::video::{Compressor, Quality};
+    use std::time::{Duration, Instant};
+    let color = Color::Hdr10;
+    let input = sample_color(3840, 2160, color);
+    let mut enc = Compressor::new(Quality {
+        height: 2160,
+        kbps: 45_000,
+        color,
+        ..Default::default()
+    })?;
+    let mut dec = Codec::decoder().unwrap();
+    let before = stats();
+    let started = Instant::now();
+    for frame in 0..96 {
+        let active = (16..32).contains(&frame) || (64..72).contains(&frame);
+        dec.request_hdr(active);
+        let packet = enc.encode(&input, frame == 0)?;
+        ensure!(dec.input(&packet[9..], packet[4] & 1 != 0, [3840, 2160], color)?);
+        let result = loop {
+            if let Some(image) = dec.output([3840, 2160], color)? {
+                break image;
+            }
+            ensure!(started.elapsed() < Duration::from_secs(12));
+            dec.arm()?;
+            thread::park_timeout(Duration::from_millis(20));
+        };
+        assert_eq!(result.hdr.is_some(), active);
+        assert_eq!(result.color, color);
+        if frame == 15 || frame == 63 || frame == 95 {
+            assert_eq!(stats()[0], before[0]);
+        }
+    }
+    let end = stats();
+    println!(
+        "96 HDR frames, {} SDR-only, {} created, {} released, {} new events, {} reused",
+        end[3] - before[3],
+        end[1] - before[1],
+        end[2] - before[2],
+        end[4] - before[4],
+        end[5] - before[5]
+    );
+    assert_eq!(end[3] - before[3], 72);
+    assert!(end[1] > before[1] && end[2] > before[2]);
+    assert!(end[5] > before[5]);
+    Ok(())
 }

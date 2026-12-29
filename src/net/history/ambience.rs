@@ -2,6 +2,8 @@
 use super::*;
 use crate::audio::Soundscape;
 use archive::Hash;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::sync::Arc;
 
 const FORMAT: &[u8] = b"BitWave/ambience/1\0";
 
@@ -104,6 +106,9 @@ impl Notices {
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Personal {
+    pub viewer_width: Option<u16>,
+    pub ignore_style: bool,
+    pub quiet_pack: bool,
     pub theme: Option<Theme>,
     pub pattern: Option<Pattern>,
     pub opacity: Option<u8>,
@@ -144,9 +149,48 @@ impl Personal {
             .all(|n| n <= 100)
     }
 }
-type StoredPreferences = (Vec<(Hash, Choice)>, Vec<(Hash, Personal)>);
+// Keep the v2 JSON object layout intact. Older files lack the optional
+// image. Personal remains a small Copy value for the audio and rendering paths.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct StoredRoom {
+    #[serde(flatten)]
+    personal: Personal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<RoomImage>,
+}
+
+#[derive(Clone)]
+struct RoomImage(Arc<[u8]>);
+
+impl Serialize for RoomImage {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(&self.0))
+    }
+}
+impl<'de> Deserialize<'de> for RoomImage {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        let encoded = String::deserialize(deserializer)?;
+        let len = crate::picture::AVATAR_BYTES;
+        if encoded.len() != len.div_ceil(3) * 4 {
+            return Err(D::Error::custom("Neplatná velikost ikony místnosti."));
+        }
+        let bytes = STANDARD.decode(encoded).map_err(D::Error::custom)?;
+        if bytes.len() != len {
+            return Err(D::Error::custom("Neplatný obrázek místnosti."));
+        }
+        Ok(Self(bytes.into()))
+    }
+}
+
+type StoredPreferences = (Vec<(Hash, Choice)>, Vec<(Hash, StoredRoom)>);
 type Choices = BTreeMap<Hash, Choice>;
-type Overrides = BTreeMap<Hash, Personal>;
+type Overrides = BTreeMap<Hash, StoredRoom>;
 #[derive(Default)]
 pub struct Ambiences {
     rooms: Choices,
@@ -183,7 +227,7 @@ impl Ambiences {
             let (choices, personal): StoredPreferences = serde_json::from_slice(data)?;
             ensure!(
                 choices.iter().all(|(_, c)| c.volume <= 100)
-                    && personal.iter().all(|(_, p)| p.valid())
+                    && personal.iter().all(|(_, p)| p.personal.valid())
             );
             return Ok((
                 choices.into_iter().collect(),
@@ -198,9 +242,25 @@ impl Ambiences {
         Ok((rooms, Overrides::new()))
     }
     pub fn personal(&self, room: Hash) -> Personal {
-        self.personal.get(&room).copied().unwrap_or_default()
+        self.personal
+            .get(&room)
+            .map(|p| p.personal)
+            .unwrap_or_default()
     }
-    pub fn save_personal(&mut self, room: Hash, prefs: Personal, choice: Choice) -> Result<()> {
+    pub fn room_image(&self, room: Hash) -> Option<&Arc<[u8]>> {
+        self.personal
+            .get(&room)?
+            .image
+            .as_ref()
+            .map(|image| &image.0)
+    }
+    pub fn save_personal(
+        &mut self,
+        room: Hash,
+        prefs: Personal,
+        choice: Choice,
+        image_change: Option<&[u8]>,
+    ) -> Result<()> {
         ensure!(
             prefs.valid() && choice.volume <= 100,
             "Neplatné nastavení místnosti."
@@ -208,10 +268,27 @@ impl Ambiences {
         ensure!(self.path.is_some(), "Úložiště nastavení není dostupné.");
         let mut next = self.personal.clone();
         let mut choices = self.rooms.clone();
-        if prefs == Personal::default() {
+        let image = match image_change {
+            None => self.room_image(room).cloned().map(RoomImage),
+            Some([]) => None,
+            Some(pixels) => {
+                ensure!(
+                    pixels.len() == crate::picture::AVATAR_BYTES,
+                    "Neplatný obrázek místnosti."
+                );
+                Some(RoomImage(Arc::from(pixels)))
+            }
+        };
+        if prefs == Personal::default() && image.is_none() {
             next.remove(&room);
         } else {
-            next.insert(room, prefs);
+            next.insert(
+                room,
+                StoredRoom {
+                    personal: prefs,
+                    image,
+                },
+            );
         }
         if choice.mode == Mode::Inherit {
             choices.remove(&room);
@@ -236,7 +313,10 @@ impl Ambiences {
             ),
         )?;
         let data = protect(&plain, true)?;
-        ensure!(data.len() <= MAX_INDEX);
+        ensure!(
+            data.len() <= MAX_INDEX,
+            "Soubor nastavení místností je plný. Zkus odebrat obrázek jiné místnosti."
+        );
         durable::atomic(path, &data)
     }
     pub fn get(&self, room: Hash) -> Option<Choice> {
@@ -332,6 +412,7 @@ mod tests {
         let mut h = History::open(path.clone());
         assert_eq!(h.ambiences.get(key), Some(choice));
         let p = Personal {
+            viewer_width: Some(386),
             theme: Some(Theme::Ocean),
             fps: Some(30),
             audio: crate::audio::RoomAudio {
@@ -340,7 +421,7 @@ mod tests {
             },
             ..Default::default()
         };
-        h.ambiences.save_personal(key, p, choice)?;
+        h.ambiences.save_personal(key, p, choice, None)?;
         let bytes = std::fs::read(&file)?;
         assert!(!bytes.windows(5).any(|s| s == b"Ocean"));
         assert!(
@@ -351,7 +432,8 @@ mod tests {
                         height: Some(1081),
                         ..p
                     },
-                    choice
+                    choice,
+                    None
                 )
                 .is_err()
         );
@@ -367,6 +449,61 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn room_image_survives_legacy_preferences_rename_and_removal() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("rooms.dpapi");
+        let file = path.with_extension("ambience");
+        let code = Ticket(rand::random(), Route::Dht).code()?;
+        let room = identity::room_id(&code).unwrap();
+        let other = [9; 32];
+        let choice = Choice::default();
+        let prefs = Personal {
+            theme: Some(Theme::Graphite),
+            ..Default::default()
+        };
+        let mut legacy = PERSONAL.to_vec();
+        serde_json::to_writer(
+            &mut legacy,
+            &(Vec::<(Hash, Choice)>::new(), vec![(room, prefs)]),
+        )?;
+        std::fs::write(&file, protect(&legacy, true)?)?;
+        let mut h = History::open(path.clone());
+        h.remember(code.clone(), Some("První název".into()), None);
+        assert_eq!(h.ambiences.personal(room), prefs);
+        assert!(h.ambiences.room_image(room).is_none());
+        let image = vec![32; crate::picture::AVATAR_BYTES];
+        h.ambiences
+            .save_personal(room, prefs, choice, Some(&image))?;
+        let before = std::fs::read(&file)?;
+        let encoded = STANDARD.encode(&image);
+        assert!(!before.windows(20).any(|s| s == &encoded.as_bytes()[..20]));
+        assert!(
+            h.ambiences
+                .save_personal(room, prefs, choice, Some(&image[..100]))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&file)?, before);
+        h.remember(code.clone(), Some("Přejmenováno".into()), None);
+        h.ambiences
+            .save_personal(room, Personal::default(), choice, None)?;
+        let mut h = History::open(path.clone());
+        assert_eq!(
+            h.ambiences.room_image(room).map(|i| i.as_ref()),
+            Some(image.as_slice())
+        );
+        assert!(h.ambiences.room_image(other).is_none());
+        h.ambiences.save_personal(room, prefs, choice, Some(&[]))?;
+        let mut h = History::open(path.clone());
+        assert!(h.ambiences.room_image(room).is_none());
+        assert_eq!(h.ambiences.personal(room), prefs);
+        h.ambiences
+            .save_personal(room, prefs, choice, Some(&image))?;
+        h.forget(nearby::room_tag(&code).unwrap());
+        assert!(History::open(path).ambiences.room_image(room).is_none());
+        Ok(())
+    }
+
     #[test]
     fn malformed_settings_leave_invitations_and_original_file_intact() -> Result<()> {
         let d = tempfile::tempdir()?;

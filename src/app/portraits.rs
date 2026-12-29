@@ -7,24 +7,45 @@ use std::{
     sync::{Arc, mpsc},
 };
 
-fn texture(ctx: &Context, bytes: &[u8]) -> Option<TextureHandle> {
+pub(super) fn texture(ctx: &Context, bytes: &[u8]) -> Option<TextureHandle> {
     let rgba = picture::avatar_rgba(bytes)?;
     let image = ColorImage::from_rgba_unmultiplied([picture::AVATAR_SIDE; 2], &rgba);
     Some(ctx.load_texture("profil", image, TextureOptions::LINEAR))
 }
-fn paint(ui: &Ui, at: Pos2, size: f32, handle: &TextureHandle) {
-    ui.painter().image(
-        handle.id(),
-        Rect::from_center_size(at, vec2(size, size)),
-        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-        Color32::WHITE,
-    );
+pub(super) fn paint(ui: &Ui, at: Pos2, size: f32, handle: &TextureHandle) {
+    let area = Rect::from_center_size(at, Vec2::splat(size));
+    if crate::design::swatch().fluent {
+        // Keep the square crop inside the disc of signed RGB samples.
+        let uv = Rect::from_min_max(pos2(0.16, 0.16), pos2(0.84, 0.84));
+        ui.painter()
+            .add(epaint::RectShape::filled(area, 3, Color32::WHITE).with_texture(handle.id(), uv));
+    } else {
+        ui.painter().image(
+            handle.id(),
+            area,
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Cache(VecDeque<(Arc<Avatar>, TextureHandle)>);
 impl Cache {
     pub fn draw(&mut self, ui: &Ui, at: Pos2, size: f32, record: Option<&Arc<Avatar>>) -> bool {
+        self.image(ui, at, size, record, false)
+    }
+    pub fn round(&mut self, ui: &Ui, at: Pos2, size: f32, record: Option<&Arc<Avatar>>) -> bool {
+        self.image(ui, at, size, record, true)
+    }
+    fn image(
+        &mut self,
+        ui: &Ui,
+        at: Pos2,
+        size: f32,
+        record: Option<&Arc<Avatar>>,
+        round: bool,
+    ) -> bool {
         let Some(record) = record.filter(|r| !r.pixels().is_empty()) else {
             return false;
         };
@@ -42,7 +63,16 @@ impl Cache {
             self.0.push_front((record.clone(), handle));
             self.0.truncate(32);
         }
-        paint(ui, at, size, &self.0[0].1);
+        if round {
+            ui.painter().image(
+                self.0[0].1.id(),
+                Rect::from_center_size(at, Vec2::splat(size)),
+                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                Color32::WHITE,
+            );
+        } else {
+            paint(ui, at, size, &self.0[0].1);
+        }
         true
     }
 }
@@ -77,7 +107,7 @@ impl Editor {
             ctx.request_repaint();
         });
     }
-    fn poll(&mut self, ctx: &Context) {
+    pub(super) fn poll(&mut self, ctx: &Context) {
         let Some(rx) = &self.loading else {
             return;
         };
@@ -100,22 +130,39 @@ impl Editor {
         name: &str,
         id: Peer,
     ) {
+        self.picker(
+            ui,
+            "Profilový obrázek v této místnosti",
+            "Po uložení se změní i u dřívějších zpráv.",
+            current.is_some_and(|r| !r.pixels().is_empty()),
+            |ui, at, removed| {
+                if removed || !cache.draw(ui, at, 60., current) {
+                    avatar(ui.painter(), at, name, id);
+                }
+            },
+        );
+    }
+    pub(super) fn picker(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        changed: &str,
+        has_image: bool,
+        draw: impl FnOnce(&Ui, Pos2, bool),
+    ) {
         self.poll(ui.ctx());
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(64., 64.), Sense::hover());
             let at = r.center();
             if let Some(handle) = &self.preview {
                 paint(ui, at, 60., handle);
-            } else if self.change.is_some() || !cache.draw(ui, at, 60., current) {
-                avatar(ui.painter(), at, name, id);
+            } else {
+                draw(ui, at, self.change.is_some());
             }
             ui.vertical(|ui| {
-                ui.label(RichText::new("Profilový obrázek v této místnosti").color(TEXT));
-                let present = self.change.as_ref().map_or_else(
-                    || current.is_some_and(|r| !r.pixels().is_empty()),
-                    |b| !b.is_empty(),
-                );
-                ui.horizontal(|ui| {
+                ui.label(RichText::new(title).color(swatch().text));
+                let present = self.change.as_ref().map_or(has_image, |b| !b.is_empty());
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(
                             !self.busy(),
@@ -143,7 +190,7 @@ impl Editor {
                 if self.busy() {
                     ui.label("Načítám obrázek…");
                 } else if self.change.is_some() {
-                    ui.colored_label(MINT, "Po uložení se změní i u dřívějších zpráv.");
+                    ui.colored_label(swatch().accent, changed);
                 } else {
                     ui.small("PNG, JPEG nebo první snímek GIFu do 3 MiB. Výřez ze středu.");
                 }

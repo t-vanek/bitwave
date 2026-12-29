@@ -12,6 +12,12 @@ impl BitWave {
         self.hub.silent_before_lock.get_or_insert(silent);
         self.voice_settings.set_silent(true);
         self.clear_pending_media();
+        self.downloads_open = false;
+        self.quick = Default::default();
+        self.hub.navigation = Default::default();
+        self.alerts.clear_center();
+        self.preferences.transition = Default::default();
+        self.members_drawer = false;
         self.close_social();
         self.close_pip();
         self.cancel_record();
@@ -35,6 +41,7 @@ impl BitWave {
             a.keys.blocked = true;
             a.source = Default::default();
             a.sound = false;
+            a.media.cancel_files();
             a.media.pause_visuals();
             if let Some(me) = a.me {
                 if a.room.sharing == Some(me) {

@@ -3,14 +3,24 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#include <roapi.h>
 #include <commdlg.h>
+#include <cderr.h>
 #include <shellapi.h>
 #include <mmsystem.h>
 #include <wtsapi32.h>
 #include <userconsentverifierinterop.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Security.Credentials.UI.h>
+#if BITWAVE_MSIX
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.Data.Xml.Dom.h>
+#include <winrt/Windows.UI.Notifications.h>
+#endif
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -20,6 +30,65 @@
 
 extern "C" void wr_expire_invite(int force);
 
+// A file chosen locally by the user. Run Shell thumbnail providers only on
+// background workers. Never use an embedded file icon as a video frame.
+extern "C" int bw_file_thumbnail(const wchar_t* path, BYTE* rgba, unsigned side,
+                                  unsigned* width, unsigned* height) noexcept {
+    if (!path || !rgba || side == 0 || side > 256 || !width || !height) return 0;
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return 0;
+    struct Apartment { ~Apartment() { CoUninitialize(); } } apartment;
+    winrt::com_ptr<IShellItemImageFactory> item;
+    if (FAILED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(item.put())))) return 0;
+    const auto edge = static_cast<LONG>(side);
+    HBITMAP image = nullptr;
+    if (FAILED(item->GetImage(SIZE{edge, edge}, SIIGBF_THUMBNAILONLY, &image)) || !image) return 0;
+    struct Bitmap { HBITMAP handle; ~Bitmap() { DeleteObject(handle); } } bitmap{image};
+    BITMAP dims{};
+    if (!GetObjectW(image, sizeof(dims), &dims) || dims.bmWidth < 1 || dims.bmHeight < 1 ||
+        dims.bmWidth > edge || dims.bmHeight > edge) return 0;
+    BITMAPINFO info{};
+    auto& h = info.bmiHeader;
+    h.biSize = sizeof(h);
+    h.biWidth = dims.bmWidth;
+    h.biHeight = -dims.bmHeight;
+    h.biPlanes = 1;
+    h.biBitCount = 32;
+    h.biCompression = BI_RGB;
+    const auto dc = CreateCompatibleDC(nullptr);
+    if (!dc) return 0;
+    const int lines = GetDIBits(dc, image, 0, dims.bmHeight, rgba, &info, DIB_RGB_COLORS);
+    DeleteDC(dc);
+    if (lines != dims.bmHeight) return 0;
+    *width = dims.bmWidth;
+    *height = dims.bmHeight;
+    for (unsigned i = 0; i < *width * *height; ++i) {
+        std::swap(rgba[i * 4], rgba[i * 4 + 2]);
+        rgba[i * 4 + 3] = 255;
+    }
+    return 1;
+}
+
+
+// Only these two fixed Windows destinations are exposed to the UI.
+extern "C" int bw_store_settings(int startup) {
+    auto uri = startup ? L"ms-settings:startupapps" : L"ms-windows-store://downloadsandupdates";
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL)) > 32;
+}
+
+#if BITWAVE_MSIX
+// Called once on a fresh worker, before any client/profile initialization.
+extern "C" unsigned bw_store_folder(wchar_t *out, unsigned capacity) {
+    try {
+        winrt::init_apartment();
+        struct End { ~End() { winrt::uninit_apartment(); } } end;
+        auto path = winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path();
+        if (path.empty() || path.size() >= capacity) return 0;
+        std::copy_n(path.c_str(), path.size(), out);
+        return path.size();
+    } catch (...) { return 0; }
+}
+#endif
+
 namespace {
 // The mesh can request a UI pass without touching the window from its thread.
 // Hidden Win32 windows do not receive ordinary invalidation paints.
@@ -27,9 +96,16 @@ constexpr UINT BackgroundEvent = WM_APP + 0x318;
 std::atomic<HWND> background{};
 std::atomic_bool queued{};
 std::atomic<unsigned> resumeCount{};
+#if BITWAVE_MSIX
+constexpr auto InstanceTag = L"BitWave.Store.LogonTray";
+constexpr auto InstanceMutex = L"Local\\BitWave.Store.LogonTray";
+#else
 // Shared with older releases to avoid running two writers on one archive.
 constexpr auto InstanceTag = L"WaveRoom.LogonTray.47cd4420";
+constexpr auto InstanceMutex = L"Local\\WaveRoom.LogonTray.47cd4420";
+#endif
 constexpr UINT OpenEvent = WM_APP + 0x319;
+constexpr UINT SetupRequest = WM_APP + 0x31a;
 HWND loading{};
 bool startHidden{};
 BOOL CALLBACK findRunning(HWND window, LPARAM output) {
@@ -42,7 +118,7 @@ BOOL CALLBACK findRunning(HWND window, LPARAM output) {
 bool claimInstance(bool silent) {
     static HANDLE owner{};
     if (owner) return true;
-    owner = CreateMutexW(nullptr, TRUE, L"Local\\WaveRoom.LogonTray.47cd4420");
+    owner = CreateMutexW(nullptr, TRUE, InstanceMutex);
     if (!owner || GetLastError() != ERROR_ALREADY_EXISTS) return true;
     for (unsigned i=0; i<200; ++i) {
         HWND current{};
@@ -70,12 +146,18 @@ enum Command : UINT { Open = 101, Alerts, Sounds, Options, Quit };
 struct Tray {
     HWND window{};
     HICON normal{}, unread{};
-    HICON indicators[3][2]{};
+    HICON indicators[4][2][2]{};
     UINT capture{};
-    UINT created{}, count{};
+    UINT created{}, count{}, requests{};
+    bool ringing{};
     bool waiting{}, changed{}, installed{}, closing{}, jump{}, options{}, quiet{}, muted{}, hidden{},
-        explained{};
+        explained{}, minimizeOnShow{};
 } tray;
+// Only scalar state crosses the lifetime of a root HWND. A logon tray
+// placeholder is not a renderer replacement.
+struct WindowResume {
+    bool pending{}, hidden{}, minimized{};
+} windowResume;
 
 // Only the UI thread owns registrations. A chord packs the virtual key in
 // the low byte and the RegisterHotKey modifier flags in the high byte.
@@ -83,6 +165,7 @@ constexpr UINT PushSlot = 3;
 constexpr UINT_PTR PushTimer = 0x574b;
 struct ShortcutState {
     UINT code[4]{}, id[4]{}, events{}, captured{};
+    DWORD pasteSequence{};
     bool recording{}, held{};
 } keys;
 
@@ -119,7 +202,7 @@ UINT idleSeconds() {
 void clearMediaShortcuts(HWND w) {
     KillTimer(w, PushTimer);
     keys.held = keys.recording = false;
-    keys.events = keys.captured = 0;
+    keys.events = keys.captured = keys.pasteSequence = 0;
 }
 
 bool pressed(UINT vk) { return GetAsyncKeyState(vk) < 0; }
@@ -158,6 +241,16 @@ bool shortcutMessage(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         PostMessageW(w, BackgroundEvent, 0, 0);
         return true;
     }
+    // egui-winit consumes these keystrokes even if the clipboard has no text.
+    // Leave text input untouched. Only remember a gesture in our foreground
+    // window, never clipboard bytes or a global shortcut.
+    if (msg == WM_KEYDOWN && !(lp & (1LL << 30)) && GetForegroundWindow() == w &&
+        GetKeyState(VK_MENU) >= 0 && GetKeyState(VK_LWIN) >= 0 && GetKeyState(VK_RWIN) >= 0 &&
+        ((wp == 'V' && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) >= 0) ||
+         (wp == VK_INSERT && GetKeyState(VK_SHIFT) < 0 && GetKeyState(VK_CONTROL) >= 0))) {
+        keys.pasteSequence = GetClipboardSequenceNumber();
+        PostMessageW(w, BackgroundEvent, 0, 0);
+    }
     if (msg != WM_HOTKEY)
         return false;
     for (UINT slot = 0; slot < 4; slot++) {
@@ -181,7 +274,8 @@ bool shortcutMessage(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     return false;
 }
 
-HICON icon(bool unread, UINT capture = 0) {
+template<class Pixel>
+HICON makeIcon(Pixel pixel) {
     constexpr int n = 32;
     BITMAPV5HEADER h{};
     h.bV5Size = sizeof h;
@@ -200,14 +294,39 @@ HICON icon(bool unread, UINT capture = 0) {
     if (!color)
         return nullptr;
     for (int y = 0; y < n; y++)
-        for (int x = 0; x < n; x++) {
+        for (int x = 0; x < n; x++)
+            bits[y * n + x] = pixel(x, y);
+    BYTE maskBits[n * n / 8] = {};
+    auto mask = CreateBitmap(n, n, 1, 1, maskBits);
+    ICONINFO ii{TRUE, 0, 0, mask, color};
+    HICON result = CreateIconIndirect(&ii);
+    DeleteObject(mask);
+    DeleteObject(color);
+    return result;
+}
+
+bool handset(int x, int y) {
+    constexpr unsigned rows[] = {
+        0x380, 0x7c0, 0x7c0, 0x7c0, 0x780, 0x3c0,
+        0x1e0, 0x0f6, 0x07f, 0x03f, 0x00f, 0x006
+    };
+    return x >= 4 && x < 28 && y >= 4 && y < 28 &&
+        (rows[(y - 4) / 2] & (1u << (11 - (x - 4) / 2)));
+}
+
+HICON icon(bool unread, UINT capture = 0, bool ringing = false) {
+    return makeIcon([=](int x, int y) {
             const int dx = std::max(0, std::abs(2 * x - 31) - 17),
                       dy = std::max(0, std::abs(2 * y - 31) - 17);
             DWORD c = dx * dx + dy * dy <= 196 ? 0xff66ebc7 : 0;
             constexpr int bars[] = {4, 11, 19, 10, 5};
-            for (int i = 0; i < 5; i++)
-                if (std::abs(x - 8 - 4 * i) <= 1 && std::abs(y - 16) <= bars[i] / 2)
-                    c = 0xff082626;
+            if (ringing) {
+                if (c) c = handset(x, y) ? 0xff052821 : 0xff54ee87;
+            } else {
+                for (int i = 0; i < 5; i++)
+                    if (std::abs(x - 8 - 4 * i) <= 1 && std::abs(y - 16) <= bars[i] / 2)
+                        c = 0xff082626;
+            }
             const int d = (x - 25) * (x - 25) + (y - 6) * (y - 6);
             if (unread && d < 66)
                 c = d <= 36 ? 0xffff607c : 0xff10131d;
@@ -219,15 +338,8 @@ HICON icon(bool unread, UINT capture = 0) {
             const int sx = std::abs(x - 24), sy = std::abs(y - 25);
             if ((capture & CaptureScreen) && sx <= 7 && sy <= 6)
                 c = sx <= 5 && sy <= 4 ? 0xff62acff : 0xff10131d;
-            bits[y * n + x] = c;
-        }
-    BYTE maskBits[n * n / 8] = {};
-    auto mask = CreateBitmap(n, n, 1, 1, maskBits);
-    ICONINFO ii{TRUE, 0, 0, mask, color};
-    HICON result = CreateIconIndirect(&ii);
-    DeleteObject(mask);
-    DeleteObject(color);
-    return result;
+            return c;
+    });
 }
 
 NOTIFYICONDATAW data() {
@@ -237,15 +349,22 @@ NOTIFYICONDATAW data() {
     d.uID = TrayId;
     d.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP | NIF_MESSAGE;
     d.uCallbackMessage = TrayEvent;
-    d.hIcon = tray.count ? tray.unread : tray.normal;
-    if (tray.count)
-        swprintf_s(d.szTip, L"BitWave · Nepřečtené zprávy (%u)", tray.count);
-    else
-        wcscpy_s(d.szTip, L"BitWave");
-    if (tray.capture) {
-        auto &badge = tray.indicators[tray.capture - 1][tray.count != 0];
+    const bool unread = tray.count || tray.requests;
+    d.hIcon = unread ? tray.unread : tray.normal;
+    wcscpy_s(d.szTip, tray.ringing ? L"BitWave · Příchozí hovor" : L"BitWave");
+    wchar_t suffix[40]{};
+    if (tray.count) {
+        swprintf_s(suffix, L" · Nepřečtené zprávy (%u)", tray.count);
+        wcscat_s(d.szTip, suffix);
+    }
+    if (tray.requests) {
+        swprintf_s(suffix, L" · Žádosti (%u)", tray.requests);
+        wcscat_s(d.szTip, suffix);
+    }
+    if (tray.capture || tray.ringing) {
+        auto &badge = tray.indicators[tray.capture][unread][tray.ringing];
         if (!badge)
-            badge = icon(tray.count != 0, tray.capture);
+            badge = icon(unread, tray.capture, tray.ringing);
         if (badge)
             d.hIcon = badge;
         if (tray.capture & CaptureMic)
@@ -289,8 +408,16 @@ void balloon(const wchar_t *title, const wchar_t *text) {
     Shell_NotifyIconW(NIM_MODIFY, &d);
 }
 
+#include "desktop_notifications.h"
+
 void protectDesktop(HWND w) {
     tray.capture = 0;
+    toolbar.buttons = {};
+    toolbar.clicked = Tool::None;
+    updateTools();
+    dismissSystemNotice();
+    stopFlash();
+    setAttention(0, 0, 0);
     wr_expire_invite(1);
     clearMediaShortcuts(w);
     PlaySoundW(nullptr, nullptr, 0);
@@ -439,6 +566,37 @@ void menu(POINT p) {
 }
 LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
     endpointEvent(w, msg, wp);
+    if (msg == attention.taskbarCreated && msg) {
+        attention.ready = true;
+        toolbar.added = false;
+        refreshOverlay();
+        updateTools();
+        return 0;
+    }
+    if (msg == ToastClick) {
+        if (wp && wp == attention.activation && !privateDesktop() && !tray.waiting) {
+            attention.activation = 0;
+            restore(true);
+        }
+        return 0;
+    }
+    if (msg == WM_SETFOCUS) stopFlash();
+    if (msg == WM_SHOWWINDOW && !wp) resetTaskbar();
+    if (msg == WM_COMMAND && toolClick(w, wp)) return 0;
+    if (msg == WM_KILLFOCUS || privateDesktop())
+        keys.pasteSequence = 0;
+    // eframe shows a freshly rendered root window after its first paint.
+    // Only an explicit restore from the shell should reveal a hidden room.
+    if (msg == WM_WINDOWPOSCHANGING && tray.hidden && tray.installed) {
+        auto pos = reinterpret_cast<WINDOWPOS *>(lp);
+        if (pos->flags & SWP_SHOWWINDOW)
+            pos->flags = (pos->flags & ~SWP_SHOWWINDOW) | SWP_NOACTIVATE | SWP_NOZORDER;
+    }
+    if (msg == WM_WINDOWPOSCHANGED && tray.minimizeOnShow &&
+        (reinterpret_cast<WINDOWPOS *>(lp)->flags & SWP_SHOWWINDOW)) {
+        tray.minimizeOnShow = false;
+        PostMessageW(w, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+    }
     if (msg == WM_TIMER && wp == SecurityTimer)
         return 0;
     if (msg == WM_HOTKEY && wp == LockKey && endpoint.hotkey) {
@@ -447,6 +605,24 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
     }
     if (msg == WM_POWERBROADCAST && wp == PBT_APMRESUMEAUTOMATIC)
         resumeCount.fetch_add(1, std::memory_order_relaxed);
+    if (msg == SetupRequest) {
+        // A window message is never proof of consent. The client must confirm exit.
+        static bool confirming = false;
+        if (confirming || tray.closing || privateDesktop()) return 0;
+        confirming = true;
+        restore(false);
+        const auto lang = PRIMARYLANGID(GetUserDefaultUILanguage());
+        const auto text = (lang == LANG_CZECH || lang == LANG_SLOVAK)
+            ? L"Ukončit BitWave kvůli instalaci? Probíhající hovory a sdílení se ukončí."
+            : L"Exit BitWave for setup? Active calls and screen sharing will end.";
+        const auto reply = MessageBoxW(w, text, L"BitWave", MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION);
+        confirming = false;
+        if (reply == IDYES && IsWindow(w)) {
+            tray.closing = true;
+            PostMessageW(w, WM_CLOSE, 0, 0);
+        }
+        return 0;
+    }
     if (msg == OpenEvent) {
         restore(false);
         if (tray.waiting) PostMessageW(w, WM_NULL,0,0);
@@ -471,7 +647,7 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
         switch (LOWORD(lp)) {
         case NIN_SELECT:
         case NIN_KEYSELECT:
-            restore(false);
+            restore(tray.ringing || tray.count);
             break;
         case NIN_BALLOONUSERCLICK:
             restore(true);
@@ -500,22 +676,31 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
         }
     }
     if (msg == tray.created && tray.created) {
+        resetTaskbar();
         tray.installed = add();
         if (!tray.installed && tray.hidden)
             restore(false);
         return 0;
     }
     if (msg == WM_NCDESTROY) {
+        endAttention();
         wr_expire_invite(1);
         endpointThread = 0;
-        if (!tray.waiting)
+        if (!tray.waiting) {
+            windowResume = {true, tray.hidden, IsIconic(w) != FALSE};
             mediaBlocked.store(true, std::memory_order_release);
+        }
         KillTimer(w, SecurityTimer);
         if (endpoint.watching)
             WTSUnRegisterSessionNotification(w);
         if (endpoint.hotkey)
             UnregisterHotKey(w, LockKey);
-        endpoint = {};
+        // A pending session lock or emergency shortcut must survive a lost
+        // renderer, but registrations themselves belong to the old HWND.
+        if (tray.waiting)
+            endpoint = {};
+        else
+            endpoint.watching = endpoint.hotkey = false;
         if (keys.held)
             KillTimer(w, PushTimer);
         for (auto keyId : keys.id)
@@ -523,7 +708,9 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
                 UnregisterHotKey(w, keyId);
         keys = {};
         background = nullptr;
+        queued = false;
         RemovePropW(w,InstanceTag);
+        RemovePropW(w,L"BitWave.Setup.RequestExit");
         RemoveWindowSubclass(w, procedure, id);
         if (tray.installed) {
             auto d = data();
@@ -531,10 +718,11 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
         }
         DestroyIcon(tray.normal);
         DestroyIcon(tray.unread);
-        for (auto &pair : tray.indicators)
-            for (auto badge : pair)
-                if (badge)
-                    DestroyIcon(badge);
+        for (auto &group : tray.indicators)
+            for (auto &pair : group)
+                for (auto badge : pair)
+                    if (badge)
+                        DestroyIcon(badge);
         tray = {};
     }
     return DefSubclassProc(w, msg, wp, lp);
@@ -547,7 +735,9 @@ extern "C" int wr_watch_endpoint(HWND hwnd) {
         return 0;
     tray.window = hwnd;
     endpointThread = GetCurrentThreadId();
-    mediaBlocked.store(false, std::memory_order_release);
+    // Leave the gate closed across a graphics restart until Rust has
+    // rechecked session and endpoint policy on the new window.
+    mediaBlocked.store(windowResume.pending, std::memory_order_release);
     watchSession(hwnd);
     SetTimer(hwnd, SecurityTimer, 1000, nullptr);
     return 1;
@@ -555,13 +745,29 @@ extern "C" int wr_watch_endpoint(HWND hwnd) {
 extern "C" int wr_install(HWND hwnd) {
     if (!wr_watch_endpoint(hwnd))
         return 0;
+    const auto previous = windowResume;
+    windowResume = {};
     SetPropW(hwnd,InstanceTag,reinterpret_cast<HANDLE>(1));
+    SetPropW(hwnd,L"BitWave.Setup.RequestExit",reinterpret_cast<HANDLE>(1));
     tray.normal = icon(false);
     tray.unread = icon(true);
     if (!tray.normal || !tray.unread)
         return 0;
     tray.created = RegisterWindowMessageW(L"TaskbarCreated");
+    attention.taskbarCreated = RegisterWindowMessageW(L"TaskbarButtonCreated");
+    auto hr = RoInitialize(RO_INIT_SINGLETHREADED);
+    if (hr == RPC_E_CHANGED_MODE) hr = RoInitialize(RO_INIT_MULTITHREADED);
+    attention.apartment = SUCCEEDED(hr);
     tray.installed = add();
+    if (previous.pending) {
+        tray.hidden = previous.hidden && tray.installed;
+        tray.minimizeOnShow = !tray.hidden && previous.minimized;
+        if (tray.hidden) {
+            tray.explained = true;
+            background = hwnd;
+            PostMessageW(hwnd, BackgroundEvent, 0, 0);
+        }
+    }
     if (startHidden && tray.installed) {
         startHidden=false;
         tray.explained=true;
@@ -695,25 +901,47 @@ extern "C" UINT wr_state() {
     tray.jump = false;
     return state;
 }
-extern "C" void wr_count(UINT n) {
-    if (n == tray.count)
-        return;
-    tray.count = n;
-    auto d = data();
-    if (tray.installed)
-        Shell_NotifyIconW(NIM_MODIFY, &d);
-    wchar_t title[64] = L"BitWave";
-    if (n)
-        swprintf_s(title, L"(%u) BitWave", n);
-    SetWindowTextW(tray.window, title);
+extern "C" void bw_thumbnail(const BYTE* codes) {
+    if (endpointThread != GetCurrentThreadId()) return;
+    Tools next{};
+    if (codes && !privateDesktop()) {
+        for (size_t i = 0; i < next.size(); ++i)
+            if (codes[i] <= unsigned(Tool::OpenRoom)) next[i] = Tool(codes[i]);
+    }
+    if (toolbar.buttons == next) return;
+    toolbar.buttons = next;
+    updateTools();
+}
+extern "C" UINT bw_take_tool() {
+    if (endpointThread != GetCurrentThreadId()) return 0;
+    const auto code = toolbar.clicked;
+    toolbar.clicked = Tool::None;
+    return privateDesktop() ? 0u : unsigned(code);
+}
+extern "C" void bw_attention(UINT messages, UINT requests, UINT flags) {
+    if (endpointThread != GetCurrentThreadId()) return;
+    setAttention(messages, requests, privateDesktop() ? 0 : flags);
+}
+extern "C" void bw_clear_notice() {
+    if (endpointThread != GetCurrentThreadId()) return;
+    dismissSystemNotice();
+    stopFlash();
 }
 extern "C" void wr_prefs(int visuals, int presence_sound) {
     tray.quiet = !visuals;
     tray.muted = !presence_sound;
 }
-extern "C" void wr_notify(const wchar_t *title, const wchar_t *body) {
-    if (!focused())
-        balloon(title, body);
+extern "C" void bw_notify(const wchar_t *title, const wchar_t *body, int call, int popup, int pulse) {
+    if (endpointThread != GetCurrentThreadId() || focused() || privateDesktop() || tray.quiet) return;
+    if (pulse) flash(call != 0);
+    if (!popup) return;
+    dismissSystemNotice();
+#if BITWAVE_MSIX
+    if (showToast(title, body, call != 0)) return;
+#endif
+    // Also works for portable copies without a registered package identity.
+    balloon(title, body);
+    attention.balloon = true;
 }
 // UI thread only. PlaySound borrows the WAV until completion or cancellation.
 // Stop before replacing it and keep at most one two-second clip resident.
@@ -760,6 +988,11 @@ extern "C" void wr_wake() {
 
 // Only modify the named entry for this user. An uninstall must never remove
 // a different installation's registration (e.g. a separate portable copy).
+extern "C" void bw_quit_for_update() {
+    tray.closing = true;
+    PostMessageW(tray.window, WM_CLOSE, 0, 0);
+}
+
 extern "C" LONG wr_startup(int action, int *enabled) {
     constexpr auto key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     constexpr auto name = L"BitWave";
@@ -768,6 +1001,15 @@ extern "C" LONG wr_startup(int action, int *enabled) {
     DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH + 1);
     if (!len)
         return GetLastError();
+    // Register the stable launcher, never the transient version directory.
+    if (GetEnvironmentVariableW(L"BITWAVE_SUPERVISED", nullptr, 0)) {
+        auto slot = wcsstr(exe, L"\\versions\\");
+        if (slot) {
+            while (auto next = wcsstr(slot + 1, L"\\versions\\")) slot = next;
+            wcscpy_s(slot, MAX_PATH + 1 - (slot - exe), L"\\BitWave.exe");
+            len = DWORD(wcslen(exe));
+        }
+    }
     if (len + 9 > MAX_PATH)
         return ERROR_FILENAME_EXCED_RANGE;
     swprintf_s(command, L"\"%s\" --tray", exe);
@@ -922,6 +1164,13 @@ extern "C" UINT wr_capture(int mode) {
         keys.recording = mode != 0;
     return result;
 }
+extern "C" DWORD bw_take_paste() {
+    const auto sequence = keys.pasteSequence;
+    keys.pasteSequence = 0;
+    return sequence && tray.window && GetForegroundWindow() == tray.window &&
+        !tray.hidden && !privateDesktop() ? sequence : 0;
+}
+
 extern "C" UINT wr_keys() {
     if (keys.held && !held(keys.code[PushSlot]))
         releasePush(tray.window);
@@ -944,6 +1193,46 @@ extern "C" int wr_pick_image(wchar_t *buf, DWORD len) {
     dialog.nMaxFile = len;
     dialog.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT;
     return GetOpenFileNameW(&dialog) && !privateDesktop();
+}
+
+extern "C" int bw_chat_file(int mode, const wchar_t *name, wchar_t *out, int capacity) {
+    const bool save = mode == 1, multi = mode == 2;
+    if (!out || capacity < 2 || privateDesktop())
+        return 0;
+    out[0] = L'\0';
+    if (save && name) {
+        const auto limit = static_cast<size_t>(capacity);
+        const auto len = wcsnlen_s(name, limit);
+        if (len >= limit)
+            return 0;
+        std::wmemcpy(out, name, len + 1);
+    }
+
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = tray.window;
+    dialog.lpstrTitle = save ? L"Uložit přílohu jako" : multi ? L"Vybrat přílohy" : L"Vybrat soubor k odeslání";
+    dialog.lpstrFilter = L"Všechny soubory\0*.*\0";
+    dialog.lpstrFile = out;
+    dialog.nMaxFile = static_cast<DWORD>(capacity);
+    dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT |
+                   OFN_NODEREFERENCELINKS | OFN_HIDEREADONLY |
+                   (multi ? OFN_EXPLORER | OFN_ALLOWMULTISELECT : 0) |
+                   (save ? OFN_NOTESTFILECREATE : OFN_FILEMUSTEXIST);
+    if (!save) {
+        if (GetOpenFileNameW(&dialog))
+            return !privateDesktop();
+        return CommDlgExtendedError() == FNERR_BUFFERTOOSMALL ? -1 : 0;
+    }
+
+    // Rust also commits without replacing existing files after the transfer.
+    while (!privateDesktop() && GetSaveFileNameW(&dialog) && !privateDesktop()) {
+        if (GetFileAttributesW(out) == INVALID_FILE_ATTRIBUTES)
+            return 1;
+        MessageBoxW(tray.window, L"Soubor už existuje. Vyber jiný název nebo složku.",
+                    L"BitWave", MB_OK | MB_ICONINFORMATION);
+    }
+    return 0;
 }
 
 #include <d2d1_1.h>
@@ -1016,12 +1305,18 @@ extern "C" int wr_identity_file(wchar_t *buf, DWORD len, int save) {
     OPENFILENAMEW dialog{};
     dialog.lStructSize=sizeof(dialog);
     dialog.hwndOwner=tray.window;
-    dialog.lpstrFilter=save ? L"BitWave - Identita (*.wridentity)\0*.wridentity\0" : L"BitWave - Identita\0*.wridentity;*.wrwallet\0";
-    dialog.lpstrDefExt=L"wridentity";
-    if(save>=2){
+    dialog.lpstrFilter=save ? L"BitWave – záloha identity\0*.bwidentity\0" : L"BitWave – záloha identity\0*.bwidentity;*.wridentity;*.wrwallet\0";
+    dialog.lpstrDefExt=L"bwidentity";
+    if(save==4){
+        save=1;
+        dialog.lpstrFilter=L"BitWave – výsledky měření\0*.json\0";
+        dialog.lpstrDefExt=L"json";
+        if(buf && len && !*buf)
+            wcscpy_s(buf,len,L"BitWave-Benchmark.json");
+    }else if(save>=2){
         save-=2;
-        dialog.lpstrFilter=L"BitWave - Místnost (*.wrroom)\0*.wrroom\0";
-        dialog.lpstrDefExt=L"wrroom";
+        dialog.lpstrFilter=save ? L"BitWave – záloha místnosti\0*.bwroom\0" : L"BitWave – záloha místnosti\0*.bwroom;*.wrroom\0";
+        dialog.lpstrDefExt=L"bwroom";
     }
     dialog.lpstrFile=buf;
     dialog.nMaxFile=len;

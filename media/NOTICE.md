@@ -1,8 +1,12 @@
 # Mediální knihovny
 
-BitWave používá modul ozmedia pro AV1 přes Direct3D 12. Rozhraní modulu je v souboru media/dx12.cpp ve zdrojovém balíčku.
+BitWave používá vlastní modul pro AV1 přes Direct3D 12. Rozhraní modulu je v souboru media/dx12.cpp ve zdrojovém balíčku.
 
-Parser AV1 a hardwarové dekódování jsou součástí tohoto modulu v souborech media/parser.h a media/decode.h. Převody barev SDR a HDR provádějí shadery v media/compute.h. Výstup scRGB pro HDR displeje zajišťuje media/hdr.h.
+Parser AV1 a hardwarové dekódování jsou součástí tohoto modulu v souborech media/parser.h a media/decode.h. Převody barev SDR a HDR provádějí shadery v media/kernels.h a media/compute.h. Výstup scRGB pro HDR displeje zajišťuje media/hdr.h.
+
+Sledování lokálního rozpočtu DXGI a provozní počítadla jsou v media/vram.h. Pravidla pro dimenzování bufferů a předvídání velikosti komprimovaných snímků jsou v media/av1_buffers.h. Syntetický vstup místního testu vzniká v shaderu bez snímání plochy.
+
+Skript media/Build-Media.ps1 při sestavení přeloží pomocí media/compile_shaders.cpp šest variant shaderů a vloží jejich bytecode do knihovny. Diagnostika obnovy grafického zařízení je v media/health.h a správa synchronizačních objektů v media/async.h.
 
 ## Windows Capture 2.0.1
 

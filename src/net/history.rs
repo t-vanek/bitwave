@@ -1,13 +1,9 @@
 use super::*;
+pub(crate) use crate::bue_package::protection::dpapi;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-    },
-};
 
 pub mod ambience;
+mod drafts;
 mod folders;
 mod reads;
 mod resume;
@@ -50,6 +46,7 @@ impl Saved {
 #[derive(Default)]
 pub struct History {
     pub entries: Vec<Saved>,
+    favorites: FavoriteOrder,
     pub reads: Reads,
     pub resume: Resume,
     pub ambiences: ambience::Ambiences,
@@ -58,63 +55,96 @@ pub struct History {
     pub error: Option<String>,
 }
 
+// Do not change the main index order: the recent-room list uses it, and older
+// versions read that index too. Only stable room identifiers go in the sidecar.
+#[derive(Default)]
+struct FavoriteOrder {
+    rooms: Vec<archive::Hash>,
+    ranks: std::collections::BTreeMap<nearby::Tag, usize>,
+    unreadable: bool,
+}
+
+impl FavoriteOrder {
+    const PREFIX: &'static [u8] = b"BitWave/favorites/1\0";
+
+    fn read(path: &Path) -> Result<Vec<archive::Hash>> {
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        ensure!(path.metadata()?.len() <= MAX_INDEX as u64);
+        let data = protect(&std::fs::read(path)?, false)?;
+        let body = data
+            .strip_prefix(Self::PREFIX)
+            .context("Neznámý formát oblíbených.")?;
+        let (ids, tail) = postcard::take_from_bytes::<Vec<archive::Hash>>(body)?;
+        let mut unique = std::collections::BTreeSet::new();
+        ensure!(tail.is_empty() && ids.iter().all(|id| unique.insert(*id)));
+        Ok(ids)
+    }
+
+    fn open(path: &Path, entries: &[Saved]) -> Self {
+        let mut order = Self::default();
+        match Self::read(&path.with_extension("favorites")) {
+            Ok(rooms) => order.rooms = rooms,
+            Err(_) => order.unreadable = true,
+        }
+        order.reindex(entries);
+        order
+    }
+
+    // Rebuild only when the room index changes. A password change may alter
+    // the invitation and its tag while preserving the archive identity.
+    fn reindex(&mut self, entries: &[Saved]) {
+        let old: std::collections::BTreeMap<_, _> = self
+            .rooms
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, id)| (id, i))
+            .collect();
+        let mut live: Vec<_> = entries
+            .iter()
+            .filter(|e| e.pinned)
+            .filter_map(|e| Some((identity::room_id(&e.code)?, e.tag()?)))
+            .collect();
+        live.sort_by_key(|(id, _)| old.get(id).copied().unwrap_or(usize::MAX));
+        self.rooms.clear();
+        self.ranks.clear();
+        let mut seen = std::collections::BTreeMap::new();
+        for (room, tag) in live {
+            let rank = *seen.entry(room).or_insert_with(|| {
+                self.rooms.push(room);
+                self.rooms.len() - 1
+            });
+            self.ranks.insert(tag, rank);
+        }
+    }
+
+    fn write(&self, path: Option<&Path>, rooms: &[archive::Hash]) -> Result<()> {
+        ensure!(
+            !self.unreadable,
+            "Pořadí oblíbených nelze načíst. Původní soubor zůstal zachovaný."
+        );
+        if let Some(path) = path {
+            let mut plain = Self::PREFIX.to_vec();
+            plain.extend(postcard::to_allocvec(rooms)?);
+            let data = protect(&plain, true)?;
+            ensure!(data.len() <= MAX_INDEX);
+            durable::atomic(&path.with_extension("favorites"), &data)
+                .context("Pořadí se nepodařilo uložit.")?;
+        } else {
+            ensure!(cfg!(test), "Nelze zapsat pořadí oblíbených.");
+        }
+        Ok(())
+    }
+}
+
 // All local identity, history and room data pass through this gate. Bootstrap
 // settings for the lock itself have to remain readable before opening it.
 pub(crate) fn protect(input: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     crate::vault::protect(input, encrypt)
 }
 
-// DPAPI allocates the result with LocalAlloc. No machine-wide flag is set.
-pub(crate) fn dpapi(input: &[u8], encrypt: bool) -> Result<Vec<u8>> {
-    use std::ptr::{null, null_mut};
-    let data = CRYPT_INTEGER_BLOB {
-        cbData: input.len().try_into()?,
-        pbData: input.as_ptr().cast_mut(),
-    };
-    let mut out = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: null_mut(),
-    };
-    // SAFETY: data is readable for cbData bytes. Both synchronous calls only
-    // read their input, and write the result into an initialized descriptor.
-    let ok = unsafe {
-        if encrypt {
-            CryptProtectData(
-                &data,
-                null(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        } else {
-            CryptUnprotectData(
-                &data,
-                null_mut(),
-                null(),
-                null(),
-                null(),
-                CRYPTPROTECT_UI_FORBIDDEN,
-                &mut out,
-            )
-        }
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    ensure!(!out.pbData.is_null());
-    // SAFETY: DPAPI returned cbData valid bytes, released exactly once below.
-    unsafe {
-        let result = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
-        if !encrypt {
-            use zeroize::Zeroize;
-            std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize).zeroize();
-        }
-        LocalFree(out.pbData.cast());
-        Ok(result)
-    }
-}
 pub(crate) fn save_bootstrap(path: &Path, plain: &[u8]) -> Result<()> {
     durable::atomic(path, &dpapi(plain, true)?)
 }
@@ -123,13 +153,13 @@ impl History {
         if cfg!(test) {
             return Self::default();
         }
-        let Some(dir) = std::env::var_os("LOCALAPPDATA") else {
+        let Ok(dir) = crate::vault::root() else {
             return Self {
                 error: Some("Chybí složka pro uložení místností.".into()),
                 ..Default::default()
             };
         };
-        let mut h = Self::open(PathBuf::from(dir).join("OzvenaP2P").join("rooms.dpapi"));
+        let mut h = Self::open(dir.join("rooms.dpapi"));
         if h.error.is_none()
             && let Err(e) = epoch::recover(&mut h)
         {
@@ -140,6 +170,7 @@ impl History {
     pub(crate) fn open(path: PathBuf) -> Self {
         match Self::read(&path) {
             Ok(entries) => Self {
+                favorites: FavoriteOrder::open(&path, &entries),
                 resume: Resume::open(path.with_extension("tabs"), &entries),
                 ambiences: ambience::Ambiences::open(path.with_extension("ambience")),
                 folders: Folders::open(path.with_extension("folders"), &entries),
@@ -201,6 +232,46 @@ impl History {
                 .err()
                 .map(|_| "Změny místností se nepodařilo uložit na disk.".into());
         }
+        self.refresh_favorites();
+    }
+    fn refresh_favorites(&mut self) {
+        let previous = self.favorites.rooms.clone();
+        self.favorites.reindex(&self.entries);
+        if self.error.is_none()
+            && self.favorites.rooms != previous
+            && let Err(e) = self
+                .favorites
+                .write(self.path.as_deref(), &self.favorites.rooms)
+        {
+            self.error = Some(e.to_string());
+        }
+    }
+    pub fn favorite_rank(&self, tag: Option<nearby::Tag>) -> Option<usize> {
+        self.favorites.ranks.get(&tag?).copied()
+    }
+    pub fn adjacent_favorite(&self, tag: nearby::Tag, offset: isize) -> Option<nearby::Tag> {
+        let wanted = self.favorite_rank(Some(tag))?.checked_add_signed(offset)?;
+        self.favorites
+            .ranks
+            .iter()
+            .find_map(|(id, &index)| (index == wanted).then_some(*id))
+    }
+    pub fn move_favorite(&mut self, source: nearby::Tag, target: nearby::Tag) -> Result<()> {
+        let find = |tag| {
+            self.favorite_rank(Some(tag))
+                .context("Místnost už není v oblíbených.")
+        };
+        let (from, to) = (find(source)?, find(target)?);
+        if from == to {
+            return Ok(());
+        }
+        let mut rooms = self.favorites.rooms.clone();
+        let selected = rooms.remove(from);
+        rooms.insert(to, selected);
+        self.favorites.write(self.path.as_deref(), &rooms)?;
+        self.favorites.rooms = rooms;
+        self.favorites.reindex(&self.entries);
+        Ok(())
     }
     fn persist(path: &Path, entries: &[Saved]) -> Result<()> {
         let dir = path.parent().context("Chybí složka")?;
@@ -288,6 +359,7 @@ impl History {
         self.entries = entries;
         self.folders.refresh(&self.entries);
         self.error = None;
+        self.refresh_favorites();
         Ok(())
     }
     pub fn forget(&mut self, tag: nearby::Tag) {
@@ -313,6 +385,9 @@ impl History {
                 .iter()
                 .any(|e| identity::room_id(&e.code) == Some(key))
         {
+            if self.store_draft(key, "").is_err() {
+                self.error = Some("Místní koncept nelze odstranit.".into());
+            }
             self.resume.forget(key);
             self.ambiences.forget(key);
             if let Some(msg) = &self.ambiences.error {
@@ -331,6 +406,71 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn favorite_order_is_private_stable_and_separate_from_recent_visits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("rooms.dpapi");
+        let order = path.with_extension("favorites");
+        let mut h = History::open(path.clone());
+        let mut codes = Vec::new();
+        let mut tags = Vec::new();
+        for _ in 0..3 {
+            let code = Ticket(rand::random(), Route::Dht).code()?;
+            h.remember(code.clone(), None, None);
+            h.preferences(&code, String::new(), true, None)?;
+            tags.push(nearby::room_tag(&code).unwrap());
+            codes.push(code);
+        }
+        let before = std::fs::read(&path)?;
+        h.move_favorite(tags[0], tags[2])?;
+        assert_eq!(before, std::fs::read(&path)?);
+        let disk = std::fs::read(&order)?;
+        for code in &codes {
+            let id = identity::room_id(code).unwrap();
+            assert!(!disk.windows(id.len()).any(|w| w == id));
+        }
+        h.remember(codes[0].clone(), Some("Nový název".into()), None);
+        let mut h = History::open(path.clone());
+        assert_eq!(h.entries[0].code, codes[0]);
+        assert_eq!(h.favorite_rank(Some(tags[0])), Some(2));
+        assert_eq!(h.adjacent_favorite(tags[0], -1), Some(tags[2]));
+        assert_eq!(h.adjacent_favorite(tags[1], -1), None);
+        h.preferences(&codes[2], String::new(), false, None)?;
+        assert!(h.move_favorite(tags[0], tags[2]).is_err());
+        h.forget(tags[1]);
+        assert_eq!(
+            FavoriteOrder::read(&order)?,
+            [identity::room_id(&codes[0]).unwrap()]
+        );
+        let h = History::open(path);
+        assert_eq!(h.favorite_rank(Some(tags[0])), Some(0));
+        assert_eq!(h.favorite_rank(Some(tags[1])), None);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_favorite_order_does_not_overwrite_data_or_hide_saved_rooms() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rooms.dpapi");
+        let order = path.with_extension("favorites");
+        let mut h = History::open(path.clone());
+        for _ in 0..2 {
+            let code = Ticket(rand::random(), Route::Dht).code()?;
+            h.remember(code.clone(), None, None);
+            h.preferences(&code, String::new(), true, None)?;
+        }
+        std::fs::write(&order, b"broken")?;
+        let mut h = History::open(path);
+        assert_eq!(h.entries.len(), 2);
+        let a = h.entries[0].tag().unwrap();
+        let b = h.entries[1].tag().unwrap();
+        let before = h.favorite_rank(Some(a));
+        assert!(h.move_favorite(a, b).is_err());
+        assert_eq!(h.favorite_rank(Some(a)), before);
+        assert_eq!(std::fs::read(order)?, b"broken");
+        Ok(())
+    }
+
     #[test]
     fn migrate_ten_rooms_without_eviction() -> Result<()> {
         let dir = tempfile::tempdir()?;

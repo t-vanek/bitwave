@@ -15,11 +15,50 @@ pub(super) struct Effects {
     pub output: Background,
     preview_bus: Arc<Ambient>,
     pub moving: bool,
+    pub aurora_phase: Option<f32>,
+    aurora_time: Option<f64>,
+    pub wave: fluent::AuroraWave,
+    last_motion_pref: Option<(Instant, bool)>,
     joined: BTreeMap<Peer, Instant>,
     left: BTreeMap<Peer, (String, Instant)>,
     pub video: Option<Instant>,
 }
 impl Effects {
+    pub fn windows_motion(&mut self) -> bool {
+        if let Some((at, enabled)) = self.last_motion_pref
+            && at.elapsed() < Duration::from_secs(1)
+        {
+            return enabled;
+        }
+        unsafe extern "C" {
+            fn bue_preferences() -> i32;
+        }
+        // SAFETY: the same read-only Win32 preference query as the installer.
+        let enabled = unsafe { bue_preferences() } & 2 != 0;
+        self.last_motion_pref = Some((Instant::now(), enabled));
+        enabled
+    }
+
+    // Both parts of the navigation sample the same phase. Use the existing
+    // chat repaint cadence, with no catch-up after sleep or a hidden window.
+    pub fn advance_aurora(&mut self, now: f64, enabled: bool, paused: bool, speed: f32) -> f32 {
+        if !enabled {
+            self.aurora_phase = None;
+            self.aurora_time = None;
+        } else if !self.moving || paused {
+            self.aurora_time = None;
+        } else {
+            let last = self.aurora_time.replace(now).unwrap_or(now);
+            let phase = self.aurora_phase.get_or_insert(0.);
+            let turn = std::f32::consts::TAU;
+            // Scale elapsed time only. A room speed change must not jump the clock.
+            let dt = (now - last).clamp(0., 0.2) as f32 * speed;
+            *phase = (*phase + dt * turn / 36.) % turn;
+            return dt;
+        }
+        0.
+    }
+
     pub fn clear_presence(&mut self) {
         self.joined.clear();
         self.left.clear();
@@ -47,18 +86,24 @@ impl Effects {
     pub fn frame(&mut self, moving: bool) {
         self.moving = moving;
         self.joined
-            .retain(|_, t| moving && t.elapsed() < Duration::from_millis(540));
+            .retain(|_, t| moving && t.elapsed() < Duration::from_millis(220));
         self.left
             .retain(|_, (_, t)| moving && t.elapsed() < Duration::from_millis(180));
     }
     pub fn ripple(&self, p: &Painter, at: Pos2, id: Peer) {
         if let Some(t) = self.joined.get(&id) {
-            let f = progress(*t, 540.);
-            p.circle_stroke(
-                at,
-                18. + 7. * f,
-                Stroke::new(1.8_f32, MINT.gamma_multiply(1. - f)),
-            );
+            let f = progress(*t, 220.);
+            let stroke = Stroke::new(1.8_f32, swatch().accent.gamma_multiply(1. - f));
+            if swatch().fluent {
+                p.rect_stroke(
+                    Rect::from_center_size(at, Vec2::splat(42. + 8. * f)),
+                    5,
+                    stroke,
+                    StrokeKind::Inside,
+                );
+            } else {
+                p.circle_stroke(at, 18. + 7. * f, stroke);
+            }
         }
     }
     pub fn transitioning(&self) -> bool {
@@ -76,7 +121,7 @@ impl Effects {
         let mut p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
         p.multiply_opacity(alpha);
         avatar(&p, r.left_center() + vec2(20., 0.), name, id);
-        fit_text(&p, r.with_min_x(r.left() + 46.), name, 15., TEXT);
+        fit_text(&p, r.with_min_x(r.left() + 46.), name, 15., swatch().text);
     }
 }
 pub(super) fn progress(start: Instant, millis: f32) -> f32 {
@@ -166,7 +211,10 @@ pub(super) fn waves(ui: &Ui, area: Rect, moving: bool) {
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     for j in 0..7 {
         let k = j as f32 / 6.;
-        let color = MINT.lerp_to_gamma(IRIS, k).gamma_multiply(0.82 - k * 0.38);
+        let color = swatch()
+            .accent
+            .lerp_to_gamma(IRIS, k)
+            .gamma_multiply(0.82 - k * 0.38);
         let points = (0..=42)
             .map(|i| {
                 let x = i as f32 / 42.;
@@ -180,6 +228,27 @@ pub(super) fn waves(ui: &Ui, area: Rect, moving: bool) {
             .collect();
         p.add(Shape::line(points, Stroke::new(1_f32, color)));
     }
+}
+
+#[test]
+fn aurora_pauses_without_jumping_or_rescheduling_frames() {
+    let mut fx = Effects::default();
+    fx.frame(true);
+    fx.advance_aurora(1., true, false, 1.);
+    fx.advance_aurora(1.1, true, false, 1.);
+    let first = fx.aurora_phase.unwrap();
+    assert!(first > 0.);
+    fx.advance_aurora(1.1, true, false, 1.);
+    fx.frame(false);
+    fx.advance_aurora(30., true, false, 1.);
+    fx.frame(true);
+    fx.advance_aurora(45., true, true, 1.);
+    fx.advance_aurora(180., true, false, 1.);
+    assert_eq!(fx.aurora_phase, Some(first));
+    fx.advance_aurora(180.1, true, false, 1.);
+    assert!((fx.aurora_phase.unwrap() - 2. * first).abs() < 1e-6);
+    fx.advance_aurora(181., false, false, 1.);
+    assert!(fx.aurora_phase.is_none());
 }
 
 #[test]
