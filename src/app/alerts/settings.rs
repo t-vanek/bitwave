@@ -12,6 +12,10 @@ pub(in crate::app) struct Preferences {
     pub messages: crate::net::history::ambience::Messages,
     pub chime: crate::net::history::ambience::Chime,
     pub visuals: bool,
+    pub windows_toasts: bool,
+    pub taskbar_badge: bool,
+    pub tray_badge: bool,
+    pub thumbnail_actions: bool,
     pub previews: bool,
     pub presence: bool,
     pub presence_sound: bool,
@@ -30,6 +34,10 @@ impl Default for Preferences {
             messages: Default::default(),
             chime: Default::default(),
             visuals: true,
+            windows_toasts: true,
+            taskbar_badge: true,
+            tray_badge: true,
+            thumbnail_actions: true,
             previews: false,
             presence: true,
             presence_sound: true,
@@ -46,12 +54,7 @@ impl Default for Preferences {
 
 impl Preferences {
     fn path() -> anyhow::Result<PathBuf> {
-        let local = std::env::var_os("LOCALAPPDATA")
-            .filter(|p| !p.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("Chybí LOCALAPPDATA"))?;
-        Ok(PathBuf::from(local)
-            .join("OzvenaP2P")
-            .join("notifications.json"))
+        Ok(crate::vault::root()?.join("notifications.json"))
     }
     fn read(path: &Path) -> anyhow::Result<Self> {
         let bytes = match std::fs::read(path) {
@@ -83,6 +86,9 @@ impl Preferences {
 }
 
 pub(super) fn migrate_startup() {
+    if crate::store::EDITION {
+        return;
+    }
     // Action 3 only updates an existing registration for this installation.
     let mut enabled = 0;
     unsafe {
@@ -91,6 +97,9 @@ pub(super) fn migrate_startup() {
 }
 
 pub(super) fn startup(change: Option<bool>) -> Result<bool, String> {
+    if crate::store::EDITION {
+        return Ok(false);
+    }
     let mut enabled = 0;
     let action = match change {
         None => 0,
@@ -127,7 +136,7 @@ impl Alerts {
         }
         self.mirror();
     }
-    fn mirror(&self) {
+    pub(super) fn mirror(&self) {
         if self.attached {
             unsafe { wr_prefs(self.prefs.visuals.into(), self.prefs.presence_sound.into()) };
         }
@@ -159,6 +168,15 @@ impl BitWave {
         let mut retry = false;
         use settings_ui::{card, hint, switch};
         card(ui, |ui| {
+            switch(
+                ui,
+                &mut p.thumbnail_actions,
+                "Rychlé akce v náhledu na hlavním panelu",
+            );
+            hint(
+                ui,
+                "Najeď na ikonu BitWave na hlavním panelu. Pod náhledem okna můžeš ovládat hovor a sdílení.",
+            );
             switch(ui, &mut p.reduced_motion, "Omezit pohyb");
             hint(
                 ui,
@@ -172,6 +190,10 @@ impl BitWave {
                 "Zobrazovat oznámení v aplikaci a ve Windows",
             );
             ui.add_enabled_ui(p.visuals, |ui| {
+                switch(ui, &mut p.windows_toasts, "Oznámení Windows na pozadí");
+                switch(ui, &mut p.taskbar_badge, "Počet zpráv a hovory na hlavním panelu");
+                switch(ui, &mut p.tray_badge, "Zprávy a hovory na ikoně u hodin");
+                hint(ui, "Příchozí hovor má přednost. Po vyřízení hovoru se znovu ukáže počet nepřečtených zpráv.");
                 switch(ui, &mut p.previews, "Ukázat odesílatele a text zprávy");
                 switch(ui, &mut p.presence, "Upozornit na příchody a odchody");
                 hint(ui, "Při sdílení celého monitoru BitWave v oznámeních skryje jména, názvy místností i text zpráv.");
@@ -184,6 +206,21 @@ impl BitWave {
             personal::chime_ui(ui, &mut p.chime);
         });
         card(ui, |ui| {
+            if crate::store::EDITION {
+                settings_ui::heading(ui, "Spouštění po přihlášení");
+                hint(
+                    ui,
+                    "Zapni nebo vypni BitWave v části Aplikace po spuštění ve Windows. Aplikace se spustí pod ikonou u hodin.",
+                );
+                if ui.button("Otevřít nastavení Windows").clicked() {
+                    a.startup_error = (!crate::store::open_settings(true))
+                        .then(|| "Nastavení Windows se nepodařilo otevřít.".into());
+                }
+                if let Some(e) = &a.startup_error {
+                    ui.colored_label(ROSE, e);
+                }
+                return;
+            }
             let mut active = a.autostart;
             if ui
                 .add_enabled_ui(a.attached, |ui| {
@@ -206,7 +243,7 @@ impl BitWave {
                 } else {
                     "Ikona u hodin není dostupná."
                 })
-                .color(SUB),
+                .color(swatch().sub),
             );
             if let Some(e) = &a.startup_error {
                 ui.colored_label(ROSE, e);
@@ -216,7 +253,13 @@ impl BitWave {
             ui.colored_label(ROSE, e);
             retry = ui.button("Zkusit uložit znovu").clicked();
         }
+        let hide_previous = (old.previews && !p.previews)
+            || (old.windows_toasts && !p.windows_toasts)
+            || (old.visuals && !p.visuals);
         a.dirty |= old != *p;
+        if hide_previous {
+            a.clear_system();
+        }
         if retry || (a.dirty && !dragging) {
             a.save_prefs();
             a.dirty = false;
@@ -241,6 +284,10 @@ fn settings_survive_replacement_and_partial_config() -> anyhow::Result<()> {
     prefs.presence_sound = false;
     prefs.message_sound = true;
     prefs.visuals = false;
+    prefs.windows_toasts = false;
+    prefs.taskbar_badge = false;
+    prefs.tray_badge = false;
+    prefs.thumbnail_actions = false;
     prefs.write(&path)?;
     assert_eq!(Preferences::read(&path)?, prefs);
     assert!(!prefs.enabled(Cue::Join));
@@ -254,6 +301,12 @@ fn settings_survive_replacement_and_partial_config() -> anyhow::Result<()> {
     assert_eq!(loaded.drift_volume, 28);
     assert_eq!(loaded.soundscape, crate::audio::Soundscape::Drift);
     assert!(loaded.visuals && !loaded.previews);
+    assert!(
+        loaded.windows_toasts
+            && loaded.taskbar_badge
+            && loaded.tray_badge
+            && loaded.thumbnail_actions
+    );
     std::fs::write(&path, br#"{"drift_volume":205,"volume":25}"#)?;
     let loaded = Preferences::read(&path)?;
     assert_eq!((loaded.drift_volume, loaded.volume), (100, 25));

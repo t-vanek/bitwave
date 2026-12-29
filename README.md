@@ -1,34 +1,282 @@
-# BitWave 0.66.0
+# BitWave 0.89.0
 
 Aplikace pro Windows 11 24H2 (sestavení 26100) nebo novější, x64, v Rustu a egui. V každé místnosti může až 10 účastníků psát do společného chatu, mluvit a sledovat jeden sdílený zdroj obrazu. Novou instalaci spustíš souborem BitWave-win-Setup.exe.
 
+<!-- release -->
+BitWave 0.89.0 · Přesnější český našeptávač
+
+- Chytrý režim kombinuje opravy překlepů, slova a pokračování vět. Zohlední až čtyři předchozí slova, časté záměny písmen i sousední klávesy. V nastavení vyber QWERTZ nebo QWERTY.
+- Přibyly oblíbené fráze, vlastní slovník pro každou místnost a možnost zapomenout konkrétní předvolbu. Volitelné návrhy podle dění v místnosti reagují na hovor, mikrofon, sdílení a stahování jen v otevřené místnosti.
+- Alt + 1 až 3 přijme viditelný návrh. Skrytou volbu nejprve zobrazí. Tab použije vybraný návrh, Ctrl + → přidá jedno slovo pokračování. Esc nabídku skryje a Ctrl + Z obnoví původní text.
+- Vše funguje bez lokální i cloudové AI, bez odesílání rozepsaného textu a bez čtení historie zpráv. Automatické opravy a kontext hovoru jsou ve výchozím nastavení vypnuté.
+<!-- /release -->
+
+BitWave 0.88.0 · České doplňování slov a vět
+
+- Chytrý našeptávač řadí česká slova podle četnosti a předchozích slov. Přibyly běžné věty pro chat a pravidla pro shodu podmětu s přísudkem i při změně slovosledu. Gramatiku vždy potvrzuješ.
+- V nastavení připojené místnosti najdeš Moje zkratky v této místnosti. Mají přednost před společnými zkratkami a vidíš je jen ty. Zkratky i volitelné řazení návrhů se ukládají šifrovaně na pozadí.
+- Tab přijme celý návrh. U delších pokračování přidá Ctrl + → jen jedno slovo. Zkratku připomene lišta, když je na ní dost místa. Úzký chat s jednořádkovým editorem se posouvá po řádcích.
+- Vše funguje bez lokální i cloudové AI. Používají se veřejné četnosti slov a pravidla. Našeptávač neprochází historii zpráv.
+
+BitWave 0.87.0 · České návrhy bez AI
+
+- V Nastavení → Chat a zprávy → Našeptávač vyber základní nebo chytrý režim. Upravíš i počet návrhů, prodlevu, animaci a náhled za kurzorem.
+- V chytrém režimu pomáhá český slovník, četnosti, dvojice a trojice slov i pravidla pro vybrané obraty. Diakritiku podle kontextu a gramatické návrhy vždy potvrzuješ. Volitelné automatické opravy jednotlivých slov jsou opatrnější.
+- Tab přijme celý návrh. Ctrl + → přidá jedno slovo pokračování. Šipkami nahoru a dolů návrh vybereš, Esc jej skryje a Ctrl + Z změnu vrátí. Odesílá se jen potvrzený text.
+- Vlastní zkratky jsou společné pro všechny chaty. Volitelné řazení podle přijatých a skrytých návrhů je vypnuté. Po zapnutí lze oddělit uložené místnosti nebo používat společné pořadí. Preference můžeš smazat odděleně od zkratek.
+- Návrhy nevyžadují model AI ani připojení. Zkratky a počítadla se ukládají šifrovaně na zařízení. Historie chatu se pro návrhy nepoužívá.
+
+BitWave 0.86.2 · Našeptávač
+
+- Nad rozepsanou zprávou se zobrazí až tři české návrhy. Za kurzorem uvidíš pokračování, které do zprávy přidáš kliknutím nebo klávesou Tab.
+- Návrhy procházej šipkami nahoru a dolů. Esc je skryje, Ctrl + Z vrátí přijetí. Zprávu stále odešleš svou obvyklou zkratkou bez nepotvrzeného pokračování.
+- V Nastavení → Chat a zprávy → Našeptávač můžeš samostatně vypnout doplňování slov a vět nebo celou lištu. Opravy pravým tlačítkem a přes Ctrl + mezerník zůstávají dostupné.
+- Vše se počítá na zařízení z českého slovníku, četností a běžných obratů. Našeptávač nečte historii zpráv a nevyžaduje internet.
+
+Návrhy se zobrazují na konci textu v místnostech, soukromých chatech, u popisků a při úpravě zprávy. Vyzkoušej napsat „Jasně, pošlu ti poz“ a potvrdit slovo „pozvánku“. Další Tab může doplnit „hned po práci“. Věty vycházejí z místní sady českých obratů a reagují na rozepsaný konec. Nejde o generativní model. Našeptávač vynechává rozpoznané odkazy, kód a zmínky. Je součástí kontroly pravopisu.
+
+BitWave 0.86.1 · Přesnější české opravy
+
+- Návrhy rozlišují vlastní jména a zkratky, podporují víceslovné výrazy a řadí výsledky podle typu překlepu i četnosti slova. Kontrola probíhá offline.
+- Nabídku otevřeš pravým tlačítkem na slově nebo přes Ctrl + mezerník při psaní. Použij šipky, Enter pro potvrzení a Esc pro zavření. „Ignorovat v této zprávě“ nepřidá slovo do osobního slovníku. V něm můžeš nově hledat i bez diakritiky.
+- Automatické opravy zůstávají volitelné. Kontrola chrání rozpoznané adresy, cesty a příkazy a při dalším psaní využívá už zkontrolované části textu. Ctrl + Z vrátí opravu.
+Návrhy využívají také [četnosti českých slov](vendor/cs_CZ/FREQUENCY.md) z projektu FrequencyWords od Hermita Davea (OpenSubtitles 2018, [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)). Slovník a četnosti jsou součástí programu i místního exportu. BitWave pro řazení návrhů neshromažďuje zprávy ani historii psaní.
+
+BitWave 0.86.0 · Český pravopis
+
+- Modrá vlnovka upozorňuje na diakritiku, červená na neznámé slovo. Kliknutím pravým tlačítkem vybereš opravu nebo přidáš slovo do osobního slovníku. Kontrola běží na zařízení i bez připojení.
+- Nastavení → Chat a zprávy → Pravopis platí pro místnosti, přímé zprávy, popisky i úpravy. Výchozí kontrola vynechává kód, odkazy, e-maily a přezdívky.
+- Automatické doplňování diakritiky a opravy překlepů můžeš zapnout samostatně. Oprava se provede po napsání mezery. Ctrl + Z obnoví původní slovo.
+
+Kontrola používá český [slovník Hunspell z LibreOffice](https://github.com/LibreOffice/dictionaries/tree/b3a1c0be50d1ad0b404070124463fb4af90bbe39/cs_CZ) s místním zpracováním českých předpon a přípon. Původní slovník, pravidla a [licence GNU GPL](vendor/cs_CZ/README_cs.txt) jsou dostupné v nastavení u osobního slovníku v části „O českém slovníku a licenci“. Osobní slovník se do tohoto ZIPu nepřidává. Až 4 096 vlastních slov zůstává šifrovaně v souboru `spelling.dpapi` v místním profilu.
+
+Návrhy překlepů pracují s jedním chybějícím, přidaným nebo zaměněným písmenem a přehozením sousedních písmen. Automatika je opatrnější. U překlepů zkouší jen zdvojená písmena a přehozené dvojice. Platné tvary jako „rada“ a „ráda“ nerozlišuje podle významu věty. Vložený text se automaticky nepřepisuje.
+
+BitWave 0.85.23 · Formátování v editoru
+
+- Tlačítkem Aa zobrazíš nebo skryješ nástroje přímo v horní části vstupního pole. Při psaní i po použití nástroje zůstane ručně otevřená lišta na místě.
+- V menším editoru se nástroje rozdělí do dvou řad. Při nedostatku místa je procházíš šipkami na liště.
+- V Nastavení → Chat a zprávy můžeš zapnout trvalé zobrazení nebo automatické zobrazení při výběru textu.
+BitWave 0.85.22 · Akce u zpráv
+
+- Při najetí se jemně zesvětlí a orámuje pouze bublina. Po přechodu z hledání nebo citace ji označí výraznější okraj.
+- Vedle zprávy se objeví reakce, odpověď, u vlastních upravitelných zpráv také tužka a další možnosti pod třemi tečkami. V úzkém panelu zůstanou reakce a tři tečky. Smazání vyžaduje potvrzení.
+- Přes tři tečky můžeš kopírovat obsah, odkaz na zprávu nebo ji připnout. Odkaz vlož do vyhledávání ve stejné místnosti nebo pošli jako samostatnou zprávu. Otevře se jen v místní historii dané místnosti. Odkaz neobsahuje pozvánku ani přístupový klíč.
+
+BitWave 0.85.21 · Fluent Message 3.0
+
+- Hodiny u vlastní zprávy znamenají čekání, fajfka předání do fronty. Profilový obrázek se posouvá k poslednímu potvrzenému doručení a přečtení dané osoby. Šedý okraj označuje doručení, mentolový s fajfkou přečtení. Po kliknutí na čas nebo potvrzení uvidíš přímo pod zprávou i lidi, jejichž obrázek se už posunul dál. Starší potvrzení zůstanou označená dvojitou či mentolovou fajfkou.
+- V Nastavení → Chat a zprávy → Soukromí · Potvrzení zpráv zvolíš, jestli potvrzovat doručení, přečtení a jeho přesný čas. Výchozí je jen doručení mimo veřejné místnosti. V režimu Neviditelný se žádná potvrzení neposílají. Přečtení vyžaduje zobrazení rozbalené zprávy v aktivním chatu po dobu alespoň 850 ms.
+- Potvrzení se posílají autorovi šifrovaným spojením. Platí jen pro konkrétní verzi zprávy. Úprava původní potvrzení nepřenáší. Starší klienti potvrzení neposílají. Chybějící potvrzení neznamená, že zpráva nedošla.
+- Přehled je dočasný a drží až 1 024 verzí na konverzaci. Po zavření relace se neobnovuje z historie, záloh ani z místního počítadla nepřečtených zpráv. Zobrazení zprávy s přílohou nepotvrzuje stažení souboru.
+
+BitWave 0.85.20 · Fluent Chat 2.0
+
+- Nastavení vzhledu nabízí styly Fluent, Minimal a Compact, řádkování, velikost písma a avatarů. V okně od 1 200 bodů můžeš táhnout za okraj panelu místností nebo členů. Dvojklik obnoví šířku.
+- Dlouhé zprávy se rozbalují přímo v chatu. Panel Aa přidává nadpisy, seznamy a tabulky. Po vložení textu můžeš krátce změnit formát, dokud nezměníš text nebo schránku.
+- Při zapnutém zachování konceptů se text uložených místností automaticky ukládá do šifrovaného souboru rooms.drafts na tomto zařízení. Přílohy, soukromé konverzace a dočasné místnosti se takto neukládají. Po odeslání se koncept vyprázdní.
+- U vlastní zprávy dvojitá fajfka znamená, že alespoň jeden další klient oznámil stejnou verzi zprávy v historii. Nevypovídá o přečtení. V místnostech bez sdílené historie nemusí potvrzení přijít.
+- Náhled odkazu využívá pouze adresu ze zprávy, žádný web se automaticky nekontaktuje.
+
+BitWave 0.85.19 · Fluent Chat
+
+- U vlastní zprávy zůstávají jméno a čas u avatara vpravo. Dlouhé odstavce se čtou zleva. Nadpisy a odstavce mají samostatné rozestupy. Původní text a podpisy zůstávají zachované.
+- Dlouhý text se ve výchozím nastavení sbalí po 14 řádcích. Kliknutím na **Zobrazit celou zprávu** ho rozbalíš. Sbalování můžeš vypnout v **Nastavení → Chat a zprávy**.
+- Označ text myší a stiskni **Ctrl + C** pro zkopírování výběru s formátováním. Pravé tlačítko nad textem nabízí také prostý text a podnabídku **Kopírovat jako…** s Markdownem, HTML a citací. Akce v místnosti respektují dostupná oprávnění.
+- Tlačítko **Aa** otevře formátování i bez označeného textu. Nápověda u editoru se přizpůsobí zvolenému režimu odesílání.
+BitWave 0.85.18 · Formátování ve všech chatech
+
+- **Ctrl + V** zachová podporované formátování, odstavce i odsazení. **Ctrl + Shift + V** vloží původní text bez převodu. Přes **Ctrl + Alt + V** si zvolíš způsob vložení.
+- BitWave rozpozná tabulky z různých aplikací podle struktury dat. Poradí si s HTML, sloupci oddělenými tabulátory i jednoduchými daty CSV. Obrázky ze vzdálených odkazů se samy nenačtou.
+- Označený text můžeš formátovat přímo na liště editoru. **Ctrl + B** zapíše tučné písmo, **Ctrl + I** kurzívu, **Ctrl + Shift + X** přeškrtnutí, **Ctrl + E** krátký kód a **Ctrl + Shift + C** blok kódu. Pravé tlačítko na zprávě nabídne kopírování v různých formátech.
+- Zpráva může mít až **16 384 znaků** včetně značek Markdownu. Delší text můžeš odeslat po částech nebo uložit a přiložit jako TXT. Náhled a sedm dalších voleb najdeš v **Nastavení → Chat a zprávy**. Výchozí volby platí pro všechny chaty.
+- Pro dlouhé zprávy, formátování a nové nabídky souborů aktualizuj všechny účastníky. Starší zprávy zůstanou v původní podobě.
+
+BitWave 0.85.17 · Psaní odstavců v chatu
+
+- V místnostech i soukromých zprávách přidá Enter nový řádek. Pro nový odstavec stiskni Enter dvakrát. Zprávu nebo přílohy odešleš přes **Ctrl + Enter** nebo tlačítkem pro odeslání.
+- V **Nastavení → Chat a zprávy** si můžeš zvolit klasické odesílání Enterem. **Shift + Enter** vždy vloží nový řádek. Při výběru zmínky nebo emoji Enter potvrdí výběr. Vložení víceřádkového textu ani podržení klávesy nezpůsobí další odeslání.
+- Pole roste podle počtu řádků a zalomení textu. Výchozí maximum je osm řádků, při sdílení obrazovky čtyři. Delší text můžeš posouvat. V nastavení můžeš automatický růst vypnout, vybrat maximum od 2 do 12 řádků nebo skrýt nápovědu kláves.
+- Při přepínání otevřených chatů se zachová rozepsaný text i připravené přílohy. Tuto volbu můžeš vypnout. Po restartu se načtou předvolby editoru. Od verze 0.85.20 se text uložených místností může obnovit z místního šifrovaného konceptu.
+
+Více příloh v chatu
+
+- Přilož až 16 obrázků, videí a souborů najednou. Vyber je v dialogu přes **+** nebo **Soubor**, přetáhni do chatu nebo zkopíruj v Průzkumníku a vlož přes **Ctrl + V**. K výběru můžeš přidávat další položky.
+- Nad zprávou má každá příloha vlastní náhled a křížek. Odebrání jedné přílohy zachová ostatní, rozepsaný text i odpověď. Pokud se všechny nevejdou, projdi je pomocí šipek. U souborů můžeš jednotlivě upravit platnost.
+- Odeslání potvrď přes **Ctrl + Enter**, šipkou v místnosti nebo tlačítkem **Odeslat vše** v soukromé konverzaci. Přílohy se odesílají postupně jako samostatné zprávy. Popisek a případná odpověď patří k první příloze. Při chybě se fronta zastaví a už odeslané zprávy se neopakují.
+- V místnosti můžeš kliknutím zvětšit náhled vloženého obrázku. U videa se zobrazí snímek se symbolem přehrávání, u dokumentu ikona souboru. Když Windows miniaturu neposkytne, uvidíš ikonu podle typu.
+
+Sledování obrazovky s chatem vpravo
+
+- Po přijetí obrazu se otevře velký přehrávač. Vpravo přepínáš mezi chatem a členy. Přetáhni dělicí čáru pro změnu šířky panelu. BitWave si ji pamatuje na tomto zařízení pro každou uloženou místnost. Dvojklik na čáru obnoví výchozí šířku.
+- Dvojklik na video skryje nebo ukáže panel. Vrátíš ho i klávesou Esc. Při zavřeném panelu zůstává u videa počet nepřečtených zpráv. Tlačítkem Místnost se vrátíš k běžné navigaci.
+- Lišty se po třech sekundách nečinnosti skryjí. Pohybem myši nad obrazem je znovu ukážeš. Kolečkem obraz přiblížíš až čtyřikrát, tažením ho posuneš a kliknutím na procenta přiblížení zrušíš. Hlasitost sdílené aplikace lze upravit odděleně od hlasů.
+- Příchozí zprávy jsou vlevo a vlastní vpravo včetně soukromých konverzací.
+
+Oznámení a rychlé akce ve Windows
+
+- Najeď myší na ikonu BitWave na hlavním panelu. Pod náhledem okna můžeš otevřít nepřečtené zprávy, přijmout nebo odmítnout přímý hovor, ovládat mikrofon a poslech nebo zastavit sdílení.
+- Ikony na hlavním panelu a u hodin upozorní na nové zprávy a hovory. Když je BitWave na pozadí, můžeš otevřít chat i z oznámení Windows.
+
+Přílohy ze schránky
+
+- V místnosti stiskni Ctrl+V nebo Shift+Insert pro vložení snímku obrazovky, obrázku nebo více souborů z Průzkumníka. V soukromém chatu klikni do pole zprávy a vlož soubory z Průzkumníka. Obrázky se tam přenášejí jako soubory.
+- Videa se přenášejí jako soubory ke stažení. U nabídky si můžeš nastavit platnost.
+
+Živá změna velikosti sdíleného okna
+
+- Okno můžeš začít sdílet i při výšce pod 1080 px a měnit jeho rozměry během hovoru. Pro menší okna potřebují všichni diváci aktuální verzi.
+- Minimalizace pozastaví obraz. Po obnovení se obraz znovu rozběhne. Zapnuté sdílení zvuku aplikace pokračuje i při minimalizaci.
+
+Volitelné smazání profilu při odinstalaci
+
+- Instalace i odinstalace probíhají pod tvým účtem bez žádosti o oprávnění správce. Výchozí složka je `%LOCALAPPDATA%\Programs\BitWave`.
+- Spusť BitWave-win-Setup.exe a u rozpoznané instalace pro svůj účet zvol Odinstalovat… Zkontroluj verzi a složku a potvrď tlačítkem Odinstalovat BitWave. Pokud aplikace běží, nejdřív ji ukonči včetně ikony u hodin.
+- Výchozí odinstalace ponechá osobní data. Pro jejich odstranění zvol **Smazat i všechna místní data BitWave**, klikni na **Pokračovat…**, potvrď, že rozumíš následkům, a zvol **Smazat a odinstalovat**. Návrat zpět volbu zruší.
+- Smazání je nevratné. Pokud chceš později používat stejnou identitu nebo obnovit místnosti, nejprve je exportuj mimo profil. Profil pod tímto účtem Windows sdílejí i přenosné kopie. Odstraní se místní identita, klíče, kontakty, uložené místnosti, historie včetně příloh, nastavení a záznamy o přenosech.
+- Zůstanou samostatné soubory stažené na disk, vlastní exporty a kopie zpráv u jiných účastníků. Zůstává také oddělená ochrana aktualizací proti návratu ke starší verzi. Instalační program nemaže nerozpoznané soubory. Případné nedokončené čištění oznámí.
+- Novou volbu nabízí BitWave-win-Setup.exe i odinstalace z Nastavení Windows po instalaci nového spouštěče. Samotný balíček .bwupdate nemění spouštěč ani instalátor.
+
+- Šipkami, Alt + ← a Alt + → nebo bočními tlačítky myši se vrátíš do navštívených otevřených místností a na Domů. Rozepsané zprávy i hovory zůstanou v původní místnosti.
+- Z lišty přejdeš do hovoru, otevřeš statistiky sdílení nebo zastavíš vlastní vysílání i z jiného chatu.
+- Zvonek otevře centrum oznámení. Označení upozornění za přečtená ani vymazání seznamu nemění stav zpráv v chatu. Seznam se neukládá na disk.
+- Připínáček udrží hlavní okno nad ostatními. Volbu si BitWave zapamatuje. Centrum oznámení i připnutí najdeš také přes Ctrl + K.
+
+- Z titulkové lišty zmizelo vyhledávací pole. Volnou plochou můžeš okno přetáhnout nebo dvojklikem změnit jeho velikost. Rychlé hledání otevřeš přes Ctrl + K i na obrazovce Domů.
+
+- V záhlaví místností se nad seznamem pohybuje sinusová vlna s polární září. Zpomalená smyčka trvá při výchozí rychlosti 12 sekund. Záře se přizpůsobí motivu a při sbalení panelu se zastaví.
+- V nastavení vzhledu můžeš vypnout pohyb, změnit intenzitu Acrylic nebo zapnout reakci vlny na hlas v aktuální místnosti. Při sdílení obrazovky a při omezení pohybu je záře statická.
+- Nová zpráva nebo příchod člena aktuální místnosti krátce rozjasní vlnu podle nastavení oznámení.
+
+- V záhlaví a za logem se plynule pohybuje polární záře. Mentolová sinusová vlna a modrofialové paprsky tvoří pětisekundovou smyčku. Potvrzení dokončení a znělka se přehrají jen jednou.
+
+- S logem po úspěšném dokončení instalace, vytvoření přenosné kopie, aktualizaci nebo opravě zazní krátká znělka. Vypneš ji předem tlačítkem reproduktoru v horní liště instalátoru. Volba platí pro tento běh instalátoru a nemění hlasitost Windows. Při vypnutých animacích začne zvuk bez úvodní prodlevy.
+
+- Po dokončení instalace tě přivítá krátká animace. BitWave můžeš spustit hned nebo instalátor zavřít. Pokud máš ve Windows vypnuté animace, uvidíš rovnou výsledný obrázek. Cestu ke složce najdeš u čísla verze.
+
+- Nové ikony a krátké nápovědy v češtině i angličtině vysvětlují volby instalace, kontroly a obnovu souborů. Najeď na ovládací prvek myší nebo ho vyber klávesou Tab. Nápovědu skryješ klávesou Esc.
+- Instalátor rozpozná existující instalaci a nabídne aktualizaci nebo opravu. Před opravou ukáže počet odlišných a chybějících souborů.
+- V podrobnostech uvidíš grafickou kartu a podporu AV1 pro vysílání a příjem. Diagnostiku můžeš uložit bez údajů z profilu.
+- Při selhání výměny souborů se instalátor pokusí obnovit původní soubory. Nastavení místností, klíče a historii oprava nemění.
+
+Pro nový instalátor a spouštěč použij BitWave-win-Setup.exe. Aktualizace .bwupdate mění pouze klienta.
+
+
+## Přizpůsobení místnosti
+
+V připojené místnosti otevři **… → Nastavení místnosti**. V levém sloupci jsou dvě skupiny.
+
+- **Jen pro mě** zahrnuje místní pojmenování, oblíbené, obnovení připojení, vzhled, oznámení, hovor, zvukové pozadí a video. Mezi těmito stránkami můžeš přecházet bez ukládání. **Uložit** potvrdí změny v celé skupině. Bez připojení jsou dostupné osobní volby pro uloženou místnost.
+- **Pro členy místnosti** zahrnuje vlastní profil, společný vzhled, role a přístup. Přezdívku, avatar i ostatní sdílené změny potvrď přes **Zveřejnit**. Zveřejníš vždy jen otevřenou kartu. Přístup měníš přímo v jeho formuláři.
+
+Při zavření nebo změně stránky s neuloženým návrhem můžeš pokračovat v úpravách nebo ztrátu návrhu potvrdit. **Zahodit změny** po potvrzení obnoví uložené osobní volby nebo poslední přijatou verzi karty. Při souběžné změně stejné karty nebo oprávnění si nejprve zkopíruj rozepsaný text.
+
+- **Vzhled místnosti** nastaví název v záhlaví, čtyřznakovou značku, ikonu, banner, motiv s vlastní barvou, vzor chatu, průsvitnost, záři a volbu zvukového pozadí. Název v katalogu a osobní pojmenování se nemění. Vypnuté pozadí zůstane vypnuté.
+- **Uvítání** obsahuje popis, uvítací text, pravidla a obrázek karty s pozvánkou. Karta je dostupná po vstupu. **Pozadí chatu** mění pozadí konverzace.
+- **Profil a banner** doplní text o tobě, banner, barvu, pulzování a vstupní tón. Přezdívku a avatar najdeš v **Jméno a avatar**. Tón zazní při vstupu, pokud tě zařízení příjemce už zná a má povolená upozornění.
+- **Emoji a zvuky** umožní přidat osm obrázků a vybrat vestavěné zvuky nebo až čtyři vlastní klipy WAV o celkové délce jedné sekundy. Vstupem je 16bitové PCM, mono či stereo, 12 až 96 kHz, do 1 MiB. V **O místnosti a profily** přehraješ zvuk jen u sebe. Samolepku odešleš po potvrzení jako běžný obrázek v chatu. Animace se v odeslané samolepce nezachová.
+- Pro obrázky použij PNG, JPEG, GIF nebo WebP do 3 MiB. Klient je ořízne na střed. Statický banner má po úpravě 288 × 72 bodů a ikona 48 × 48. Animace mají poloviční rozměry a nejvýše čtyři snímky. Na kartě **Můj vzhled** můžeš ignorovat společný vzhled a uvítání nebo vypnout zvuky vybrané členy.
+
+### Kdo smí měnit nastavení
+
+Vlastník nové místnosti může přes **Role a práva** vytvořit až 12 rolí, upravit jejich jména, pořadí, symboly, barvy a přechody. Každé identitě může přidělit jednu roli. Bez přiřazení platí výchozí role. Změna přezdívky práva nemění. Pouze vlastník spravuje role a přístup. Každý člen smí upravovat jen svůj profil.
+
+| Výchozí role | Vzhled a pozadí chatu | Uvítání | Emoji a zvuky | Sdílení obrazovky |
+| --- | --- | --- | --- | --- |
+| Administrátor | Ano | Ano | Ano | Ano |
+| Moderátor | Ne | Ano | Ano | Ano |
+| Člen | Ne | Ne | Ne | Ano |
+| Host | Ne | Ne | Ne | Ne |
+
+Odebrání oprávnění zastaví probíhající sdílení po přijetí změny. Role neomezují čtení zpráv ani hovory a nedávají právo upravovat cizí zprávy. Při přerušení sítě se členové řídí posledním ověřeným stavem. Odebrání oprávnění nesmaže data, která již získali.
+
+### Původ, synchronizace a obnova
+
+Nové místnosti vážou zakladatele na identifikátor místnosti nebo na vlastníka přístupové epochy. Důkaz se předává uvnitř šifrovaného spojení. Podepsaná nastavení mají samostatný Merkle DAG s aktuálními záznamy. Každá změna odkazuje na předchozí verzi své karty, delegované změny navíc na konkrétní pravidla. Při souběhu vítězí vyšší revize a při shodě rozhodne otisk podpisu. Klient uchovává poslední ověřené verze, neúplná historie úprav designu se nedá použít jako auditní deník. Původní DAG zpráv se nemění.
+
+Podpisy Ed25519 a ML-DSA-65 ověřuje každý klient. Vlastník nemusí zůstat online. Další člen s kopií může předat nastavení novému příchozímu. V režimu bez sdílené historie předává každý jen svůj vlastní profil. Uložená místnost ukládá nejvýše 24 rozšířených profilů a 128 přiřazení rolí. Soubory nastavení chrání stejný mechanismus jako historii.
+
+Záloha místnosti ve formátu 5 obsahuje i podepsané nastavení. Starší zálohy jsou nadále čitelné. Pro návrat k právům vlastníka obnov také původní identitu. Při změně hesla stejným vlastníkem zůstanou role a vzhled zachované. Při převodu vlastnictví se obnoví výchozí nastavení. Ostatní členové mohou v nové epoše znovu zveřejnit svůj profil.
+
+## Přechod na nový profil BitWave
+
+Před prvním spuštěním si zazálohuj identitu a místnosti a ukonči starou aplikaci i v oznamovací oblasti. U přenosné verze rozbal celý ZIP včetně složky `media` do samostatné složky.
+
+BitWave při prvním spuštění přejmenuje celou původní složku profilu na `%LOCALAPPDATA%\BitWave`. Identita, historie, nastavení i zašifrované soubory zůstanou beze změny. Původní verze přemístěný profil nenajde a může založit další. Pokud už existují obě složky, BitWave spuštění zastaví a ukáže jejich cesty. Než se rozhodneš, který profil ponechat, zálohuj obě složky zvlášť.
+
+Nové zálohy mají přípony `.bwidentity` a `.bwroom`. Obnova dál přijímá `.wridentity`, `.wrwallet` a `.wrroom`. Síťové proměnné s předponou `BITWAVE_` mají přednost před původními názvy.
+
+## Motivy, písmo a navigace
+
+V **Nastavení → Vzhled** jsou tři stránky.
+
+- **Motiv a písmo** mění barvy celé aplikace. Výchozí motiv je Fluent Dark. Další možnosti jsou Emerald, Ocean, Midnight, Graphite a OLED s černým pozadím. Přepínač **Vlastní barva zvýraznění** otevře výběr barvy. Příliš tmavý odstín se pro zobrazení zesvětlí. **Obnovit motiv** vrátí výchozí barvy bez změny písma a rozložení. Můžeš přepínat mezi Segoe UI a vestavěným písmem a upravit velikost textu zpráv v místnostech i soukromých chatech od 14 do 21 bodů.
+- **Navigace** umožňuje vypnout titulkovou lištu BitWave a zvolit chování seznamu členů. Dvojklikem na volnou část titulkové lišty přepneš maximalizaci okna. Zavření okna respektuje nastavení oznamovací oblasti.
+- **Chat** nastavuje výchozí pozadí, barevné zvýraznění vlastních zpráv, vzor a hustotu chatu. Volba **Dle motivu** přebírá barvy aplikace. V jednotlivých místnostech dál fungují osobní volby.
+
+### Fluent Design a barvy
+
+Kliknutím na logo BitWave v levém horním rohu rozbalíš názvy sekcí. Se systémovou titulkovou lištou použij tři vodorovné čáry. Bublina otevře místnosti, obálka soukromé zprávy a telefon členy s hlasovým chatem. Pod ikonou hodin je historie místností s rychlým hledáním. Přes ozubené kolečko otevřeš nastavení aplikace, přes tři tečky v záhlaví chatu nastavení místnosti.
+
+Ve všech motivech používá záře barvu vybraného motivu nebo vlastní zvýraznění. Pozadí Acrylic kombinuje průsvitnou vrstvu s polární září uvnitř aplikace. BitWave vytvoří texturu jednou a znovu ji používá. Nemá v ní přístup k obsahu plochy Windows ani ostatních oken. V **Nastavení → Vzhled → Motiv a písmo** nastav intenzitu od 0 do 100 %. Výchozí hodnota je 80 %. Při 0 % zůstane jednobarevné pozadí.
+
+Volba **Animovat záři** je ve výchozím nastavení zapnutá. Když ji vypneš, záře zůstane statická se zvolenou intenzitou. BitWave si volbu pamatuje po restartu. Animace respektuje nastavení **Omezit pohyb** v aplikaci i v místnosti. Při sdílení obrazovky, měření výkonu, minimalizaci nebo přepnutí do jiné aplikace se pozastaví. Úvodní obrazovka, chat, nastavení, přátelé a záhlaví dialogů sdílejí jednu texturu a společné časování. V instalátoru se vlna krátce pohybuje po otevření a při instalaci. Samotné video, fotografie a náhledy sdílení zůstávají bez barevného překryvu.
+
+Čtvercové profilové fotografie jsou výřezem z původního obrázku. Data profilů a podepsaná historie zůstávají stejná.
+
+| Šířka okna v logických bodech | Seznam místností včetně lišty | Členové a hlasový chat |
+| --- | --- | --- |
+| 860–999 | Lišta 60 bodů, seznam přes chat | Přes chat |
+| 1 000–1 199 | 264 bodů | Volitelně 220 bodů |
+| 1 200–1 439 | 296 bodů | Automaticky 244 bodů |
+| Od 1 440 | 316 bodů | Automaticky 264 bodů |
+
+Vlastní zprávy jsou vpravo a zprávy ostatních vlevo. Sloupec konverzace má nejvýše 900 bodů. Text v něm zabírá nejvýše 72 % šířky řádku, náhled fotografie 75 %. U delších vlastních zpráv je jméno nad prvním slovem a linka ho spojuje s portrétem napravo. Fajfka u reakce znamená, že jsi ji přidal i ty. Omezení šířky neplatí pro sdílenou obrazovku.
+
+**Hlasový chat** ukazuje účastníky už před vstupem. Připojíš se se ztlumeným mikrofonem. Během hovoru rozklikni řádek kvality pro podrobnosti. U místnosti jde o nejvyšší naměřené hodnoty odezvy a ztrát odchozích paketů ze spojení QUIC. Pomlčka označuje chybějící měření. Kliknutím na člena s dostupnou identitou nastavíš jeho hlasitost. V dočasné místnosti úprava platí jen po dobu návštěvy. Soukromá zpráva a volání jsou dostupné u přátel.
+
+Dekorativní animace se vypínají při omezení pohybu, na pozadí a během sdílení obrazovky. Stav hovoru a mluvícího člena zůstává viditelný.
+
+### Rychlé hledání
+
+Na obrazovce Domů i v místnosti stiskni **Ctrl + K** nebo klikni na ikonu hodin v levém pruhu. Můžeš vyhledat místnosti, lidi a funkce. V otevřené místnosti můžeš hledat také v jejích zprávách. Hledání názvů funguje i bez české diakritiky. K výběru slouží šipky, Enter a myš. Esc dialog zavře. BitWave si v paměti drží identifikátory až osmi nedávno otevřených běžných místností, dokud aplikaci nezamkneš nebo neukončíš. Dotazy neukládá na disk.
+
+V místnosti se nejdřív zobrazí shody v naposledy načtené části chatu. Přes **Prohledat všechny zprávy** přejdeš s dotazem do dostupné lokální historie této místnosti. Při vypnutých náhledech oznámení a při sdílení celé obrazovky rychlé hledání skryje text nalezených zpráv. Stávající **Ctrl + F** otevře přímo hledání v chatu.
+
+### Oblíbené místnosti
+
+Hvězdičkou v seznamu připni uloženou místnost. Pořadí změníš přetažením řádků na kartě **Oblíbené**. Stejné možnosti najdeš po kliknutí pravým tlačítkem na oblíbenou místnost. Přetažení řádku do složky funguje samostatně. Pořadí se ukládá lokálně s ochranou profilu a nemění historii návštěv. Najeď na řádek místnosti pro náhled stavu hovoru, sdílení, nepřečtených zpráv a dostupných členů.
+
 ## Rozložení místnosti
 
-- **Vpravo** najdeš členy otevřené místnosti, jejich avatary a stav hovoru. Zelený rámeček ukazuje, kdo mluví. Najeď na člena myší a uvidíš stav mikrofonu i způsob připojení. Křížkem seznam skryješ. Tlačítko s postavami a počtem členů v záhlaví ho znovu otevře.
-- **Vlevo** přepínáš mezi připojenými a uloženými místnostmi. Každá se zobrazí jen jednou. Číslo v zeleném odznaku ukazuje nepřečtené zprávy. Najeď na řádek a hvězdičkou změň oblíbené. Pravým tlačítkem otevřeš nastavení a přiřazení do složky.
+- **Vlevo** otevřeš **Přátele**, **Soukromé zprávy** a **Přenosy**. Čísla ukazují čekající žádosti, nepřečtené zprávy a nedokončené přenosy. V přenosech vidíš původní fronty podle místností a přímých chatů. Změny v nich platí hned, i když máš otevřenou jinou místnost.
+- **Místnosti** ukazují připojené i uložené místnosti bez duplicit. V řádku najdeš nepřečtené zprávy, hovor i sdílení. Najeď na řádek a hvězdičkou změň oblíbené. Uloženou místnost přetáhni na složku nebo ji přiřaď z nabídky pravého tlačítka.
+- **Vpravo** se členové automaticky zobrazí od šířky 1 200 bodů. Volba **Zobrazovat** je ponechá i od šířky 1 000 bodů. Panel otevřeš přes ikonu telefonu vlevo. Pod 1 000 bodů se otevře přes chat a zavře se také přes Esc nebo kliknutím mimo panel. Přes profil člena můžeš otevřít kontakt, napsat příteli nebo mu zavolat.
 - **Hledat místnost** funguje i bez české diakritiky. Když zrovna nepíšeš, stiskni **/** a zadej název. Enter otevře první výsledek. Když nic nenajdeš, můžeš překlep rovnou opravit. Esc zruší hledání. Pokud byl seznam před stisknutím **/** sbalený, po zrušení hledání nebo výběru místnosti se znovu sbalí. Filtry **Oblíbené** a **Složky** zúží výběr.
-- Tlačítkem vedle loga seznam sbalíš na ikony připojených a oblíbených místností. V úzkém okně se seznam vysune přes chat. Zavřeš ho výběrem místnosti, kliknutím mimo seznam nebo klávesou Esc. Dokud je seznam vysunutý nebo spravuješ složky, zprávy v zakrytém chatu zůstávají nepřečtené. Ovládání hovoru dole je dál dostupné.
-- BitWave si po restartu pamatuje ruční sbalení seznamu místností a skrytí členů. Automatické zúžení panelu podle šířky okna tuto volbu nemění.
-- **Dole** najdeš profil, nastavení zvuku, poslech, mikrofon, sdílení obrazovky a Přátele. Zeleným sluchátkem se připojíš k hovoru s vypnutým mikrofonem. Červeným zavěsíš. Pokud voláš nebo sdílíš v jiné místnosti, kliknutím na její název se vrátíš. Vedle nastavení zvuku dál vidíš typ otevřené místnosti a počet lidí v jejím hovoru. Oranžová ikona monitoru v seznamu místností označuje tvoje vlastní sdílení. Tlačítko úplně vpravo opustí otevřenou místnost.
-- **V záhlaví** najdeš hledání, připnuté zprávy, nastavení a kopírování pozvánky. Posuvníky vedle názvu otevřou nastavení místnosti, ozubené kolo otevře nastavení aplikace. Najeď na odznak **999+** pro přesný počet nepřečtených zpráv. Kliknutím přejdeš k první nepřečtené zprávě.
+- Seznam sbalíš přes bublinu na levé liště. V úzkém okně se seznam vysune přes chat. Zavřeš ho výběrem místnosti, kliknutím mimo seznam nebo klávesou Esc. Dokud je seznam vysunutý nebo spravuješ složky, zprávy v zakrytém chatu zůstávají nepřečtené. Ovládání hovoru ve spodní liště zůstává dostupné.
+- BitWave si po restartu pamatuje ruční sbalení seznamu místností a tvoji volbu zobrazení členů. Dočasné panely v úzkém okně ani automatické přizpůsobení tyto volby nemění. Výchozí chování obnovíš v **Nastavení → Vzhled → Navigace → Seznam členů → Automaticky**.
+- **Dole** najdeš profil, nastavení aplikace, poslech, mikrofon, sdílení obrazovky a hovor. K hovoru se připojíš se ztlumeným mikrofonem. Pokud voláš nebo sdílíš v jiné místnosti, ovládání zůstává dostupné a kliknutím na její název se vrátíš.
+- **V záhlaví** najdeš hledání, připnuté zprávy a soubory. Pozvánku zkopíruješ přes **Pozvat přátele** pod členy nebo z nabídky místnosti. Heslo předej zvlášť. Kliknutím na počet nepřečtených zpráv přejdeš k první z nich. Nabídku včetně **Opustit místnost** otevřeš třemi tečkami.
+- Při sledování cizího sdílení tlačítkem s úhlopříčnými šipkami skryješ panely a chat. Opětovné kliknutí nebo Esc vrátí původní rozložení.
 
-## Osobní nastavení místností v 0.66.0
+## Osobní nastavení místností
 
-Klikni na ikonu posuvníků vedle názvu chatu, na řádku v levém panelu nebo v seznamu **Moje místnosti**. Uložené místnosti můžeš nastavit i bez připojení. U již připojené místnosti se otevře její chat. Probíhající hovor a sdílení zůstanou v původní místnosti.
+Klikni na název chatu a vyber **Nastavení místnosti**. Do nastavení se dostaneš i z řádku v levém panelu nebo v seznamu **Moje místnosti**. Uložené místnosti můžeš nastavit i bez připojení. U již připojené místnosti se otevře její chat. Probíhající hovor a sdílení zůstanou v původní místnosti.
 
-- **Výchozí** přebírá aktuální nastavení aplikace. Kliknutím přepneš volbu na **Vlastní**. Dalším kliknutím vrátíš dědění. **Obnovit výchozí na této kartě** zruší jen přepisy zvolené kategorie. Změny potvrď přes **Uložit**. Křížek nebo Esc neuložené osobní volby zahodí.
-- **Vzhled** nabízí náhled barev, vzor a krytí pozadí, jas, kompaktní zprávy a omezení pohybu. Výchozí motiv nastavíš v aplikaci pod **Vzhled chatu**.
+- **Výchozí** přebírá aktuální nastavení aplikace. Kliknutím přepneš volbu na **Vlastní**. Dalším kliknutím vrátíš dědění. **Obnovit výchozí na této kartě** zruší jen přepisy zvolené kategorie. Změny potvrď přes **Uložit**. Při zavření křížkem nebo klávesou Esc tě BitWave před zahozením rozepsaných změn požádá o potvrzení.
+- **Obrázek místnosti · Jen pro tebe** umožňuje vybrat, zkontrolovat a uložit vlastní obrázek do záhlaví i seznamu místností. Uvidíš ho jen na tomto zařízení. V dočasné místnosti vydrží jen v záhlaví do odchodu. Obrázek nemění profilovou fotku posílanou ostatním.
+- **Můj vzhled** nabízí náhled barev, vzor a krytí pozadí, jas, kompaktní zprávy a omezení pohybu. Výchozí motiv nastavíš v aplikaci pod **Vzhled → Chat**.
 - **Oznámení** umožní ztišit místnost na hodinu, osm hodin, den nebo trvale. Lze ponechat jen zmínky a odpovědi na vlastní zprávy dostupné v načtené části chatu. Ztišení zachová počítadlo nepřečtených zpráv. Soukromé zprávy přátel mají samostatná upozornění.
 - **Hovor** upraví poslech, citlivost, potlačení šumu, ozvěny a špiček, prostorový zvuk, vyrovnání hlasitosti a Push to Talk. Volitelné automatické připojení při zahájení hovoru funguje jen v aktivním chatu s volným zvukem. Mikrofon zůstane vypnutý. Při změně režimu Push to Talk během hovoru mikrofon znovu ručně povol.
-- **Pozadí** přebírá zvukové pozadí aplikace nebo nabízí vlastní stopu s hlasitostí či ticho.
+- **Zvukové pozadí** přebírá zvukové pozadí aplikace nebo nabízí vlastní stopu s hlasitostí či ticho.
 - **Video** nastaví rozlišení, FPS, datový tok, režim barev, adaptivní přenos a volitelné otevření obrazu v obraze při minimalizaci. Zdroj a zvuk sdílení vybíráš znovu při každém spuštění. Automatický poslech a automatický obraz v obraze jsou ve výchozím stavu vypnuté.
-- **Obecné** je dostupné po vstupu. Správa pozvánek, hesla, profilu a připojení používá dosavadní pravidla.
+- **Můj seznam** otevřeš po vstupu. Upravíš tu místní název, oblíbené, připojování a přeposílání dat. Pozvánky, heslo a stav zabezpečení najdeš pod **Přístup**.
 
 Osobní volby se ukládají do chráněného místního souboru `rooms.ambience` podle identity místnosti. Stejné názvy se nesmíchají. Při zapomenutí místnosti se její volby odstraní. U dočasné návštěvy zůstanou pouze v paměti. Starší volby zvukového pozadí se načtou i po aktualizaci. Po zápisu nového formátu je starší verze aplikace nepřečte. Osobní volby se neposílají ostatním a nejsou součástí přenosné zálohy místnosti.
 
 ## Přátelé a soukromé hovory
 
-Na úvodní obrazovce je tlačítko **Přátelé** vedle loga. V místnosti ho najdeš ve spodní liště.
+Seznam přátel otevřeš ikonou dvou lidí v levé navigaci. Na domovské obrazovce můžeš také kliknout na jméno připojeného přítele a otevřít soukromý chat.
 
 1. Oba otevřete stejnou místnost v této verzi BitWave. V části **Přátelé → V této místnosti** vyber člověka a klikni na **Poslat žádost**. Kliknutím na ID zkopíruješ celý veřejný klíč. Přezdívka se může měnit nebo být v každé místnosti jiná.
 2. Druhá strana vybere žádost a klikne na **Přijmout**. Pokud jste se mezitím odpojili, znovu se potkejte ve společné místnosti, aby se potvrzení doručilo. U staršího klienta bez podpory přátel žádost zůstane čekat.
@@ -120,14 +368,14 @@ Od 0.64.0 má před obnovením přednost zámek aplikace nebo Windows, uspání 
 
 - Při ukončení nech otevřené chaty, do kterých se chceš vrátit. Při dalším spuštění, i do oznamovací oblasti, se BitWave připojí ke všem těmto místnostem. Zachová pořadí karet, přezdívku v každé místnosti a poslední vybraný chat. Mikrofon, hovor ani vysílání obrazovky se nespustí.
 - **Opustit místnost** vyřadí danou kartu z příštího startu. Místní historie zůstane dostupná. Křížek okna jen skryje aplikaci do oznamovací oblasti. Pro úplné ukončení použij nabídku ikony u hodin.
-- V **Nastavení místnosti** můžeš vypnout **Po restartu obnovit připojení** a změnu uložit. Volba platí pro tuto místnost i při dalším ručním připojení. **Tuto návštěvu neukládat** vynechá aktuální návštěvu i z obnovy. Obnovení veřejné místnosti obnoví i její nabídku v LAN a DHT.
+- V **Nastavení místnosti** můžeš vypnout **Po restartu obnovit připojení** a změnu uložit. Volba platí pro tuto místnost i při dalším ručním připojení. Vypnutí volby **Zapamatovat místnost na tomto zařízení** vynechá aktuální návštěvu i z obnovy. Obnovení veřejné místnosti obnoví i její nabídku v LAN a DHT.
 - Při přechodu ze starší verze se převezme původní volba automatického otevření jedné místnosti. Ostatní uložené místnosti otevři jednou ručně. Neplatné přístupy BitWave přeskočí. Nedostupnost jedné místnosti nezastaví připojování ostatních.
-- Seznam karet se ukládá průběžně do souboru `%LOCALAPPDATA%\OzvenaP2P\rooms.tabs` chráněného účtem Windows přes DPAPI. Obsahuje identifikátory a pořadí místností, výběr karty a vypnuté obnovy. Přístupy i přezdívky pocházejí z místního seznamu místností. Seznam karet není součástí přenosných záloh.
+- Seznam karet se ukládá průběžně do souboru `rooms.tabs` chráněného účtem Windows přes DPAPI. Obsahuje identifikátory a pořadí místností, výběr karty a vypnuté obnovy. Přístupy i přezdívky pocházejí z místního seznamu místností. Seznam karet není součástí přenosných záloh.
 
 ## Více připojených místností v 0.58.0
 
 1. V otevřeném chatu klikni vlevo dole na **+ Přidat místnost** nebo na **+** ve sbaleném panelu. Můžeš otevřít uloženou místnost, přijmout pozvánku, vyhledat veřejnou místnost nebo vytvořit novou.
-2. Mezi připojenými místnostmi přepínáš v levém panelu. Delší seznam posuneš kolečkem myši. Na úvodní obrazovce zůstávají otevřené místnosti ve spodní liště. Opětovné otevření stejné místnosti vybere už otevřený chat.
+2. Mezi připojenými místnostmi přepínáš v levém panelu. Delší seznam posuneš kolečkem myši. Na domovské obrazovce najdeš přehled otevřených místností. Opětovné otevření stejné místnosti vybere už otevřený chat.
 3. **Opustit místnost** odpojí jen zobrazenou místnost. Ostatní chaty zůstanou připojené.
 
 Každá místnost si během přepínání drží vlastní spojení, přezdívku, rozepsanou zprávu, historii a počty nepřečtených zpráv. Zprávy přicházejí i na pozadí. Kliknutí na upozornění v aplikaci otevře odpovídající chat. Ikona u hodin ukazuje součet nepřečtených zpráv připojených místností. Koncepty se při opuštění místnosti nebo ukončení aplikace zahodí.
@@ -155,7 +403,7 @@ Na výběr je **Drift** (jemné tóny), **Rainfall** (déšť za oknem), **Tide*
 
 - **Všechny místnosti** určuje společnou volbu. Po nové instalaci je přehrávání vypnuté a připravený je Drift na 28 %. Po aktualizaci se zachová původní zapnutí a hlasitost Driftu.
 - **Tato místnost → Výchozí** přebírá společné nastavení včetně dalších změn. Výběrem karty nebo změnou hlasitosti přepneš místnost na **Vlastní**. **Ticho** umlčí pozadí jen tady. Režim **Vlastní** obnoví poslední místní zvuk a hlasitost.
-- Volba pro každou uloženou místnost zůstane i po restartu, přejmenování nebo změně hesla. BitWave ji ukládá pod účtem Windows do `%LOCALAPPDATA%\OzvenaP2P\rooms.ambience` s ochranou DPAPI. Do pozvánek a přenositelných záloh se nepřidává. Při zapomenutí místnosti se volba odstraní. V místnosti bez ukládání platí jen do odchodu.
+- Volba pro každou uloženou místnost zůstane i po restartu, přejmenování nebo změně hesla. BitWave ji ukládá pod účtem Windows do `rooms.ambience` v datové složce BitWave s ochranou DPAPI. Do pozvánek a přenositelných záloh se nepřidává. Při zapomenutí místnosti se volba odstraní. V místnosti bez ukládání platí jen do odchodu.
 - Zvuk hraje na zvoleném výstupu, má vlastní hlasitost 0–100 % a BitWave jej nepřidává do odesílaných dat. Při použití reproduktorů může jejich zvuk zachytit mikrofon.
 - V tichém hovoru pozadí pokračuje. Jakmile začneš mluvit ty nebo někdo, koho posloucháš, hlasitost pozadí klesne k nule během 120 ms. Po 1,5 s ticha se během 1,2 s vrátí. Pozadí se ztiší i při testu mikrofonu a po celou dobu sdílení obrazovky v místnosti, včetně sdílení bez zvuku.
 - Při příchodu se kolem avataru rozběhne vlna, při odchodu řádek zmizí během 180 ms. Nové zprávy se lehce vysunou. U načtené historie se přechod neopakuje. První snímek sdílení se zobrazí plynule během 240 ms.
@@ -174,10 +422,10 @@ Oba soubory mají shodný obsah a podpis. Stačí stáhnout jeden. Nová verze d
 
 ## Změna hesla a zneplatnění přístupu v 0.54.0
 
-Pro správu přístupu aktualizujte všechny účastníky na verzi 0.54.0 nebo novější. Před převodem ulož zálohu místnosti a zvlášť zálohu identity vlastníka. Po změně neotvírej aktualizovaný profil starší verzí aplikace.
+Pro správu přístupu aktualizujte všechny účastníky na verzi 0.83.0 nebo novější. Před převodem ulož zálohu místnosti a zvlášť zálohu identity vlastníka. Po změně neotvírej aktualizovaný profil starší verzí aplikace.
 
 1. V uložené místnosti otevři **Nastavení místnosti → Zabezpečení a přístup**. Novou místnost s heslem spravuje identita zakladatele. Pro běžný provoz není nutná její přítomnost.
-2. U starší soukromé místnosti `oz5-` nebo `bw1-` se nejprve domluvte na jednom vlastníkovi a dokončete synchronizaci včetně offline zpráv. Zvolený člen použije **Převést místnost pod mou identitu**. Původní síť nedokládá totožnost zakladatele. Členové si mimo BitWave ověří úplný otisk prvního vlastníka a potvrdí ho při vstupu. Dvě nezávislé migrace vytvoří odlišné větve. Staré pozvánky `oz4-` tento převod nepodporují.
+2. U nové soukromé místnosti bez hesla může ověřený vlastník použít **Přidat heslo a vyměnit pozvánku**. U starší místnosti bez ověřitelného vlastníka zvol v **Nastavení místnosti → Profil a banner** možnost **Připravit novou spravovanou místnost…**. Původní místnost zůstane připojená. Novou založ po kontrole názvu, přístupu a pravidel historie. Zprávy se mezi nimi nekopírují.
 3. Vlastník vybere **Změnit heslo a zneplatnit přístupy**, dvakrát zadá novou frázi a potvrdí odpojení ostatních. Při pouhém zneplatnění pozvánek může znovu zadat dosavadní heslo. Vždy vznikne nový náhodný klíč. Pokud původní heslo někdo zná, použij jinou frázi.
 4. Po opětovném otevření dej **Kopírovat pozvánku**. Nový kód `bw2-` a heslo předej odděleně pouze lidem, kteří mají mít další přístup. Předávání oprávnění dál nemůže BitWave technicky zabránit. Aktuální záloha místnosti má hodnotu uloženého přístupu.
 5. Pro **Převést vlastnictví** vyber připojeného člena, porovnej s ním celý otisk a potvrď převod s novým heslem. Předej mu nový kód a heslo. Předchozí vlastník zůstává řadovým členem. Pokud má přijít i o přístup, nový vlastník po synchronizaci provede další změnu hesla. Bez podpisových klíčů vlastníka nelze vydat další platnou změnu.
@@ -187,16 +435,16 @@ Pro správu přístupu aktualizujte všechny účastníky na verzi 0.54.0 nebo n
 Každá epocha používá samostatný klíč pro připojení, vyhledávání a šifrování spojení. Podepsaná změna obsahuje vazbu na předchozí epochu, identitu vlastníka, otisk přístupového klíče a kontrolní bod Merkle DAG. Autor ji podepíše kombinací Ed25519 a ML-DSA-65. Identifikátor historie, původní podpisy a vazby zpráv zůstávají stejné. Nové uzly obsahují v podepsaných datech i otisk epochy.
 
 - Kontrolní bod potvrzuje počet událostí, otisk seřazených identifikátorů a konce větví. Klient, který seznam nemá, si ho vyžádá při navázání šifrovaného spojení. Úplná místní historie se stejným kontrolním bodem se použije znovu. Při odlišné historii vznikne oddělený archiv. Původní větev je v seznamu přístupná jako **Jen historie**. Neodeslané zprávy můžeš po novém přihlášení ručně zkopírovat a odeslat znovu. Staré události mimo kontrolní bod se automaticky nepřipojí.
-- BitWave před změnou dokončí zápis archivu. Informaci o poslední přijaté epoše ukládá pod účtem Windows do složky `OzvenaP2P/epochs`. Při přerušení zápisu dokončí převod uložené místnosti při dalším spuštění. Při nedostatku místa nejdřív uvolni místo a restartuj aplikaci. Nemaž soubory profilu. Známou starší pozvánku ani starší zálohu nelze použít k přepnutí zpět. Záznam o poslední epoše zůstává i po zapomenutí místnosti.
+- BitWave před změnou dokončí zápis archivu. Informaci o poslední přijaté epoše ukládá pod účtem Windows do složky `epochs` v datové složce BitWave. Při přerušení zápisu dokončí převod uložené místnosti při dalším spuštění. Při nedostatku místa nejdřív uvolni místo a restartuj aplikaci. Nemaž soubory profilu. Známou starší pozvánku ani starší zálohu nelze použít k přepnutí zpět. Záznam o poslední epoše zůstává i po zapomenutí místnosti.
 - Oznámení o rotaci dostávají právě připojení členové spravované místnosti. Při odpojení, ztrátě oznámení, prvotní migraci nebo na čistém počítači mohou lidé se starými údaji dál otevřít původní větev. Neuvidí provoz nové epochy. Dříve stažená data nelze vzdáleně smazat. Současné změny z více kopií stejné identity mohou vytvořit konflikt. Prováděj změny na jednom zařízení.
 - Pozvánka obsahuje šifrovaný řetězec změn. U migrace se před zadáním hesla zobrazí otisk prvního vlastníka. Počítej s přibližně 8 tisíci znaky na epochu a předej vždy celý kód. Tato verze podporuje nejvýše 128 epoch v řetězci a kontrolní bod pro rotaci nejvýše 16 777 216 událostí. Tyto meze omezují změnu přístupu. Zprávy se kvůli nim nemažou.
 
 ## Heslo pro soukromé místnosti
 
-1. Vyber **Vytvořit → Soukromá** a zapni **Heslo**. Klikni na **Pokračovat k heslu**, zadej dvakrát stejnou frázi a vyber **Vytvořit s heslem**. Použij alespoň 12 znaků bez započtení okrajových mezer. Při zadání záleží i na mezerách.
-2. Zkopíruj pozvánku `bw2-` a heslo předej jinou cestou. Příjemce s BitWave 0.54.0 nebo novějším vloží kód do **Pozvánka**, zadá heslo a vybere **Odemknout a připojit**. Heslo se ověří místně před připojením. Kopírování pozvánky funguje i po návratu bez hesla.
-3. Po běžné návštěvě zůstane přístup uložený pod účtem Windows pomocí DPAPI. BitWave heslo místnosti neukládá. **Tuto návštěvu neukládat** zabrání uložení nového přístupu. Již uložený přístup odebereš zapomenutím místnosti. Heslo při vstupu nezamyká místní historii.
-4. **Záloha místnosti** (`.wrroom`) přenáší i odemčený přístup. Kdo získá soubor a samostatné heslo zálohy, může po obnově vstoupit bez hesla místnosti. Zálohu i přístup k účtu Windows proto chraň.
+1. Vyber **Vytvořit → Soukromá** a zapni **Vyžadovat heslo**. Klikni na **Pokračovat k heslu**, zadej dvakrát stejnou frázi a vyber **Vytvořit s heslem**. Použij alespoň 12 znaků bez započtení okrajových mezer. Při zadání záleží i na mezerách.
+2. Zkopíruj pozvánku `bw2-` a heslo předej jinou cestou. Příjemce s BitWave 0.54.0 nebo novějším vloží kód do **Mám pozvánku**, zadá heslo a vybere **Odemknout a připojit**. Heslo se ověří místně před připojením. Kopírování pozvánky funguje i po návratu bez hesla.
+3. Po běžné návštěvě zůstane přístup uložený pod účtem Windows pomocí DPAPI. BitWave heslo místnosti neukládá. Vypnutí volby **Zapamatovat místnost na tomto zařízení** zabrání uložení nového přístupu. Již uložený přístup odebereš zapomenutím místnosti. Heslo při vstupu nezamyká místní historii.
+4. **Záloha místnosti** (`.bwroom`) přenáší i odemčený přístup. Kdo získá soubor a samostatné heslo zálohy, může po obnově vstoupit bez hesla místnosti. Zálohu i přístup k účtu Windows proto chraň.
 
 Pozvánka obsahuje náhodný klíč místnosti zašifrovaný pomocí AES-256-GCM. BitWave odvodí šifrovací klíč z hesla přes PBKDF2-HMAC-SHA256 s náhodnou solí a 600 000 iteracemi. Držitel pozvánky může zkoušet hesla offline, proto vyber dlouhou jedinečnou frázi. Uschovej si ji pro další členy. Původní heslo nelze zobrazit ani obnovit. Vlastník se zachovaným přístupem může vydat nové.
 
@@ -204,7 +452,7 @@ Heslo je při založení soukromé místnosti volitelné. Veřejné místnosti a
 
 ## Vyhledávání a obsazenost v 0.52.0
 
-V záložce **Najít** můžeš hledat podle názvu i místní přezdívky místnosti. **Volné** vyfiltruje plné místnosti a místnosti bez odezvy. **Odezva** seřadí naměřené hodnoty od nejnižší. Posun na konec seznamu požádá o další výsledky. Při filtrování můžeš použít **Hledat dál**. Hledání pracuje s načtenými záznamy.
+V záložce **Najít místnost** můžeš hledat podle názvu i místní přezdívky místnosti. **Jen volné** vyfiltruje plné místnosti a místnosti bez odezvy. **Dle odezvy** seřadí naměřené hodnoty od nejnižší. Posun na konec seznamu požádá o další výsledky. Při filtrování můžeš použít **Hledat dál**. Hledání pracuje s načtenými záznamy.
 
 - Katalog se při zaplnění dělí na další větve. Původní strop 96 veřejných místností odpadá. Kapacita místnosti zůstává 10 lidí.
 - Otevřený seznam kontroluje viditelné veřejné místnosti přes QUIC. Protistrana může vidět tvoji IP adresu už při vyhledávání. Kontrola nepřipojuje uživatele do chatu, neodesílá přezdívku ani klíč osobní identity. **Neověřeno** znamená nabídku bez čerstvého měření. **Bez odezvy** znamená opakované neúspěšné přímé dotazy. Místnost za NAT může být stále dostupná při běžném připojení.
@@ -213,16 +461,16 @@ V záložce **Najít** můžeš hledat podle názvu i místní přezdívky míst
 ## Soukromé a veřejné místnosti v 0.51.0
 
 - **Soukromá** je výchozí. Vstup vyžaduje pozvánku. Staré místnosti a pozvánky zůstávají soukromé. Dříve předané pozvánky platí dál.
-- **Veřejná** vyžaduje název. Členové ji nabízejí v místní síti a přes internet v DHT. V **Najít** zvol **Vstoupit**. Připojení je bez schválení až pro 10 lidí včetně zakladatele. Pro společné vyhledávání musí mít účastníci stejnou generaci katalogu.
-- U veřejné místnosti počítej s tím, že se může připojit kdokoli. Při výchozím sdílení historie může číst i dostupné starší zprávy a přílohy. Pokud chceš starší obsah vynechat, při založení zapni **Jen zprávy od připojení**. Účastníci P2P mohou vidět tvoji IP adresu a poznat tvoji identitu podle veřejného klíče.
+- **Veřejná** vyžaduje název. Členové ji nabízejí v místní síti a přes internet v DHT. V **Najít místnost** zvol **Vstoupit**. Připojení je bez schválení až pro 10 lidí včetně zakladatele. Pro společné vyhledávání musí mít účastníci stejnou generaci katalogu.
+- U veřejné místnosti počítej s tím, že se může připojit kdokoli. Při založení musíš zvolit **Jen nové zprávy** nebo **Celá historie**. Druhá možnost zpřístupní také starší zprávy a přílohy. Účastníci P2P mohou vidět tvoji IP adresu a poznat tvoji identitu podle veřejného klíče.
 - Typ, veřejný název a pravidlo historie se po založení nemění. V nastavení můžeš změnit název ve svém seznamu. Pro změnu okruhu členů založ novou místnost.
 
 ## Přečtené zprávy v 0.50.0
 
-- Každá uložená místnost si pamatuje, kam jsi dočetl. Po návratu se chat otevře u první nepřečtené zprávy. Zelené číslo v seznamu **Moje místnosti**, na kartě **Najít** i v levém panelu místností ukazuje počet zbývajících zpráv. Při více než 999 zprávách najeď na číslo myší.
+- Každá uložená místnost si pamatuje, kam jsi dočetl. Po návratu se chat otevře u první nepřečtené zprávy. Číslo v seznamu **Místnosti**, na kartě **Najít místnost** i v levém panelu místností ukazuje počet zbývajících zpráv. Při více než 999 zprávách najeď na číslo myší.
 - Počet v každé místnosti vychází z místně dostupných zpráv. Zprávy z doby nepřítomnosti přibudou po připojení a synchronizaci historie se členy místnosti. U místností bez sdílené historie se starší zprávy od ostatních nestahují.
 - Přečtení se zaznamená podle poslední zobrazené zprávy v aktivním chatu nebo v místním prohlížeči historie. Zprávy doručené na pozadí zůstávají nepřečtené. Tvoje vlastní zprávy, reakce, připnutí a úpravy počet nezvyšují. Smazáním nepřečtené zprávy se počet sníží.
-- Při prvním otevření po aktualizaci se původní místní historie považuje za přečtenou. BitWave ukládá pozici čtení a identifikátory nepřečtených zpráv do souboru `%LOCALAPPDATA%\OzvenaP2P\rooms.read` chráněného Windows DPAPI. Tyto údaje zůstávají v profilu Windows, ostatním členům se neposílají ani nejsou součástí záloh místností. Volba **Tuto návštěvu neukládat** uložený stav nemění. Zapomenutí místnosti ho odstraní.
+- Při prvním otevření po aktualizaci se původní místní historie považuje za přečtenou. BitWave ukládá pozici čtení a identifikátory nepřečtených zpráv do souboru `rooms.read` chráněného Windows DPAPI. Tyto údaje zůstávají v profilu Windows, ostatním členům se neposílají ani nejsou součástí záloh místností. Vypnutí volby **Zapamatovat místnost na tomto zařízení** uložený stav nemění. Zapomenutí místnosti ho odstraní.
 
 ## Hledání, připnuté a nepřečtené zprávy v 0.49.0
 
@@ -240,9 +488,9 @@ V záložce **Najít** můžeš hledat podle názvu i místní přezdívky míst
 
 ## Sjednocené rozhraní v 0.47.0
 
-- Vlevo otevřeš uložené místnosti, obnovu ze zálohy nebo nastavení. Kliknutím na číslo verze vedle loga otevřeš aktualizace.
-- Vpravo vyber **Vytvořit**, **Pozvánka** nebo **Najít**. U soukromé místnosti je název volitelný a zůstává u tebe.
-- Hvězdička připne místnost. V chatu můžeš přes připnuté místnosti přepínat, pokud máš připnutou i jinou místnost. Ikona disku vedle hvězdičky otevře zálohu.
+- Vlevo otevřeš uložené místnosti, obnovu ze zálohy nebo nastavení. Centrum aktualizací otevřeš ikonou vedle nadpisu Místnosti nebo přes nastavení.
+- Vpravo vyber **Vytvořit**, **Mám pozvánku** nebo **Najít místnost**. U soukromé místnosti je název volitelný a zůstává u tebe.
+- Hvězdička připne místnost. V chatu můžeš přes připnuté místnosti přepínat, pokud máš připnutou i jinou místnost. U uložené místnosti otevři nabídku se třemi tečkami a vyber **Zálohovat místnost**.
 - Seznam členů ukazuje účast v hovoru, ztlumení a sdílení obrazovky. Najeď na člena pro podrobnosti o jeho spojení. Štít pod názvem místnosti otevře její nastavení.
 - Vpravo v poli pro zprávu najdeš obrázky a GIFy, emotikony a odeslání. Při sdílení uvidíš rozlišení, snímkovou frekvenci a datový tok. Další statistiky zobrazíš najetím na řádek pod ovládáním videa.
 
@@ -273,7 +521,7 @@ Uživatel, který chce nabídnout vlastní uzel ostatním, zvolí **Zveřejnit a
 
 ### Skupinový TCP relay a výpadek uzlu
 
-1. Pro ručně zadané adresy stačí verze 0.44.0 nebo novější. Pozvánka `oz5-` i historie zůstávají platné. Starý režim párování 0.43 a nový skupinový režim se navzájem nevidí.
+1. Pro ručně zadané adresy stačí verze 0.44.0 nebo novější. Původní pozvánka i historie zůstávají platné. Starý režim párování 0.43 a nový skupinový režim se navzájem nevidí.
 2. Na dostupném počítači otevři **Nastavení → Síť uzlů → Provoz vlastního TCP uzlu → Spustit TCP uzel bez zveřejnění v DHT**. Pro zálohu spusť další uzel na jiném počítači. Uzly potřebují příchozí TCP 42541. Spuštění je ruční. Nezveřejněná služba poslouchá na všech IPv4 rozhraních a může ji využít kdokoli, kdo se dostane na port. Pro soukromé použití omez přístup ve své síti.
 3. Před vstupem do místnosti všichni povolte **Povolit záložní spojení přes dobrovolný uzel** a zadejte stejný seznam jedné až tří adres oddělených čárkou. Například `192.168.1.20:42541,192.168.1.21:42541` označuje dva uzly v LAN. Lze použít i doménu s IPv4. Při výpadku DNS zadej číselné adresy. Klientům stačí odchozí TCP ke společnému uzlu.
 4. Otevři místnost nebo pozvánku. Každý člen se zaregistruje u všech zadaných uzlů i při přímém spojení, aby se mohli připojit členové bez UDP. Příchozí uživatel dá přímému spojení přibližně pět sekund náskok. Když nelze otevřít UDP socket, zkusí TCP hned. Místnost propojí až deset klientů. Každá dvojice má vlastní vnitřní relaci QUIC. Klient se po výpadku uzlu pokouší znovu připojit.
@@ -292,13 +540,13 @@ Zadané uzly vidí IP adresy, dočasné identifikátory spojení, příslušnost
 
 ### Vlastní síťové služby
 
-V **Nastavení → Síť uzlů** lze uložit až čtyři servery STUN ve tvaru `host:port`, až osm vstupních uzlů DHT ve tvaru `IPv4:port` a povolit mapování UDP. Adresy odděl čárkou. U klienta mají přednost proměnné prostředí `OZVENA_STUN` a `OZVENA_DHT_BOOTSTRAP`. Vypnutí STUN zajistí hodnota `off`. Volby se ukládají při zavření nastavení. Provoz vlastního vstupního uzlu Mainline DHT na **UDP 42542** se spouští ručně a je nezávislý na TCP relay. Uzel obsluhuje také požadavky jiných uživatelů sítě Mainline. Vlastní vstupní kontakt sám o sobě neodděluje síť od veřejné DHT.
+V **Nastavení → Síť uzlů** lze uložit až čtyři servery STUN ve tvaru `host:port`, až osm vstupních uzlů DHT ve tvaru `IPv4:port` a povolit mapování UDP. Adresy odděl čárkou. U klienta mají přednost proměnné prostředí `BITWAVE_STUN` a `BITWAVE_DHT_BOOTSTRAP`. Vypnutí STUN zajistí hodnota `off`. Volby se ukládají při zavření nastavení. Provoz vlastního vstupního uzlu Mainline DHT na **UDP 42542** se spouští ručně a je nezávislý na TCP relay. Uzel obsluhuje také požadavky jiných uživatelů sítě Mainline. Vlastní vstupní kontakt sám o sobě neodděluje síť od veřejné DHT.
 
-Volitelné mapování UDP je standardně vypnuté. V místnosti oz5 požádá aplikace soukromou výchozí IPv4 bránu o dočasné mapování hlavního UDP portu přes [PCP](https://www.rfc-editor.org/rfc/rfc6887.html) a při nedostupnosti zkusí [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html). Žádá 120 sekund, obnovuje pronájem a při běžném ukončení se pokusí mapování uvolnit. Router může nastavit jinou dobu. Mapování nezaručuje dostupnost přes další NAT. Při ručním `OZVENA_PUBLIC_ADDR` se nespouští. Pravidla firewallu zůstávají beze změn.
+Volitelné mapování UDP je standardně vypnuté. V místnosti s DHT požádá aplikace soukromou výchozí IPv4 bránu o dočasné mapování hlavního UDP portu přes [PCP](https://www.rfc-editor.org/rfc/rfc6887.html) a při nedostupnosti zkusí [NAT-PMP](https://www.rfc-editor.org/rfc/rfc6886.html). Žádá 120 sekund, obnovuje pronájem a při běžném ukončení se pokusí mapování uvolnit. Router může nastavit jinou dobu. Mapování nezaručuje dostupnost přes další NAT. Při ručním `BITWAVE_PUBLIC_ADDR` se nespouští. Pravidla firewallu zůstávají beze změn.
 
 ## Změny v 0.42.0
 
-**Automatické připojení je zapnuté bez dalšího nastavování.** Vytvoř místnost nebo otevři pozvánku. Pod **Nastavení → Síť uzlů** uvidíš zjištěný síťový adaptér, druh IPv4 a dostupnost IPv6. U otevřené místnosti s pozvánkou oz5 najdeš také stav STUN, DHT a počty přímých spojení a spojení přes prostředníky.
+**Automatické připojení je zapnuté bez dalšího nastavování.** Vytvoř místnost nebo otevři pozvánku. Pod **Nastavení → Síť uzlů** uvidíš zjištěný síťový adaptér, druh IPv4 a dostupnost IPv6. U otevřené místnosti s DHT najdeš také stav STUN, DHT a počty přímých spojení a spojení přes prostředníky.
 
 - BitWave sleduje aktivní adaptéry, jejich adresy a brány přibližně každé čtyři sekundy, když je potřebuje. Směrování přenechává Windows včetně VPN. Zobrazený adaptér je orientační, systém může pro konkrétního člena použít jinou cestu.
 - Po změně adaptéru, přidělených adres nebo po delší pauze obnoví vyhledávání LAN, kontakt v DHT a mapování UDP přes STUN. Začne znovu hledat členy a zkoušet přímé spojení. Při výpadku se může přenos krátce přerušit. Uloženou místnost můžeš dál používat offline.
@@ -320,11 +568,35 @@ Volitelné mapování UDP je standardně vypnuté. V místnosti oz5 požádá ap
 **Aktualizuj všechny členy místnosti.** Pro přechod z 0.39 použij místní soubor BitWave.ozupdate nebo nový instalační balíček. Přímé i přeposílané spojení mezi těmito verzemi má odlišný protokol. Pozvánky a identity zůstávají platné. Před prvním otevřením doporučujeme zálohu profilu. Převedený archiv už neotevírej ve starší verzi.
 
 - **Skupiny po 32 událostech** vznikají automaticky pro jednu místnost, identitu a zařízení. Počítají se zprávy, odpovědi, úpravy, smazání i změny reakcí. Registrace zařízení, odvolání klíče a staré záznamy pouze s Ed25519 přeruší rozpracovanou skupinu. Události ostatních členů mohou přicházet v libovolném pořadí mezi nimi. Nedokončené skupiny zůstávají podepsané jednotlivě.
-- **Trvalá kompakce je experimentální a ve výchozím stavu vypnutá.** Nový formát dosud neprošel nezávislou bezpečnostní kontrolou. Před zapnutím opusť místnost a ulož si šifrovanou zálohu .wrroom. V **Nastavení → Úložiště** můžeš zapnout **Trvale komprimovat ověřené skupiny ve všech uložených místnostech**. Volba platí pro tento počítač. Každou místnost zpracuje BitWave při jejím řádném zavření. Převod velké historie může prodloužit ukončení a potřebuje volné místo na dočasnou kopii.
+- **Trvalá kompakce je experimentální a ve výchozím stavu vypnutá.** Nový formát dosud neprošel nezávislou bezpečnostní kontrolou. Před zapnutím opusť místnost a ulož si šifrovanou zálohu .bwroom. V **Nastavení → Úložiště** můžeš zapnout **Trvale komprimovat ověřené skupiny ve všech uložených místnostech**. Volba platí pro tento počítač. Každou místnost zpracuje BitWave při jejím řádném zavření. Převod velké historie může prodloužit ukončení a potřebuje volné místo na dočasnou kopii.
 - **Nevratný krok** odstraní z pracovního archivu 32 původních autorských podpisů ML-DSA-65 po přechodu na společný hybridně podepsaný kořen. Pozdější vypnutí volby původní podpisy neobnoví. Zůstává možnost ověřit, že autor potvrdil obsah ve skupině. Původní individuální postkvantový podpis pak nelze samostatně předložit. Odstranění souborů nezaručuje fyzické přepsání úložiště a netýká se starých exportů ani kopií u ostatních členů.
 - **Ověření jedné zprávy** používá její původní ID, individuální podpisy Ed25519 autora i zařízení, index listu, pět sousedních otisků a certifikát skupiny. Ostatních 31 zpráv příjemce nepotřebuje. Při začleňování do DAG navíc ověří závislosti a pořadí zařízení. Důkaz příslušnosti sám o sobě nedokládá úplnost historie ani čas odeslání.
-- **Přenos historie a zálohy** sdílejí opakované certifikáty v rámci jedné dávky. Nové zprávy se stále podepisují jednotlivě. Člen může ověřovat i předávat kompaktní záznamy, když je jeho vlastní trvalá kompakce vypnutá. V místnosti bez sdílené historie se staré skupiny nepřenášejí. Záloha .wrroom ve formátu 4 zachová dostupný typ důkazu. Import podporuje formáty 1 až 4.
+- **Přenos historie a zálohy** sdílejí opakované certifikáty v rámci jedné dávky. Nové zprávy se stále podepisují jednotlivě. Člen může ověřovat i předávat kompaktní záznamy, když je jeho vlastní trvalá kompakce vypnutá. V místnosti bez sdílené historie se staré skupiny nepřenášejí. Záloha .bwroom ve formátu 4 zachová dostupný typ důkazu. Import podporuje formáty 1 až 4.
 - **Nastavení → Úložiště** zobrazuje počet trvale seskupených skupin a logickou úsporu podpisů. Tlačítko **Přeměřit** načte také velikosti souborů před a po posledním úspěšném převodu. Výsledek závisí na velikosti historie a přílohách.
+
+## Posílání souborů
+
+V místnosti použij tlačítko **+** nebo přetáhni vybrané soubory do chatu. U přítele klikni na **Soubor** a poté na **Odeslat soubor** nebo **Odeslat vše**. Odeslání v místnosti může být i odpovědí na zprávu. Soubor lze vyhledat podle názvu nebo popisku. Název a velikost uvidí i noví členové s přístupem k historii. Do veřejné místnosti se může připojit i člověk bez pozvánky.
+
+- **Co se sdílí.** BitWave přečte vybraný soubor na místním disku a do podepsané zprávy vloží název, velikost, náhodný identifikátor a otisky. Cestu a seznam otisků bloků uloží zašifrovaně u odesílatele. Původní soubor se nekopíruje do profilu ani do zálohy historie. Starší klienti mohou zobrazit technický text nabídky.
+- **Platnost podle času.** Po přípravě souboru BitWave podepíše nabídku včetně přesného konce platnosti. Výchozí doba je 24 hodin, vybrat můžeš také 15 minut, hodinu, 7 nebo 30 dní. Příjemce vidí čas podle svého časového pásma. Úprava popisku, synchronizace historie ani pokračování po výpadku platnost neprodlouží. Jednotlivá zařízení vycházejí ze svých systémových hodin. Po vypršení se nabídka v historii označí jako neplatná a nelze ji stáhnout ani dokončit. Pokud chceš přístup obnovit, pošli soubor znovu.
+- **Do přesunutí.** Jediným zdrojem je v tomto režimu původní zařízení. Odesílatel musí být v chatu připojený a mít odemčenou aplikaci. Dočasné odpojení samo nabídku neruší. Při čtení bloků a před dokončením přenosu BitWave zkontroluje cestu a identitu původního souboru. Jakmile zjistí přesun, přejmenování, smazání nebo nahrazení, nabídku ukončí i pro další pokusy o stažení. Přesun a návrat téhož souboru mezi dvěma kontrolami nemusí zaznamenat. Nabídku můžeš kdykoli ukončit ručně.
+- **Sdílené soubory.** V záhlaví místnosti klikni na složku vlevo od lupy. V menším okně je vidět jen ikona. Přehled zobrazuje nabídky z historie dostupné na tomto zařízení od nejnovějších včetně nabídek po vypršení platnosti. Smazané a ručně ukončené nabídky, obrázky vložené přímo do zpráv a obsah jiných místností se nezobrazují. Přepínač **Moje** ukáže jen tvoje soubory. Procházení přes **Starší** a **Novější** nemění pozici v chatu. Tlačítkem **Stáhnout** vybereš cílovou složku a jméno souboru přímo z přehledu. Kliknutím na název přejdeš k původní zprávě, kde najdeš **Uložit jako…**.
+- **Průběh stahování.** Přehled a chat ovládají stejné přenosy. Přes **Soubory → Fronta** zobrazíš jednotlivá stahování v místnosti. V chatu a soukromých zprávách přepínej mezi přenosy šipkami. Stahování pokračuje i po zavření přehledu. Rychlost a zbývající čas odhaduje BitWave z nově ověřených bloků za posledních několik sekund. Při kontrole uložených bloků nebo čekání na data ukáže místo odhadu aktuální stav.
+- **Pořadí ve frontě.** V každé místnosti nebo soukromé konverzaci se stahují až tři soubory současně. Další začnou podle pořadí přidání, jakmile se uvolní místo. Fronta pojme 256 nevyřízených položek. Pozastavené přenosy a položky čekající na dostupný zdroj neblokují zahájení dalšího stahování.
+- **Automatické obnovení.** BitWave ukládá pořadí, cílové cesty a stav pauzy do chráněného profilu pro danou místnost a identitu. V uložených místnostech a konverzacích obnoví frontu po restartu, jakmile se znovu otevře příslušná historie. V dočasné relaci zůstává fronta jen v paměti. Při výpadku nebo nedostupném zdroji se pokusy automaticky opakují s odstupem až jedné minuty. Tlačítkem **Obnovit** ve frontě můžeš vyžádat další pokus dřív.
+- **Pozastavit a Pokračovat.** Při pauze BitWave přestane žádat o další bloky. Po obnovení znovu vyhledá zdroje. Během pauzy dál platí časový limit nabídky i ukončení sdílení autorem. Při zapnutém automatickém sdílení mohou ostatní členové dál stahovat tvoje již ověřené bloky. Ruční pauza se zachová i po restartu uložené místnosti. Tlačítkem **Zrušit** odebereš přenos z fronty. Při výslovném opuštění místnosti se její fronta vyprázdní. Pouhé přepnutí do jiného chatu stahování nepřeruší.
+- **Zdroje.** BitWave u viditelných nabídek ověřuje dostupnost přes šifrovaná spojení s připojenými členy. Samotné ověření dostupnosti nestahuje obsah souborů. Započítává i vlastní zařízení, pokud nabízí alespoň jeden blok. Najetím na počet zobrazíš podrobnosti. Znak ≥ označuje nejnižší potvrzený počet, otazník znamená neúplné odpovědi bez potvrzeného zdroje. Samotné částečné kopie nemusejí stačit k dokončení. Otisky obsahu se kontrolují při přenosu. V režimu **Do přesunutí** se počítá pouze autor. Tlačítko **Obnovit** načte stránku znovu a vyžádá nové údaje.
+- **Ukončit sdílení.** U vlastní aktivní nabídky klikni na tlačítko pod souborem a potvrď ukončení. V místnosti najdeš tuto volbu i v nabídce zprávy. Platí také pro režim **Do přesunutí** a starší nabídky bez časového limitu. Není třeba přesouvat ani mazat originál. Jiná nabídka stejného souboru zůstane aktivní.
+- **Po ukončení** BitWave nahradí nabídku podepsanou textovou zprávou se stejným identifikátorem, názvem souboru, stavem „Sdílení ukončeno“ a původním popiskem. Reakce, připnutí i odpovědi zůstanou zachované. Starší úprava popisku z jiného zařízení nemůže nabídku znovu aktivovat.
+- **Doručení změny.** Jakmile člen obdrží podepsanou změnu, jeho BitWave zastaví přenosy i poskytování bloků. V místnostech se sdílenou historií změnu předají dál i další členové. Odpojená část sítě může soubor nabízet do synchronizace nebo do konce platnosti. Než odejdeš, ponech aplikaci připojenou, aby mohla změnu rozeslat. Pro okamžité přerušení probíhajících přenosů po doručení změny používejte verzi 0.75.0 nebo novější. Ruční ukončení nesmaže uložená data u příjemců.
+- **Rozsah omezení.** Časový limit i ruční ukončení platí pro nabídky souborů. Obrázky a GIFy vložené přímo do zprávy nadále patří do historie. Vypršení ani přesun nemaže stažené kopie či rozpracovaná data u příjemce. Nové nabídky vyžadují BitWave 0.74.0 nebo novější. Starší verze mohou zobrazit technický text bez tlačítka ke stažení. Staré zprávy nemají dodatečnou dobu platnosti.
+- **Stahování z více zdrojů.** Po volbě **Stáhnout** nebo **Uložit jako…** hledá BitWave dostupné části jen přes šifrovaná spojení s připojenými členy této místnosti. Pro časovou nabídku může přenos pokračovat i po přesunutí originálu nebo odchodu autora, pokud jsou do konce platnosti dostupné všechny potřebné bloky od dalších členů. Klient potřebuje podepsanou nabídku v historii. Soubor ani cesty k němu nezveřejňuje v DHT. V soukromých zprávách a při volbě **Jen zprávy od připojení** zůstává jediným zdrojem autor.
+- **Automatické sdílení.** Ve výchozím nastavení nabízíš členům stejné místnosti se sdílenou historií i ověřený začátek rozpracovaného souboru. Nabídky **Do přesunutí** se takto nesdílejí. BitWave si v chráněném profilu uloží vazbu mezi místností, zprávou, tvou identitou a místní cestou včetně otisků bloků. Díky tomu může poskytovat data i po opětovném připojení. Každý odesílaný blok znovu ověří. Přesunutí, smazání nebo úprava souboru může dostupnost omezit. Kopie stažené dřívější verzí BitWave sám nevyhledává.
+- **Jak sdílení zastavit.** Přepínač **Nastavení → Úložiště → Sdílet stažené bloky s ostatními členy** platí pro všechny místnosti a zachová se po restartu. Při vypnutí zůstanou dostupné vlastní nabídky. Zamčení BitWave a odpojení z místnosti zastaví poskytování z daného zařízení. Po přijetí podepsaného smazání zprávy BitWave přestane její soubor nabízet. Již uložené kopie příjemcům zůstanou.
+- **Když odejde autor časové nabídky.** Chybějící bloky si BitWave vyžádá od jiného dostupného člena. Přenos se dokončí, pokud dostupné zdroje poskytují všechny zbývající bloky. Jestliže všichni mají jen začátek souboru, BitWave počká na další zdroj.
+- **Jak pokračovat.** Vyber místní cílovou složku na NTFS. BitWave do ní průběžně ukládá data pod jménem `.bitwave-….bwpart`. Při automatickém obnovení použije stejnou cestu. Po zrušení nebo u starších přenosů zahájených před verzí 0.78.0 vyber ručně stejnou nabídku, složku a cílový název. Aplikace překontroluje stažené bloky po 1 MiB a pokračuje od prvního chybějícího nebo chybného bloku. Pokud už o soubor nestojíš, můžeš příslušný rozpracovaný soubor po zastavení smazat.
+- **Dokončení.** Před uložením pod zvoleným názvem aplikace ověří celkovou délku a SHA-256. Nepřepíše existující soubor a nic automaticky nespouští. Rozpracovaná i hotová data v cílové složce leží mimo šifrovaný profil a automatický úklid obrázků. Stahuj jen soubory od lidí, kterým důvěřuješ.
 
 ## Ukládání příloh
 
@@ -343,7 +615,7 @@ V **Nastavení → Úložiště** můžeš upravit dobu uchování a limit přij
 ### Přechod na novou verzi
 
 1. Zavři staré klienty a ponech si zálohu profilu. Spusť BitWave 0.54.0 nejdřív na jednom počítači. Při prvním použití identity nebo vytvoření zálohy doplní BitWave ke stávajícímu Ed25519 nezávislý klíč ML-DSA-65. Přibude i klíč ke každé starší identitě uchované pro úpravy. Identifikátor, autorství, názvy místností i zařízení zůstanou zachované.
-2. V **Nastavení → Identita → Záloha** ulož novou šifrovanou zálohu **.wridentity**. Záloha před verzí 0.36 neobsahuje ML-DSA-65 a nedokáže obnovit tutéž dvojici klíčů.
+2. V **Nastavení → Identita → Záloha** ulož novou šifrovanou zálohu **.bwidentity**. Záloha před verzí 0.36 neobsahuje ML-DSA-65 a nedokáže obnovit tutéž dvojici klíčů.
 3. Na dalších počítačích před připojením nebo otevřením uložené historie obnov tuto novou zálohu. Při automatickém připojování je nejdřív vypni ve staré verzi. Dvě samostatné migrace téhož starého klíče vytvoří rozdílné postkvantové klíče. BitWave při neshodě odmítne propojení i přepsání klíče.
 4. V **Nastavení → Identita → Kontakty a zařízení** porovnej s kontaktem celý společný bezpečnostní otisk obou klíčů přes jiný důvěryhodný kanál. Tím potvrdíš i dříve ověřený kontakt. Automatické zapamatování první platné dvojice nedokládá totožnost člověka. Při konfliktu se spojení odmítne.
 
@@ -353,7 +625,7 @@ V **Nastavení → Úložiště** můžeš upravit dobu uchování a limit přij
 - Identita podepisuje vazbu na konkrétní místnost, zařízení, síťový identifikátor a materiál exportovaný z aktuální relace TLS. Součástí je zvláštní podpis zařízení Ed25519. Hybridní podpisy mají i nové zprávy včetně příloh, odpovědi, úpravy, smazání, reakce, profilové záznamy, odvolání zařízení, nové uzly DAG a místní kontrolní body. Mediální pakety chrání šifrování relace. Jednotlivé snímky nebo zvukové pakety podpis ML-DSA nenesou.
 - Staré podpisy, identifikátory zpráv a původní bajty uzlů se nemění. U nových uzlů se počítá identifikátor z hlavičky, obou veřejných klíčů a deterministických podpisů. Náhodnost podpisu ML-DSA tak nemění identifikátor stejné události. Ověření podpisu je povinné i u opakovaného uzlu. Nový podepsaný kontrolní bod zahrnuje dosavadní graf, seznam obsahových stránek a profilové záznamy.
 - Zprávy označené **archiv Ed25519** mají původní úroveň ověření autorství. Při přenosu historie odesílatel navíc podepíše seznam otisků a délek oběma klíči. K převzetí dosud neznámého starého obsahu jiného autora musíš nejdřív ověřit otisk předávajícího kontaktu v této místnosti. Ověření znamená, že mu důvěřuješ jako zdroji staršího archivu. Oprava místního segmentu přijímá jen přesné dříve uložené identifikátory. Staré podpisy nemohou prodloužit již hybridně podepsanou větev.
-- Jednotlivý podpis ML-DSA-65 zabírá 3 309 bajtů. Od verze 0.37 využívá zpráva přímo podpis svého uzlu DAG. Síť a přenosné zálohy používají soběstačné záznamy. V místním profilu se ověřené veřejné klíče sdílejí přes složku **identity-keys** pod **%LOCALAPPDATA%\OzvenaP2P**. Tuto složku uchovávej společně s archivem. Obsahuje i zapamatované veřejné klíče z návštěv bez ukládání zpráv. Soukromé klíče chrání Windows DPAPI.
+- Jednotlivý podpis ML-DSA-65 zabírá 3 309 bajtů. Od verze 0.37 využívá zpráva přímo podpis svého uzlu DAG. Síť a přenosné zálohy používají soběstačné záznamy. V místním profilu se ověřené veřejné klíče sdílejí přes složku **identity-keys** v datové složce BitWave. Tuto složku uchovávej společně s archivem. Obsahuje i zapamatované veřejné klíče z návštěv bez ukládání zpráv. Soukromé klíče chrání Windows DPAPI.
 - Při synchronizaci se velikost dávek řídí počtem uzlů a počtem bajtů. Ověřování velkých dávek probíhá na pracovních vláknech. Zprávy i podpisy archivovaných segmentů se načítají postupně. Úplná kontrola při otevření rozsáhlého grafu může trvat déle.
 
 ## Povinné šifrování obsahu od verze 0.35.0
@@ -371,11 +643,11 @@ V **Nastavení → Úložiště** můžeš upravit dobu uchování a limit přij
 - **Klikni na štít pod názvem místnosti** nebo otevři **Nastavení místnosti**. Čísla udávají počet místně ověřených spojení z celkového počtu ostatních členů v seznamu. O samotě se zobrazuje **Šifrování povinné**. Při výpadku cesty se může krátce ukázat **Obnova**.
 - Zelené **PQ · Šifrováno** znamená, že všechna tvoje spojení prošla kontrolou a u případných dalších dvojic hlásí hybridní přenos oba konce. Fialové **PQ u mě** znamená, že všechna místní spojení prošla kontrolou, ale u některých jiných dvojic chybí shodná hlášení. Klienti je posílají přes ověřené spojení přibližně po čtyřech sekundách. Po 12 sekundách bez obnovení přestanou platit. Výpověď jiných klientů o jejich vzájemném spojení nelze nezávisle ověřit. Nikdy nenahrazuje místní kontrolu.
 - Pro **dobrovolný uzel** potřebují obě koncová zařízení BitWave 0.40.0 nebo novější. Samotnému prostředníkovi mimo místnost stačí verze 0.34.0. Starší párování přes otevřené TCP se nepoužívá. Přístup k původním veřejným relayům Iroh rovněž závisí na podpoře hybridní výměny.
-- Aktualizace nadále používají samostatný podpis vydavatele ECDSA P-256. Stav štítu nezahrnuje vyhledávací provoz DHT, STUN, vysílání LAN ani ověření skutečné osoby za přezdívkou.
+- Aktualizace BUE2 mají vlastní vydavatelské klíče a vyžadují podpisy Ed25519 i ML-DSA-65. Stav štítu nezahrnuje vyhledávací provoz DHT, STUN, vysílání LAN ani ověření skutečné osoby za přezdívkou.
 
 ## Profilové obrázky od verze 0.33.0
 
-- V otevřené místnosti vyber **Nastavení místnosti → Vybrat obrázek…**, zkontroluj náhled a stiskni **Uložit**. Fotku později vyměníš přes **Změnit obrázek…**. Volbou **Odebrat → Uložit** vrátíš iniciálu.
+- V otevřené místnosti vyber **Nastavení místnosti → Jméno a avatar → Vybrat obrázek…**, zkontroluj náhled a stiskni **Zveřejnit**. Fotku později vyměníš přes **Změnit obrázek…**. Volbou **Odebrat → Zveřejnit** vrátíš iniciálu.
 - V každé místnosti můžeš mít jiný obrázek. Změnu uvidí účastníci s verzí 0.33.0 nebo novější v seznamu členů a u všech tvých zpráv včetně starších stránek historie. Při mluvení zůstává kolem fotky pulzující kroužek.
 - Vyber PNG, JPEG nebo GIF do 3 MiB, nejvýše 4096 px na stranu a 12 Mpx celkem. Z GIFu se použije první snímek. BitWave pošle jen barevné body kruhového výřezu ze středu o průměru 64 px. Původní soubor i jeho metadata zůstanou v počítači.
 - Změnu i odebrání podepisuješ samostatně pro danou místnost. Přezdívka a obrázek mají nezávislé verze. Obsah a podpisy původních zpráv i Merkle DAG zůstávají beze změny. Místní historie a šifrovaná záloha uchovávají poslední ověřený stav pro nejvýše 1 024 klíčů s obrázkem nebo záznamem o odebrání.
@@ -390,7 +662,7 @@ V **Nastavení → Úložiště** můžeš upravit dobu uchování a limit přij
 
 ## Změna přezdívky za běhu od verze 0.31.0
 
-- V otevřené místnosti zvol **Místnost → Moje přezdívka v této místnosti → Uložit**. Nové jméno se po potvrzení ostatními klienty zobrazí všem bez odpojení. Hovor i sdílení obrazovky pokračují.
+- V otevřené místnosti zvol **Nastavení místnosti → Jméno a avatar → Moje přezdívka v této místnosti → Zveřejnit**. Nové jméno se po potvrzení ostatními klienty zobrazí všem bez odpojení. Hovor i sdílení obrazovky pokračují.
 - Jméno může mít 1 až 24 znaků. Obsazené jméno nelze použít ani se změněnou velikostí písmen. Při současné volbě stejného jména mohou oba pokusy skončit odmítnutím.
 - Všichni připojení členové musí mít alespoň verzi 0.31.0. Pokud některý člen změnu odmítne, neodpoví do pěti sekund nebo se během potvrzování změní spojení, zůstane původní přezdívka. Stačí pokus zopakovat po ustálení spojení.
 - Při návštěvě bez ukládání se na tomto počítači nové jméno neuloží. Ostatní členové mohou uchovat vlastní kopii. Jinak se uloží pro další připojení do této místnosti včetně automatického startu. V ostatních místnostech zůstávají přezdívky stejné.
@@ -398,11 +670,11 @@ V **Nastavení → Úložiště** můžeš upravit dobu uchování a limit přij
 ## Jedna identita od verze 0.30.0
 
 - **Nastavení → Identita → Moje identita** zobrazí tvůj veřejný klíč. BitWave používá stejný klíč pro nové zprávy ve všech místnostech. Lidé, kteří ho porovnají, tě poznají i pod různými přezdívkami. Platí to i při návštěvě bez ukládání.
-- Před přechodem z WaveRoom doporučujeme vytvořit zálohu identity. Po přechodu si ulož novou zálohu **.wridentity** a používej ji na všech svých zařízeních. Obnov ji před prvním připojením na novém počítači. Starší verzi na stejném profilu po převodu nespouštěj.
+- Před přechodem na společnou identitu doporučujeme vytvořit zálohu identity. Po přechodu si ulož novou zálohu **.bwidentity** a používej ji na všech svých zařízeních. Obnov ji před prvním připojením na novém počítači. Starší verzi na stejném profilu po převodu nespouštěj.
 
 ## Trvalé místnosti od 0.29.0
 
-- **Návrat do místnosti.** Otevři položku v seznamu **Moje místnosti**. Stačí i původní pozvánka oz5. Se zapnutým ukládáním můžeš otevřít chat i jako jediný člen, bez zakladatele a bez přístupu k internetu. Při výpadku sítě musí Windows stále umožnit aplikaci vytvořit místní síťový socket. U starších pozvánek oz4 a dočasných návštěv zůstává původní připojování.
+- **Návrat do místnosti.** Otevři položku v seznamu **Moje místnosti**. Stačí i původní pozvánka. Se zapnutým ukládáním můžeš otevřít chat i jako jediný člen, bez zakladatele a bez přístupu k internetu. Při výpadku sítě musí Windows stále umožnit aplikaci vytvořit místní síťový socket. U starších pozvánek bez DHT a dočasných návštěv zůstává původní připojování.
 - **Offline** znamená, že nemáš spojeného dalšího člena. Text, obrázky, úpravy, smazání i reakce se ukládají do místního podepsaného archivu. Při chybě zápisu aplikace zastaví další podepisování. Pokud jsi zvolil **Jen zprávy od připojení**, zprávy vytvořené o samotě zůstanou jen u tebe. Pro pozdější doručení zvol při založení **Sdílenou historii**.
 - **Synchronizuji historii** se zobrazuje při přenosu změn. BitWave hledá dostupné členy stejné místnosti na LAN a přes DHT i po otevření. Oddělené skupiny se mohou propojit po obnovení dosažitelné cesty. Klienti porovnají konce větví Merkle DAG, ověří podpisy a návaznosti a sloučí změny. Při návratu k místní historii si vyžádají i nové položky mimo poslední stránku. Při prvním připojení se starší obsah dál stahuje během listování. Pro plnou funkčnost používejte všichni 0.45.0.
 - **Online** označuje spojení s dalším členem. Doručení vyžaduje, aby se alespoň dvě kopie místnosti v určitém okamžiku propojily. Po vypnutí všech počítačů zůstávají kopie na disku. Pozvánka umožní obnovit spojení, sama žádné zprávy neobsahuje. Platí limit 10 současně připojených členů. Počet uložených místností už není omezen na deset. Zůstávají ochranné limity souborů a úložiště identity.
@@ -411,21 +683,21 @@ V **Nastavení → Úložiště** můžeš upravit dobu uchování a limit přij
 
 ### Záloha místnosti
 
-1. Opusť místnost, v seznamu klikni na ikonu disku **Zálohovat místnost** a zvol samostatné heslo s alespoň 12 znaky. Soubor .wrroom obsahuje i soukromou pozvánku. Nikomu ho neposílej, pokud mu nechceš předat přístup.
+1. Opusť místnost, v seznamu klikni na ikonu disku **Zálohovat místnost** a zvol samostatné heslo s alespoň 12 znaky. Soubor .bwroom obsahuje i soukromou pozvánku. Nikomu ho neposílej, pokud mu nechceš předat přístup.
 2. Záloha obsahuje místní název, ikonu, připnutí, ověřený graf a lokálně dostupné zprávy a přílohy. Zatím nestažený obsah v ní není. Pro zachování autorství zálohuj samostatně také **Identitu**. Na novém zařízení obnov nejprve Identitu.
-3. Na počítači se zdrojovou historií po uložení zvol **Kopírovat otisk**. Na druhém počítači spusť **Obnovit ze zálohy místnosti → Ověřit bez přidání…** po zadání hesla. Vyber soubor .wrroom a porovnej celý otisk i počty zpráv, událostí a trvalých skupin. Při neshodě uchovej původní profil i předchozí zálohu a zastav další převody.
+3. Na počítači se zdrojovou historií po uložení zvol **Kopírovat otisk**. Na druhém počítači spusť **Obnovit ze zálohy místnosti → Ověřit bez přidání…** po zadání hesla. Vyber soubor .bwroom a porovnej celý otisk i počty zpráv, událostí a trvalých skupin. Při neshodě uchovej původní profil i předchozí zálohu a zastav další převody.
 4. Pro skutečný import otevři dialog znovu, zadej heslo, klikni na **Obnovit…** a vyber soubor. Obnova zkontroluje data a podpisy, nepřepíše existující místnost a nezapne automatické připojování. Před prvním podpisem po obnově vznikne nový klíč zařízení. Původní záloha může obsahovat i obsah smazaný později, chraň ji stejně jako živou historii.
 5. Pokud se obnova přeruší při přesunu souborů, uvolni potřebné místo a znovu vyber stejnou zálohu. BitWave ověří její obsah a dokončí přesun. Složky s rozpracovanou historií ručně nemaž.
 
 ## Spuštění přenosné verze
 
 1. Rozbal celý ZIP do nové složky včetně podsložky `current`. Spusť jednou `BitWave.exe` z hlavní složky. Při běžném startu se po vstupu do aplikace krátce zobrazí „Spouštím aplikaci…“. Další spuštění má obnovit běžící okno i z oznamovací oblasti.
-2. Pokud se nic neukáže, poznamenej si čas kliknutí a po chvíli otevři přes Win + R soubor `%LOCALAPPDATA%\OzvenaP2P\start.log`. Obsahuje časy, verzi, číslo procesu a kroky startu. Obsah chatu a pozvánky se do něj nezapisují.
+2. Pokud se nic neukáže, poznamenej si čas kliknutí a po chvíli otevři přes Win + R soubor `%LOCALAPPDATA%\BitWave\start.log`. Obsahuje časy, verzi, číslo procesu a kroky startu. Obsah chatu a pozvánky se do něj nezapisují.
 3. Pokud se v danou dobu nezapsal žádný řádek, mohl se zdržet už spouštěč nebo systémová kontrola. Příčinou může být i nemožnost zápisu. Ověř úplnost rozbalení a případná upozornění v historii ochrany Windows. Bezpečnostní ochranu nech zapnutou. Časy v protokolu začínají až vstupem do hlavního programu.
 
 ## Chat, upozornění a běh na pozadí
 
-BitWave je nový název aplikace WaveRoom (dříve Ozvěna). Spouštěj **BitWave.exe**. Při aktualizaci se zachovají pozvánky, místnosti, historie, podpisové klíče a nastavení. Interní identifikátor balíčku zůstává `Ozvena` a místní data zůstávají ve složce OzvenaP2P. Před přesunem přenosné verze vypni automatický start ve staré složce. V nové složce ho můžeš opět zapnout.
+Spouštěj **BitWave.exe**. Při aktualizaci se zachovají pozvánky, místnosti, historie, podpisové klíče a nastavení. Před přesunem přenosné verze vypni automatický start ve staré složce. V nové složce ho můžeš opět zapnout.
 
 - **Křížek okno skryje. Zapnutý mikrofon, hovor i sdílení obrazovky zůstávají aktivní.** Pokud chceš přestat vysílat, nejdřív vypni mikrofon a ukonči sdílení. Kliknutím na ikonu BitWave u hodin se vrátíš do aplikace. Pravým tlačítkem otevřeš nabídku **Ukončit BitWave**. Pokud se ikonu nepodaří vytvořit, křížek aplikaci ukončí.
 - Tvoje zprávy jsou vpravo, zprávy ostatních vlevo. Při čtení starších zpráv se k novým dostaneš tlačítkem s počtem nepřečtených zpráv. Ten se ukazuje i v titulku okna a u ikony s červenou tečkou. Po zobrazení konce chatu v aktivním okně se počítadlo vynuluje.
@@ -440,15 +712,30 @@ BitWave je nový název aplikace WaveRoom (dříve Ozvěna). Spouštěj **BitWav
 - **Sdílená historie** platí ve výchozím stavu i pro dosavadní místnosti. Nový člen získá dostupné starší zprávy a obrázky.
 - **Jen zprávy od připojení** vyžaduje stejnou verzi protokolu jako sdílená historie. Aplikace neposílá staré texty ani přílohy. Změny popisků a textů odesílá jen těm, kterým v daném spojení nabídla originál. Po návratu se neobnoví zprávy z doby nepřítomnosti. Vlastní místní archiv zůstává dostupný. Podepsaná metadata grafu se synchronizují i v tomto režimu, včetně veřejných klíčů, typů událostí, otisků, vazeb a informací o smazání. Kdo už obsah získal, může ho předat dál i mimo aplikaci.
 
-- Smajlík u psaní zprávy nabízí 32 rychlých voleb i tlačítko **Emoji Windows**. Při psaní lze přímo stisknout **Win + tečka**. Chat používá barevné písmo Segoe UI Emoji přes DirectWrite a Direct2D. Dostupné obrázky znaků závisí na verzi Windows.
-- Vyber ikonu obrázku nebo přetáhni soubor PNG, JPEG či GIF do okna chatu. Zkontroluj náhled a případný popisek a potvrď **Odeslat**. Odesílá se původní soubor včetně případných metadat, například GPS souřadnic. Název souboru ani cestu BitWave do zprávy nepřidává. Kliknutím na přijatý obrázek ho zvětšíš.
-- Limit přílohy je 3 MiB, maximálně 4 096 pixelů na stranu a celkem 12 megapixelů. Animace má nejvýše 180 snímků, v součtu 36 megapixelů před zmenšením a 6 megapixelů po zmenšení náhledu. Při více velkých animacích může aplikace snížit počet přehrávaných snímků. Náhledy se dekódují v paměti. Aplikace sama neotvírá odkazy a nepoužívá externí katalog GIFů.
+- Smajlík u psaní zprávy nabízí 32 rychlých voleb, tlačítko **Emoji Windows** a volitelné online karty KLIPY. Při psaní lze přímo stisknout **Win + tečka**. Chat používá barevné písmo Segoe UI Emoji přes DirectWrite a Direct2D. Dostupné obrázky znaků závisí na verzi Windows.
+- Pro výřez obrazovky stiskni **Win + Shift + S**, vyber oblast a v chatu stiskni **Ctrl + V** nebo **Shift + Insert**. BitWave zobrazí náhled před odesláním. Pokud schránka nabízí obrázek i text, běžné vložení upřednostní text. Pro obrázek klikni pravým tlačítkem na pole zprávy a vyber **Vložit přílohu ze schránky**.
+- Obrázek ze schránky se zpracuje v paměti. Při překročení limitu 3 MiB může BitWave použít JPEG nebo obrázek zmenšit. Průhledné obrázky zůstávají v PNG. Pokud potřebuješ původní soubor, zkopíruj ho v Průzkumníku.
+- V Průzkumníku zkopíruj **Ctrl + C** až 16 souborů z místního disku a vlož je v chatu. Videa a ostatní soubory do 100 GiB se nabízejí ke stažení přes P2P po potvrzení. Pro síťový disk použij tlačítko **+**. Samotná cesta vložená jako text se jako příloha neotevře.
+- Vyber **+** nebo přetáhni soubor PNG, JPEG či GIF do okna chatu. Nad polem zprávy zkontroluj miniaturu. Kliknutím ji zvětšíš, křížkem přílohu odebereš. Popisek můžeš napsat přímo do zprávy. Stiskni **Ctrl + Enter** nebo klikni na šipku pro odeslání. Odesílá se původní soubor včetně případných metadat, například GPS souřadnic. Název souboru ani cestu BitWave do zprávy nepřidává. Kliknutím na přijatý obrázek ho zvětšíš. Větší obrázky se nabízejí jako soubory ke stažení.
+- Limit vloženého obrázku je 3 MiB, maximálně 4 096 pixelů na stranu a celkem 12 megapixelů. Animace má nejvýše 180 snímků, v součtu 36 megapixelů před zmenšením a 6 megapixelů po zmenšení náhledu. Při více velkých animacích může aplikace snížit počet přehrávaných snímků. Náhledy se dekódují v paměti. Aplikace sama neotvírá odkazy.
 - **Od 0.28.0 uložená historie nemá hranici 128 zpráv ani 12 MiB na místnost.** Starší zprávy načteš posunem nahoru nebo tlačítkem **Starší zprávy**. Dolů lze listovat stejným způsobem nebo přes **K nejnovějším**. Jedna stránka má nejvýše 24 zpráv a 4 MiB podepsaných dat. Při listování se na opačném konci zprávy uvolňují z okna chatu. Toto okno drží nejvýše 72 položek a 12 MiB původních příloh. Dekódované náhledy mají vlastní mezipaměť až 48 MiB. Přenosy, zpracování obrázků, indexy a graf zabírají další paměť.
 - **Listování přes síť je k dispozici od verze 0.28.0.** Ve sdílené místnosti se při připojení vymění otisky poslední stránky. Další obsah se vyžádá při listování od dostupných členů přes QUIC. Offline jsou k dispozici jen místně uložené zprávy. DHT historii neukládá. Když už žádný člen nemá kopii, zprávy zahozené starší verzí nelze obnovit.
-- Při prvním připojení s ukládáním se starý archiv převede. Před aktualizací můžeš při vypnutém BitWave zálohovat celou složku %LOCALAPPDATA%\OzvenaP2P. Převedený archiv neotevírej ve starší verzi. V podsložce .posts jsou šifrované stránky indexu .list a zprávy s přílohami v souborech .body nebo .ref. Soubory .ref vyžadují odpovídající podepsaný uzel v místním grafu. Potřeba místa na disku roste s historií.
+- Při prvním připojení s ukládáním se starý archiv převede. Před aktualizací můžeš při vypnutém BitWave zálohovat celou datovou složku BitWave. Převedený archiv neotevírej ve starší verzi. V podsložce .posts jsou šifrované stránky indexu .list a zprávy s přílohami v souborech .body nebo .ref. Soubory .ref vyžadují odpovídající podepsaný uzel v místním grafu. Potřeba místa na disku roste s historií.
 - Nad staršími zprávami je označení **historie**. Opětovné načtení uložené zprávy počet nepřečtených nezvyšuje. Najeď na jméno pro datum a veřejný podpisový klíč. Každý záznam má podpis odesílatele vázaný na místnost, čas, jméno, text i přílohu. Přezdívku a čas volí klient. Podpis nezaručuje občanskou totožnost, správnost hodin, úplnost historie ani trvalé vlastnictví přezdívky po odpojení.
-- Historie je uložená samostatně pro každou místnost v `%LOCALAPPDATA%\OzvenaP2P\chat`. Chrání ji [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) pod tvým účtem. Programy spuštěné pod stejným účtem ji mohou číst. V seznamu uložených místností otevřeš místní kopii ikonou hodin i bez připojení k místnosti. Zapomenutí místnosti smaže také její místní historii. Přidání další místnosti starší záznamy nemaže.
-- **Tuto návštěvu neukládat** vynechá uložení místnosti, přezdívky a místní historie během dané návštěvy. Použije tvoji trvalou identitu a dočasný klíč zařízení. Při prvním použití se samotná identita uloží i v tomto režimu. Během návštěvy se pro obsah zpráv udržuje dočasná mezipaměť do 768 položek a 16 MiB. Další stránky ve sdílené místnosti lze znovu vyžádat od dostupných členů. Upozornění Windows mohou dál zobrazit obsah zprávy podle nastavení. Smazání místní kopie nesmaže kopie ostatních. V místnosti se sdílenou historií mohou při dalším připojení jejich klienti zprávy znovu poslat.
+- Historie je uložená samostatně pro každou místnost v `chat` v datové složce BitWave. Chrání ji [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) pod tvým účtem. Programy spuštěné pod stejným účtem ji mohou číst. V seznamu uložených místností otevřeš místní kopii ikonou hodin i bez připojení k místnosti. Zapomenutí místnosti smaže také její místní historii. Přidání další místnosti starší záznamy nemaže.
+- Vypnutí volby **Zapamatovat místnost na tomto zařízení** vynechá uložení místnosti, přezdívky a místní historie během dané návštěvy. Použije tvoji trvalou identitu a dočasný klíč zařízení. Při prvním použití se samotná identita uloží i v tomto režimu. Během návštěvy se pro obsah zpráv udržuje dočasná mezipaměť do 768 položek a 16 MiB. Další stránky ve sdílené místnosti lze znovu vyžádat od dostupných členů. Upozornění Windows mohou dál zobrazit obsah zprávy podle nastavení. Smazání místní kopie nesmaže kopie ostatních. V místnosti se sdílenou historií mohou při dalším připojení jejich klienti zprávy znovu poslat.
+
+### GIFy, memy a samolepky z KLIPY
+
+V místnosti klikni na **smajlík** u psaní zprávy. KLIPY je v distribuované aplikaci dostupné všem bez registrace a bez zadávání vlastního klíče. Přes **Nastavení KLIPY** můžeš online obsah vypnout. BitWave nežádá o reklamy. Pokud služba vrátí reklamní záznam, stránku nezobrazí.
+
+1. Vyber **GIFy**, **Memy** nebo **Samolepky**. Napiš dotaz do **Search KLIPY** a stiskni Enter nebo **Hledat**. Přes **Populární** načteš aktuální výběr. Hledání i stažení obrázku kontaktuje KLIPY přímo z tvého zařízení. Služba tak získá dotaz a síťovou adresu. BitWave neposílá službě popisek, text konverzace ani klíč identity.
+2. Kliknutím na výsledek otevři náhled. Můžeš ho přidat do **Oblíbených**, připsat popisek a potvrdit **Odeslat**. Pro odpověď nejdřív u původní zprávy vyber **Odpovědět**. Esc v náhledu vrátí výběr a zachová rozepsaný text.
+3. V chatu použij **Načíst z KLIPY**. Obrázek se stáhne až po kliknutí a vyžaduje připojení k internetu. V jednu chvíli se v chatu zobrazuje jen jedna otevřená položka. Zavřeš ji přes **Skrýt**. Při omezení pohybu animaci spusť ručně. U příliš dlouhé animace se může zobrazit jen první snímek.
+
+V historii zůstává podepsaný text s typem, identifikátorem KLIPY a případným popiskem. Starší klienti a místní historie zobrazí text. Dostupnost obrázku se může změnit i po odeslání. Vlastní obrázky přes **+** se dál posílají jako běžné přílohy. Soukromé chaty zůstávají beze změny.
+
+Do chráněného souboru `klipy.dpapi` se ukládá volba zapnutí a nejvýše 60 oblíbených identifikátorů. BitWave při přechodu ze starší verze zachová tyto volby, původní osobní klíč ignoruje a při dalším uložení ho odstraní. Dotazy ani média KLIPY se neukládají. V dočasné místnosti nelze měnit nastavení ani používat oblíbené položky.
 
 ### Odpovědi, reakce a změny zpráv
 
@@ -462,11 +749,11 @@ BitWave je nový název aplikace WaveRoom (dříve Ozvěna). Spouštěj **BitWav
 
 Otevři **Nastavení → Identita**. Soukromé klíče chrání Windows DPAPI v profilu Windows. Každá místnost má vlastní historii, oprávnění k přístupu a klíč zařízení pro pořadí událostí. Pozvánky, historii a obsah jiných místností samotný veřejný klíč nezpřístupňuje.
 
-- **Přechod z WaveRoom** zachová jako společný klíč první dosavadní klíč podle řazení místních identifikátorů místností. U prázdného profilu vznikne nový klíč. U starých profilů z verze 0.25 se převezme první načtený klíč archivu. Zbylé klíče zůstanou pro úpravy a mazání starších vlastních zpráv. Původní podpisy se nepřepisují. Reakce se dál rozlišují podle klíče. Starší klient nemusí přímou změnu zprávy podepsané původním klíčem přijmout, doporučujeme aktualizaci všech členů.
+- **Přechod na společnou identitu** zachová jako společný klíč první dosavadní klíč podle řazení místních identifikátorů místností. U prázdného profilu vznikne nový klíč. U starých profilů z verze 0.25 se převezme první načtený klíč archivu. Zbylé klíče zůstanou pro úpravy a mazání starších vlastních zpráv. Původní podpisy se nepřepisují. Reakce se dál rozlišují podle klíče. Starší klient nemusí přímou změnu zprávy podepsané původním klíčem přijmout, doporučujeme aktualizaci všech členů.
 - **Moje identita** umožní veřejný klíč zkopírovat. Zapomenutí místnosti ho nezruší. Po zapomenutí jedné místnosti můžeš zvlášť odstranit její starší podpisový klíč. Trvalé odstranění celé identity vyžaduje odpojení, zapomenutí všech místností a potvrzení. Odstraní i starší klíče a kontakty. Zálohy zůstávají.
-- **Důkazy** ověří oba podpisy kódů wrl1- z WaveRoom. V nových místnostech porovnej společný bezpečnostní otisk.
+- **Důkazy** ověří oba podpisy dříve vydaného důkazu o propojení identit. V nových místnostech porovnej společný bezpečnostní otisk.
 - **Kontakty a zařízení** umožňuje v otevřené místnosti ověřit společný otisk obou klíčů přes jiný důvěryhodný kanál. Ověření se váže na místnost a klíč. U známého jména s jiným klíčem se zobrazí varování. Zařízení se v grafu objeví při první podepsané akci. Odvolání jiného vlastního zařízení platí pro konkrétní klíč u klientů, kteří záznam přijali. Pokud má někdo klíč identity nebo použitelnou zálohu, může založit další zařízení. V takovém případě založ novou místnost a pozvánku předej bezpečným kanálem.
-- **Záloha** ukládá oba soukromé klíče identity, starší podpisové klíče a ověřené kontakty do souboru **.wridentity**. Zvol jedinečné heslo alespoň o 12 znacích. Uschovej ho zvlášť. Pro obnovu stačí první pole a **Obnovit ze souboru** po odpojení. Obnova přijme i zálohy WaveRoom. Do existujícího profilu lze sloučit jen zálohu se stejným společným klíčem. Nově přidané místnosti dostanou nové klíče zařízení. Pozvánky, zprávy a soukromé klíče zařízení nejsou součástí zálohy. Bez původních klíčů nebo zálohy s heslem nelze získat autorství zpět. Záloha používá [ring](https://docs.rs/ring/latest/ring/aead/struct.LessSafeKey.html), AES-256-GCM a PBKDF2-HMAC-SHA256 se 600 000 iteracemi, náhodnou solí a jednorázovou hodnotou pro každý export.
+- **Záloha** ukládá oba soukromé klíče identity, starší podpisové klíče a ověřené kontakty do souboru **.bwidentity**. Zvol jedinečné heslo alespoň o 12 znacích. Uschovej ho zvlášť. Pro obnovu stačí první pole a **Obnovit ze souboru** po odpojení. Obnova přijme i zálohy z dřívějších verzí aplikace. Do existujícího profilu lze sloučit jen zálohu se stejným společným klíčem. Nově přidané místnosti dostanou nové klíče zařízení. Pozvánky, zprávy a soukromé klíče zařízení nejsou součástí zálohy. Bez původních klíčů nebo zálohy s heslem nelze získat autorství zpět. Záloha používá [ring](https://docs.rs/ring/latest/ring/aead/struct.LessSafeKey.html), AES-256-GCM a PBKDF2-HMAC-SHA256 se 600 000 iteracemi, náhodnou solí a jednorázovou hodnotou pro každý export.
 
 ### Merkle DAG
 
@@ -476,7 +763,7 @@ V **Nastavení → Identita → Historie** porovnej po synchronizaci otisk s jin
 
 ### Automatická kompakce od verze 0.27.0
 
-Pro nové i existující pozvánky pokračuje graf za původní hranici 16 384 událostí. Převod uloženého archivu proběhne při připojení. Před aktualizací si při vypnuté aplikaci můžeš zálohovat složku OzvenaP2P v místních datech účtu Windows. Záloha identity sama historii neobsahuje. Převedený archiv neotvírej ve starší aplikaci.
+Pro nové i existující pozvánky pokračuje graf za původní hranici 16 384 událostí. Převod uloženého archivu proběhne při připojení. Před aktualizací si při vypnuté aplikaci můžeš zálohovat datovou složku BitWave. Záloha identity sama historii neobsahuje. Převedený archiv neotvírej ve starší aplikaci.
 
 ### Jak se ověřuje skupina
 
@@ -499,9 +786,9 @@ Při opravě segmentu používá klient ověřený index ID. Pokud jsou dostupn�
 
 ## Nastavení
 
-Na úvodní obrazovce je **Nastavení** vlevo dole. V místnosti ho najdeš nahoře vedle pozvánky. Stejné okno otevřeš pravým tlačítkem na ikoně u hodin přes **Nastavení BitWave**. Tlačítka v místnosti otevřou přímo příslušnou záložku.
+Na úvodní obrazovce je **Nastavení** vlevo dole. V místnosti ho najdeš dole vedle profilu. Stejné okno otevřeš pravým tlačítkem na ikoně u hodin přes **Nastavení BitWave**. Tlačítka v místnosti otevřou přímo příslušnou záložku.
 
-**Nastavení místnosti** má samostatné okno. Otevřeš ho ikonou nastavení vedle názvu chatu, štítem pod názvem nebo tlačítkem s typem místnosti ve spodní liště. V záhlaví vidíš název právě upravované místnosti. Najdeš tu svůj profil v místnosti, místní název, správu přístupu, obnovení připojení a přeposílání dat.
+**Nastavení místnosti** má samostatné okno. Otevřeš ho v nabídce názvu chatu, štítem pod názvem nebo v seznamu místností. V záhlaví vidíš název právě upravované místnosti. Najdeš tu svůj profil v místnosti, místní název, správu přístupu, obnovení připojení a přeposílání dat.
 
 | Záložka nastavení aplikace | Co v ní najdeš |
 | --- | --- |
@@ -514,9 +801,9 @@ Na úvodní obrazovce je **Nastavení** vlevo dole. V místnosti ho najdeš naho
 | Síť uzlů | Automatická detekce sítě, stav spojení, záložní cesta a provoz dobrovolného uzlu |
 | Úložiště | Využití místa a správa příloh |
 | Aktualizace | Ověření balíčku, vyhledání u členů a instalace |
-| Vzhled chatu | Výchozí motiv, zvýraznění, pozadí a rozestupy zpráv |
+| Vzhled | Motiv aplikace, písmo, navigace, pozadí a rozestupy zpráv |
 
-Zvuk, kvalita videa, klávesové zkratky a volba Push to Talk se ukládají do `%LOCALAPPDATA%\OzvenaP2P\media.json` pod aktuálním účtem Windows. Po přetažení posuvníku se hodnota uloží při jeho uvolnění. Zapnutí mikrofonu, testovací nahrávka, konkrétní obrazovka, okno ani souhlas s přenosem zvuku aplikace se neobnovují. Změny místnosti potvrď přes **Uložit**. Provoz dobrovolného uzlu je po novém spuštění vypnutý.
+Zvuk, kvalita videa, klávesové zkratky a volba Push to Talk se ukládají do `media.json` v datové složce BitWave pod aktuálním účtem Windows. Po přetažení posuvníku se hodnota uloží při jeho uvolnění. Zapnutí mikrofonu, testovací nahrávka, konkrétní obrazovka, okno ani souhlas s přenosem zvuku aplikace se neobnovují. Změny místnosti potvrď přes **Uložit**. Provoz dobrovolného uzlu je po novém spuštění vypnutý.
 
 ### Klávesové zkratky
 
@@ -537,19 +824,24 @@ Zkratky platí také v jiných aplikacích a při skrytém okně BitWave. Při o
 
 ### Oznámení a pohyb
 
+- V **Nastavení → Oznámení a pohyb** můžeš zvlášť zapnout nebo vypnout oznámení Windows na pozadí, odznak na hlavním panelu, upozornění na ikoně u hodin a rychlé akce v náhledu. Všechny čtyři volby jsou ve výchozím stavu zapnuté.
+- Hlavní panel ukazuje počet nepřečtených zpráv až do 99, pak 99+. Při vyzvánění se dočasně zobrazí sluchátko. Podrobnější počty uvidíš po najetí na ikonu u hodin. BitWave respektuje režim Nerušit, ztlumení místnosti i volbu upozornění jen na zmínky.
+- Tlačítka pod náhledem okna se mění podle stavu hovoru. Přijetí hovoru a připojení k hovoru v místnosti ponechají mikrofon vypnutý. Tlačítko sdílení otevře výběr zdroje, přenos spustíš až po potvrzení. Ovládání probíhajícího hovoru a sdílení zůstane dostupné i v jiném chatu. Při zamčení se rychlé akce skryjí.
+- Během sdílení celého monitoru se v upozornění nezobrazí jméno, název místnosti ani obsah zprávy. Oznámení přímých zpráv a hovorů s přáteli jsou vždy obecná.
+
 - Vypnutím **Ukázat odesílatele a text zprávy** nahradíš jméno i obsah nové zprávy obecným upozorněním v aplikaci i ve Windows. Obsah chatu v otevřeném okně zůstává viditelný. Příchody a odchody lze skrýt samostatně.
 - Pokud vypneš zobrazování všech oznámení, počítadlo nepřečtených zpráv dál funguje. Zvuky se nastavují nezávisle. Tón při nové zprávě je ve výchozím stavu vypnutý. Když máš chat v popředí a sleduješ nejnovější zprávy, příchozí zpráva nepípne ani při zapnutém tónu.
 - Posuvník **Hlasitost** mění všechny zvuky upozornění od 0 do 100 %. Tlačítka vedle přepínačů přehrají ukázky na výchozím výstupu Windows. Při 0 % jsou oznámení tichá. Hlasitost hovoru a sdílení se nemění.
-- Nastavení se automaticky ukládá do `%LOCALAPPDATA%\OzvenaP2P\notifications.json`. Soubor obsahuje volby oznámení, výchozího zvukového pozadí a omezení pohybu. Při poškození souboru se náhledy zpráv z bezpečnostních důvodů vypnou.
-- **Spustit BitWave po přihlášení do Windows** je volitelné. Po zapnutí vznikne pod aktuálním účtem položka `BitWave` v `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Při aktualizaci na stejném místě může zůstat původní název položky WaveRoom kvůli nastavení Windows. Po přihlášení se objeví pouze ikona u hodin. Na pozadí se obnoví všechna připojení z předchozího spuštění, pro která je obnova povolená. Mikrofon zůstane vypnutý. Okno otevřeš kliknutím na ikonu nebo běžným spuštěním aplikace. Pokud Windows spouštění blokují, zkontroluj také **Nastavení → Aplikace → Po spuštění**.
-- Při přesunu přenosné verze nejprve automatické spouštění vypni a po přesunu ho znovu zapni. Odinstalátor Velopacku odstraní položku, pokud patří odinstalovávané kopii.
+- Nastavení se automaticky ukládá do `notifications.json` v datové složce BitWave. Soubor obsahuje volby oznámení, výchozího zvukového pozadí a omezení pohybu. Při poškození souboru se náhledy zpráv z bezpečnostních důvodů vypnou.
+- **Spustit BitWave po přihlášení do Windows** je volitelné. Po zapnutí vznikne pod aktuálním účtem položka `BitWave` v `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Při aktualizaci na stejném místě může zůstat původní název položky, aby Windows zachoval tvoji volbu. Po přihlášení se objeví pouze ikona u hodin. Na pozadí se obnoví všechna připojení z předchozího spuštění, pro která je obnova povolená. Mikrofon zůstane vypnutý. Okno otevřeš kliknutím na ikonu nebo běžným spuštěním aplikace. Pokud Windows spouštění blokují, zkontroluj také **Nastavení → Aplikace → Po spuštění**.
+- Při přesunu přenosné verze nejprve automatické spouštění vypni a po přesunu ho znovu zapni. Odinstalátor BitWave odstraní položku, pokud patří odinstalovávané kopii.
 
 ## Připojení
 
 1. Vyber **Vytvořit**, zadej přezdívku a případně název místnosti. Klikni na **Vytvořit místnost**.
 2. Klikni na **Kopírovat pozvánku** a celý kód pošli soukromě ostatním.
-3. Na druhém počítači zvol **Pozvánka**, vyplň jiné jméno a vlož pozvánku. Pro `bw2-` potřebuješ heslo a BitWave 0.54.0 nebo novější. Pro `bw1-` potřebuješ heslo a BitWave 0.53.0 nebo novější. U běžné pozvánky `oz5-` potřebují účastníci BitWave 0.40.0 nebo novější. Každé spojení musí podporovat X25519MLKEM768. Pozvánky `oz5-` zůstávají stejné. Starou pozvánku `oz4-` lze dál otevřít ručně přes původní síť iroh, která může využít veřejný relay. Pro přechod na DHT založ novou místnost a jednou rozešli novou pozvánku.
-4. Enter odešle zprávu. **Připojit se k hovoru** zapne poslech. Mikrofon se zapíná samostatně. Zvuk nastavíš přes **Nastavení → Zvuk** i přímo u ovládání hovoru.
+3. Na druhém počítači zvol **Mám pozvánku**, vyplň jiné jméno a vlož pozvánku. Pro `bw2-` potřebuješ heslo a BitWave 0.54.0 nebo novější. Pro `bw1-` potřebuješ heslo a BitWave 0.53.0 nebo novější. U běžné pozvánky do místnosti s DHT potřebují účastníci BitWave 0.40.0 nebo novější. Každé spojení musí podporovat X25519MLKEM768. Pozvánky do místností s DHT zůstávají stejné. Starší pozvánku bez DHT lze dál otevřít ručně přes původní síť iroh, která může využít veřejný relay. Pro přechod na DHT založ novou místnost a jednou rozešli novou pozvánku.
+4. Zprávu odešleš pomocí **Ctrl + Enter**. **Připojit se k hovoru** zapne poslech. Mikrofon se zapíná samostatně. Zvuk nastavíš přes **Nastavení → Zvuk** i přímo u ovládání hovoru.
 
 ## Zvuk hovoru
 
@@ -568,7 +860,7 @@ V **Nastavení → Zvuk → Hlasy účastníků** ovládáš vlastní poslech. P
 - **Automaticky vyrovnávat hlasitost** je ve výchozím stavu zapnuté. Každý hlas se vyrovnává zvlášť. Při pauzách se zesílení nezvyšuje.
 - Posuvník u jména upravuje hlasitost po vyrovnání od 0 do 200 %. Při 0 % daného člověka neuslyšíš. **Obnovit** vrátí jeho hlasitost na 100 % a polohu doprostřed k tobě.
 - Zapni **Prostorový zvuk**, vyber jméno a kliknutím nebo tažením v ploše nastav polohu. Vlevo a vpravo se mění poměr stereo kanálů, dál od tebe hlas slábne. Na mono zařízení se uplatní jen vzdálenost. Jde o stereofonní rozmístění bez simulace HRTF.
-- BitWave si pamatuje změny podle otisku ověřené identity. Změna přezdívky, místnosti ani restart je nezruší. V souboru `media.json` na tomto počítači zůstane pro každého upraveného účastníka otisk a nastavení. Otisk není šifrovaný. Při volbě **Tuto návštěvu neukládat** zůstanou individuální změny jen po dobu návštěvy. Oba hlavní přepínače platí pro celou aplikaci.
+- BitWave si pamatuje změny podle otisku ověřené identity. Změna přezdívky, místnosti ani restart je nezruší. V souboru `media.json` na tomto počítači zůstane pro každého upraveného účastníka otisk a nastavení. Otisk není šifrovaný. Při vypnuté volbě **Zapamatovat místnost na tomto zařízení** zůstanou individuální změny jen po dobu návštěvy. Oba hlavní přepínače platí pro celou aplikaci.
 
 ### Jak se slyšet
 
@@ -591,11 +883,11 @@ Zdrojové soubory použité části [SpeexDSP 1.2.1](https://downloads.xiph.org/
 
 ## Automatické vyhledávání
 
-V úvodním okně vyber **Najít** a zadej svoje jméno. Po dobu otevření záložky BitWave hledá veřejné místnosti v LAN i DHT a ověřuje dostupnost uložených místností `oz5-` i přes internet. Při hledání nevstupuje do chatu ani do hovoru. Tlačítko **Obnovit** zahájí nové hledání.
+V úvodním okně vyber **Najít místnost** a zadej svoje jméno. Po dobu otevření záložky BitWave hledá veřejné místnosti v LAN i DHT a ověřuje dostupnost uložených místností s DHT i přes internet. Při hledání nevstupuje do chatu ani do hovoru. Tlačítko **Obnovit** zahájí nové hledání.
 
 ### Vyhledání veřejné místnosti
 
-**Najít** kombinuje uložené místnosti, nabídky ze stejné sítě a veřejný katalog přes DHT. Stejnou místnost zobrazí jednou a přednost má čerstvá nabídka z LAN. Seznam může obsahovat různé místnosti se stejným názvem. Pokud chceš mít jistotu, kterou místnost otevíráš, získej pozvánku od známého.
+**Najít místnost** kombinuje uložené místnosti, nabídky ze stejné sítě a veřejný katalog přes DHT. Stejnou místnost zobrazí jednou a přednost má čerstvá nabídka z LAN. Seznam může obsahovat různé místnosti se stejným názvem. Pokud chceš mít jistotu, kterou místnost otevíráš, získej pozvánku od známého.
 
 - **LAN** používá IPv4 multicast na 239.255.82.32:42539/UDP s dosahem jedné sítě. Podepsaná nabídka přichází každých 800 ms. Bez obnovení ji klient skryje přibližně za čtyři sekundy. Adresu pro přímé spojení získává z příchozího paketu.
 - **DHT** zveřejňuje veřejný název, identifikátor místnosti, přístup k historii, obsazenost, časové pořadí a podpis dočasného koncového bodu. Údaje umožňují vstup a kdokoli si je může uložit. Klient ignoruje nabídky staré 75 sekund a více. Jeden z připojených členů se pokouší obnovit záznam přibližně každých 24 sekund. Změny obsazenosti nebo vydávajícího člena vyvolají dřívější pokus, sousední změny se mohou sloučit. Síťová operace může trvat déle.
@@ -607,11 +899,11 @@ V úvodním okně vyber **Najít** a zadej svoje jméno. Po dobu otevření zál
 
 ### Návrat přes internet
 
-Uložené místnosti zůstávají v profilu Windows, dokud je nezapomeneš. Název a pozvánku ukládá do `%LOCALAPPDATA%\OzvenaP2P\rooms.dpapi` pomocí Windows DPAPI. Historie začíná až návštěvami ve verzi 0.6.0. Místní název upravíš v **Nastavení místnosti**.
+Uložené místnosti zůstávají v profilu Windows, dokud je nezapomeneš. Název a pozvánku ukládá do `rooms.dpapi` v datové složce BitWave pomocí Windows DPAPI. Historie začíná až návštěvami ve verzi 0.6.0. Místní název upravíš v **Nastavení místnosti**.
 
-- **Otevřít** použije uloženou pozvánku. U trvalých místností oz5 můžeš začít psát i bez odpovědi jiného člena.
-- **×** po potvrzení odstraní uloženou pozvánku a místní historii včetně obrázků. **Tuto návštěvu neukládat** zabrání přidání nebo aktualizaci záznamu. Dříve uloženou položku ponechá.
-- Automatická kontrola probíhá po otevření záložky a přibližně každých 25 až 43 sekund. Seznam se kontroluje po skupinách nejvýše deseti položek. U každé kontrolované místnosti `oz5-` kontroluje první dvě pozice v DHT. Ruční připojení vyzkouší až deset běžných pozic a dvě pro NAT. Pozvánky `oz4-` se přes internet automaticky nekontrolují. Soukromé místnosti se ve veřejném katalogu nezobrazují.
+- **Otevřít** použije uloženou pozvánku. U trvalých místností s DHT můžeš začít psát i bez odpovědi jiného člena.
+- **×** po potvrzení odstraní uloženou pozvánku a místní historii včetně obrázků. Vypnutí volby **Zapamatovat místnost na tomto zařízení** zabrání přidání nebo aktualizaci záznamu. Dříve uloženou položku ponechá.
+- Automatická kontrola probíhá po otevření záložky a přibližně každých 25 až 43 sekund. Seznam se kontroluje po skupinách nejvýše deseti položek. U každé kontrolované místnosti s DHT kontroluje první dvě pozice v DHT. Ruční připojení vyzkouší až deset běžných pozic a dvě pro NAT. Starší pozvánky bez DHT se přes internet automaticky nekontrolují. Soukromé místnosti se ve veřejném katalogu nezobrazují.
 
 ### Vyhledávání přes DHT
 
@@ -619,21 +911,21 @@ Nové místnosti používají síť BitTorrent Mainline DHT a podepsané záznam
 
 Kontakt se obnovuje přibližně po 100 sekundách a při změně adresy nebo pozice člena. BitWave odmítá záznamy starší pěti minut. Kopie v síti mohou zůstat déle. Měj na počítači správný čas. Po nalezení kontaktu si BitWave ověří živou odpověď člena přes přímé spojení QUIC. Zápis do DHT sám o sobě nezaručuje dosažitelnost. Stav zápisu zkontroluješ přes **Místnost**.
 
-K prvnímu připojení do DHT musí být dosažitelný alespoň jeden známý uzel. Výchozí seznam veřejných uzlů Mainline můžeš nahradit proměnnou prostředí `OZVENA_DHT_BOOTSTRAP`. Zadej jednu nebo více IPv4 adres uzlů DHT s portem, oddělených čárkou. Pro vyhledání stejného záznamu musí účastníci používat stejnou síť DHT. Při výpadku DHT mohou stávající spojení i vyhledávání v LAN pokračovat.
+K prvnímu připojení do DHT musí být dosažitelný alespoň jeden známý uzel. Výchozí seznam veřejných uzlů Mainline můžeš nahradit proměnnou prostředí `BITWAVE_DHT_BOOTSTRAP`. Zadej jednu nebo více IPv4 adres uzlů DHT s portem, oddělených čárkou. Pro vyhledání stejného záznamu musí účastníci používat stejnou síť DHT. Při výpadku DHT mohou stávající spojení i vyhledávání v LAN pokračovat.
 
 ### UDP hole punching bez přesměrování portů
 
-U místností `oz5-` je funkce zapnutá automaticky. Vytvoř místnost nebo otevři stávající pozvánku. Počkej, až se v **Nastavení místnosti → Připojení a přeposílání dat** ukáže **kontakt v DHT**. Druhý účastník zvolí **Připojit**. Připojení může trvat několik desítek sekund. Při souběžném příchodu více lidí může být potřeba pokus zopakovat.
+U místností s DHT je funkce zapnutá automaticky. Vytvoř místnost nebo otevři stávající pozvánku. Počkej, až se v **Nastavení místnosti → Můj seznam → Připojení a přeposílání dat** ukáže **kontakt v DHT**. Druhý účastník zvolí **Připojit**. Připojení může trvat několik desítek sekund. Při souběžném příchodu více lidí může být potřeba pokus zopakovat.
 
-- **DHT · NAT · neověřeno** znamená, že je dostupný čerstvý šifrovaný kontakt, ale zatím nepřišla přímá odpověď. Výpis **Najít** neodesílá žádosti o zpětné spojení. **Online** se zobrazí až po ověření živého člena.
-- BitWave zjišťuje veřejnou IPv4 a port pomocí [STUN](https://www.rfc-editor.org/rfc/rfc8489.html). Výchozí služba [Cloudflare STUN](https://developers.cloudflare.com/realtime/turn/) na `stun.cloudflare.com:3478` vidí zdrojovou adresu, port a časy dotazů. Nedostává pozvánku, zprávy, zvuk ani obraz. Pokud první služba neodpoví, výchozí seznam zkusí také Google STUN na `stun.l.google.com:19302`, který vidí stejné síťové údaje. Kontrola se opakuje přibližně po 15 sekundách. Při vytvoření nebo připojení k místnosti `oz5-` se spouští i v LAN.
+- **DHT · NAT · neověřeno** znamená, že je dostupný čerstvý šifrovaný kontakt, ale zatím nepřišla přímá odpověď. Výpis **Najít místnost** neodesílá žádosti o zpětné spojení. **Online** se zobrazí až po ověření živého člena.
+- BitWave zjišťuje veřejnou IPv4 a port pomocí [STUN](https://www.rfc-editor.org/rfc/rfc8489.html). Výchozí služba [Cloudflare STUN](https://developers.cloudflare.com/realtime/turn/) na `stun.cloudflare.com:3478` vidí zdrojovou adresu, port a časy dotazů. Nedostává pozvánku, zprávy, zvuk ani obraz. Pokud první služba neodpoví, výchozí seznam zkusí také Google STUN na `stun.l.google.com:19302`, který vidí stejné síťové údaje. Kontrola se opakuje přibližně po 15 sekundách. Při vytvoření nebo připojení k místnosti s DHT se spouští i v LAN.
 - Po kliknutí na připojení se může do DHT uložit další šifrovaný kontakt s adresou pro zpětný pokus. Příjemce přijímá žádost starou nejvýše 25 sekund. Při ztrátě nebo souběhu se žádost může jednou zopakovat. Obě strany odešlou krátké UDP pakety a ověří spojení přes QUIC. Zjištění portu, otevření cesty a komunikace po této cestě používají stejný UDP socket.
 - Stav v nastavení oznamuje dostupnost kontaktu v DHT. Skutečné spojení s ostatními zkontroluj podle počtu připojených členů. Pro každou dvojici se hledá samostatná cesta. Přímé spojení může fungovat i za CGNAT, pokud síť zachovává stejné mapování UDP portu vůči různým cílům. U [mapování podle cíle](https://www.rfc-editor.org/rfc/rfc5128.html#section-3.3) a při blokování UDP může pokus selhat.
 
-Pokud chceš vlastní STUN, nastav před spuštěním proměnnou prostředí `OZVENA_STUN` ve tvaru `server:port`. Pro vypnutí použij `off`. BitWave pak dál používá běžné přímé spojení, IPv6 a LAN. V PowerShellu v adresáři s aplikací můžeš například spustit
+Pokud chceš vlastní STUN, nastav před spuštěním proměnnou prostředí `BITWAVE_STUN` ve tvaru `server:port`. Pro vypnutí použij `off`. BitWave pak dál používá běžné přímé spojení, IPv6 a LAN. V PowerShellu v adresáři s aplikací můžeš například spustit
 
 ```powershell
-$env:OZVENA_STUN = 'off'
+$env:BITWAVE_STUN = 'off'
 .\BitWave.exe
 ```
 
@@ -643,16 +935,16 @@ $env:OZVENA_STUN = 'off'
 2. Pokud automatické propojení selže, můžeš pro běžnou přímou cestu zvolit stálý místní port. Například v PowerShellu v adresáři s aplikací spusť následující příkazy.
 
 ```powershell
-$env:OZVENA_UDP_PORT = '42540'
+$env:BITWAVE_UDP_PORT = '42540'
 .\BitWave.exe
 ```
 
-3. Na routeru přesměruj stejný UDP port na tento počítač a ve firewallu povol příslušný provoz BitWave. Pokud má veřejná strana jiný port nebo automaticky zjištěná adresa nesedí, nastav před spuštěním také `OZVENA_PUBLIC_ADDR` ve tvaru `veřejná_IP:port`. U IPv6 dej adresu do hranatých závorek. Tyto proměnné nastavují běžnou přímou cestu. UDP hole punching a DHT používají každý samostatný socket.
+3. Na routeru přesměruj stejný UDP port na tento počítač a ve firewallu povol příslušný provoz BitWave. Pokud má veřejná strana jiný port nebo automaticky zjištěná adresa nesedí, nastav před spuštěním také `BITWAVE_PUBLIC_ADDR` ve tvaru `veřejná_IP:port`. U IPv6 dej adresu do hranatých závorek. Tyto proměnné nastavují běžnou přímou cestu. UDP hole punching a DHT používají každý samostatný socket.
 4. Vyzkoušej připojení z jiné sítě. Za CGNAT, symetrickým NAT nebo při blokování UDP může přímé spojení selhat. U místností se třemi a více členy může pomoci společný účastník. Pro spojení dvou lidí lze před vstupem povolit dobrovolné uzly mimo místnost.
 
 ### P2P relay přes člena místnosti
 
-Když se dva členové místnosti `oz5-` nedokážou spojit přímo, může jejich provoz předávat další člen. Například Tomáš a Matěj jsou každý za přísným CGNAT, ale oba se spojili s Klárou. Pokud má Klára zapnuté přeposílání, spojí se přes ni. V seznamu členů Tomáš u Matěje uvidí **Relay · Klára**.
+Když se dva členové místnosti s DHT nedokážou spojit přímo, může jejich provoz předávat další člen. Například Tomáš a Matěj jsou každý za přísným CGNAT, ale oba se spojili s Klárou. Pokud má Klára zapnuté přeposílání, spojí se přes ni. V seznamu členů Tomáš u Matěje uvidí **Relay · Klára**.
 
 - BitWave nejdřív zkouší přímou cestu. Přibližně pět sekund po zjištění společného prostředníka začne u chybějícího spojení zkoušet i záložní cestu. Během spojení přes prostředníka se dále pravidelně pokouší o přímé spojení. Jakmile uspěje, upřednostní ho.
 - Přeposílání je v nové relaci aplikace zapnuté. Otevři **Nastavení místnosti**, změň volbu **Přeposílat data ostatních členů při výpadku přímé cesty** a vyber **Uložit**. Změna platí do ukončení aplikace. I po vypnutí můžeš pro vlastní spojení využít ostatní.
@@ -665,7 +957,7 @@ Když se dva členové místnosti `oz5-` nedokážou spojit přímo, může jeji
 
 - Veřejný uzel vystavuje oddělené nabídky pro skupiny a pro starší párování. Klient pro skupiny přijímá z DHT jen číselné veřejné IPv4 na TCP 42541. Po navázání TLS si před odesláním údajů místnosti vyžádá potvrzení podpory skupin. Výchozí seznam veřejných uzlů BitWave nemá.
 - Po úspěšné registraci může člen sdílet adresy a dočasné veřejné klíče uzlů v podepsaném šifrovaném záznamu místnosti. Klienti upřednostňují tyto kontakty a kontrolují shodu klíčů. Záznam přijímají nejvýše 125 sekund. Kontakt může obnovit kterýkoli člen. Restart uzlu změní klíč a může vyžadovat vypršení staré nabídky.
-- Aktivní přenos při výpadku DHT může pokračovat. Hledání dalších uzlů závisí na dostupnosti DHT a ochotných provozovatelích. Pokud se nepodaří registrovat skupinový uzel a klient nemá spojení s členem, může zkusit starší párování pro dva. V přehledu se označuje **DHT · dvojice**. Stav **Uzel v DHT · neověřeno** v nabídce **Najít** znamená čerstvou nabídku bez navázání živého spojení.
+- Aktivní přenos při výpadku DHT může pokračovat. Hledání dalších uzlů závisí na dostupnosti DHT a ochotných provozovatelích. Pokud se nepodaří registrovat skupinový uzel a klient nemá spojení s členem, může zkusit starší párování pro dva. V přehledu se označuje **DHT · dvojice**. Stav **Uzel v DHT · neověřeno** v nabídce **Najít místnost** znamená čerstvou nabídku bez navázání živého spojení.
 - Se zapnutým automatickým hledáním se klient může registrovat u více uzlů i při přímém spojení. Provozovatelé vidí síťové adresy, dočasné identifikátory a provozní metadata stejně jako u ručních uzlů. První výběr veřejného uzlu neověřuje důvěryhodnost provozovatele. Pozvánka se nezveřejňuje.
 
 ### Provoz dobrovolného uzlu
@@ -683,7 +975,7 @@ Pokud máš předem domluvenou adresu, stačí **Spustit TCP uzel bez zveřejně
 
 Každý účastník má vlastní spojení s každým dalším členem. V místnosti pro 10 lidí má každý 9 spojení a celkem existuje 45 dvojic. Počet svých spojení vidíš pod vlastním jménem. Počkej, až budou všichni propojeni. Zprávy, mikrofon a zvuk aplikace používají spojení mezi jednotlivými účastníky. Spojení může vést přímo, přes společného člena nebo přes dobrovolný uzel. Pokud některá dvojice není spojena, může se ztratit zpráva nebo zvuk mezi těmito dvěma členy.
 
-Všichni mohou zkopírovat stejnou pozvánku. Každý člen nezávisle nabízí kontakty pro připojení k místnosti. Po odchodu zakladatele pokračují ostatní přes stávající spojení. Uloženou místnost oz5 můžeš znovu otevřít stejnou pozvánkou i po odchodu posledního člena. Uloženou historii můžeš dál číst přes ikonu hodin u místnosti. V chatu se starší položky načítají postupně. Jedna zpráva může mít až 2 000 znaků.
+Všichni mohou zkopírovat stejnou pozvánku. Každý člen nezávisle nabízí kontakty pro připojení k místnosti. Po odchodu zakladatele pokračují ostatní přes stávající spojení. Uloženou místnost s DHT můžeš znovu otevřít stejnou pozvánkou i po odchodu posledního člena. Uloženou historii můžeš dál číst přes ikonu hodin u místnosti. V chatu se starší položky načítají postupně. Jedna zpráva může mít až 16 384 znaků.
 
 Při zahájení sdílení si aplikace automaticky vyžádá potvrzení od všech připojených členů. Každý přidělí nejvýše jeden souhlas. Při souběhu žádostí rozhodne pořadí identifikátorů. Změna účastníků může rozběhnutou žádost zrušit. V takovém případě spusť sdílení znovu po propojení všech členů. Při rozdělení sítě nelze zaručit jediného vysílajícího napříč oddělenými skupinami.
 
@@ -716,11 +1008,15 @@ Plovoucí okno používá stejný dekódovaný obraz, pro HDR se zobrazí SDR n�
 
 | Volba | Možnosti | Výchozí |
 |---|---|---|
-| Rozlišení | Posuvník od 1080p do nativní výšky zdroje, po 2 px | 1920 × 1080 |
+| Rozlišení | Posuvník od 1080p do nativní výšky po 2 px, u menších oken automaticky | 1080p |
 | Frekvence | 15, 24, 30, 45, 60 FPS | 60 FPS |
 | Datový tok videa | 0,5 až 100 Mb/s po 0,5 Mb/s | 8 Mb/s |
 
-Posuvník vychází z aktuální velikosti snímku vybraného monitoru nebo okna. U zdroje s výškou 1080 px je poloha pevná. Menší okno před sdílením zvětši. Při zmenšení pod 1080 px během přenosu se sdílení ukončí. Šířku aplikace spočítá podle poměru stran. Kvůli formátu 4:2:0 zaokrouhluje nativní liché rozměry dolů na sudé. Na širokoúhlém monitoru 3440 × 1440 tedy můžeš přenášet od 2580 × 1080 po 3440 × 1440. Vnitřní zarovnání enkodéru příjemce ořízne. Limit rozměru je 8192 px na každé straně a nejvýše 8192 × 4320 pixelů celkem. Ovladač může mít nižší limit.
+**Okna.** Při tažení za okraj se přenos přizpůsobuje velikosti okna až do nastavené výšky. Menší okno se uměle nezvětšuje. Například při limitu 1440p se okno 1280 × 720 přenáší jako 1280 × 720. Po zvětšení zpět se použije původní limit. Změnu musí podporovat enkodér i dekodéry diváků. Pokud pro malé okno chybí společný režim AV1, zvětši ho nebo aktualizujte klienty. Během minimalizace se neposílají nové snímky. Příjemce může dál vidět poslední obraz. Sdílený zvuk se tím nevypíná.
+
+**Monitory.** Minimum zůstává 1080p. U monitoru s výškou 1080 px je poloha posuvníku pevná.
+
+**Rozměry přenosu.** Šířku aplikace spočítá podle poměru stran. Kvůli formátu 4:2:0 zaokrouhluje nativní liché rozměry dolů na sudé. Na širokoúhlém monitoru 3440 × 1440 tedy můžeš přenášet od 2580 × 1080 po 3440 × 1440. Vnitřní zarovnání enkodéru příjemce ořízne. Limit rozměru je 8192 px na každé straně a nejvýše 8192 × 4320 pixelů celkem. Ovladač může mít nižší limit.
 
 Pro 1440p při 60 FPS zkus 22 Mb/s, pro 4K při 60 FPS 45 Mb/s. Posuvníky jsou nezávislé. Uprav je i během vysílání přes **Kvalita videa**. Číslo FPS označuje cíl pro pohyblivý obsah. Skutečná frekvence závisí na zdroji, grafice a síti.
 
@@ -738,9 +1034,42 @@ HLG, dynamická HDR metadata a přenos metadat masteringového monitoru aplikace
 
 - **Přizpůsobit datový tok síti** je ve výchozím stavu zapnuté. Při ztrátách paketů, růstu odezvy nebo zahlcení front se datový tok společného přenosu sníží. Po několika stabilních měřeních opět roste. Při přenosu přes dobrovolný uzel je automatický strop 24 Mb/s dělený počtem spojení přes tyto uzly. Ruční režim míří na nastavenou hodnotu. Změna cíle může způsobit krátkou prodlevu při obnovení enkodéru.
 - **Živý náhled** ukazuje lokální obraz před kompresí v rozlišení do 640 × 360 při nejvýše 10 FPS. Vypneš ho tlačítkem **Skrýt náhled**. Pokud snímáš stejný monitor, na kterém máš otevřenou BitWave, může se obraz opakovat uvnitř sebe. Náhled skryj nebo sdílej jen okno.
-- **Celá obrazovka** otevře video příjemci v samostatném okně. Funguje i dvojklik na obraz nebo F11. Okno zavřeš přes Esc, F11, dvojklik nebo v SDR tlačítkem při horním okraji.
-- Pod ovládáním videa se přibližně po sekundě obnovuje skutečné rozlišení, počet snímků za sekundu a datový tok komprimovaného videa bez zvuku a síťové režie. **Výstup** měří snímky předané do odesílací fronty. **Příjem** měří dekódované snímky. Frekvence displeje může být jiná. **RTT** je doba tam a zpět po síti. **Ztráty** jsou podíl ztracených odchozích paketů QUIC v měřicím intervalu. U více spojení se u každého ukazatele zobrazuje nejvyšší hodnota. Po najetí myší uvidíš i vynechané snímky a aktuální cíl nebo dekodér.
-### Cesta obrazu v aplikaci BitWave 0.40.0
+- **Celá obrazovka** otevře video příjemci v samostatném okně. Použít můžeš i F11. Dvojklik v přehrávači vedle chatu přepíná viditelnost panelu. Okno zavřeš přes Esc, F11, dvojklik nebo v SDR tlačítkem při horním okraji.
+- Kliknutím na údaj o kvalitě v záhlaví přehrávače otevřeš výkon videa. V běžném rozložení se pod ovládáním přibližně po sekundě obnovuje skutečné rozlišení, počet snímků za sekundu a datový tok komprimovaného videa bez zvuku a síťové režie. **Výstup** měří snímky předané do odesílací fronty. **Příjem** měří dekódované snímky. Frekvence displeje může být jiná. **RTT** je doba tam a zpět po síti. **Ztráty** jsou podíl ztracených odchozích paketů QUIC v měřicím intervalu. U více spojení se u každého ukazatele zobrazuje nejvyšší hodnota. Po najetí myší uvidíš i vynechané snímky a aktuální cíl nebo dekodér.
+### Výkon videa v 0.71.0
+
+V **Nastavení → Výkon videa** najdeš volby pro celé zařízení. Vztahují se i na přenos běžící v jiné místnosti. Profil a priorita se ukládají automaticky.
+
+| Profil | Jak pracuje |
+| --- | --- |
+| Auto | Odhaduje aktivitu z velikosti a časování snímků AV1 a upravuje kvantizaci. |
+| Desktop | Při dostatečném datovém toku upřednostňuje jemné detaily. |
+| Gaming | Rychleji upraví kompresi při náročném pohybu. Pro krátkou frontu vyber také Nízkou latenci. |
+| Cinema | Mění kvalitu pozvolněji. |
+| Economy | Pro kvantizaci počítá se 72 % cílového toku a snižuje frekvenci náhledu. |
+
+**Pevná kvalita** ponechá dohodnuté rozlišení a FPS. Při prioritě **Plynulost** může BitWave po čtyřech sekundách přetížení vyjednat nižší výšku obrazu. Ze 4K volí postupně 1800p, 1440p a 1080p a poté nižší FPS. Při prioritě **Rozlišení** po šesti sekundách potíží sníží požadovanou snímkovou frekvenci. Po 25 sekundách stabilního provozu se pokusí přidat jeden stupeň. Dostupné kombinace vždy závisejí na účastnících. Zvolený strop kvality zůstává uložený a přizpůsobení toku síti má vlastní přepínač.
+
+Při snížení kvality klesne frekvence lokálního náhledu nejvýše na 4 FPS, při tlaku na VRAM na 2 FPS. U přijatého HDR videa aplikace standardně používá náhled převedený do SDR. Pro celoobrazovkový HDR výstup si vyžádá lineární texturu. Po zavření okna nebo přepnutí místnosti ji dekodér při dalším použití slotů uvolní. Pokud HDR nelze zobrazit, zůstane dostupný SDR převod.
+
+Diagnostika ukazuje kolísání příchodu snímků, dobu ve frontě a místní čas od přijetí úplného snímku po převzetí rozhraním. Tato doba nezahrnuje internet ani odezvu displeje. Zvuk sdíleného okna reaguje na tento místní čas malými korekcemi rychlosti přehrávání do 0,5 %. Hlasový hovor má samostatnou zvukovou cestu.
+
+Při ztrátě grafického zařízení se BitWave pokusí znovu vytvořit okno a napojit mediální modul na nový DirectX 12. Místnosti a zvukové služby zůstávají ve stejném procesu. Obnova sdílení vyžaduje stále platný původní zdroj, oprávnění vysílat a odemčenou relaci. Dvě obnovy za minutu jsou maximum. Přetrvávající selhání ovladače může vyžadovat nové spuštění.
+
+### Testování výkonu
+
+Místní testy jsou dostupné mimo hovor a sdílení. Nech okno otevřené na stránce Výkon videa. Přepnutí záložky nebo minimalizace test zruší. Krátké scénáře zabírají přibližně 26 sekund pro oba barevné režimy. **Zátěž GPU** přidává druhý převod ve 4K. **Omezená paměť GPU** simuluje signál nedostatku paměti pouze v testovacím kodéru. **Změny kvality** kombinují dva přechody rozlišení s úpravami toku. **Výdrž 30 minut** měří 15 minut SDR a 15 minut HDR. Tlačítko **Uložit JSON** zapisuje souhrn, sekundové vzorky a stav GPU do vybraného souboru.
+
+### Datový tok a fronty GPU
+
+- V **Nastavení → Sdílení obrazovky** změň datový tok a během přenosu stiskni **Použít změny**. Volby místnosti mají dál přednost. Stejnou cestou mění cíl i volitelná adaptace na stav sítě. BitWave dokončí rozpracované snímky a upraví kvantizaci při dalším klíčovém snímku. U ovladače bez podpory změny řízení toku se v tomto bodě obnoví nativní kodér. Změny rozlišení, FPS nebo barev mohou vyžadovat nový kodér i na podporované kartě.
+- Řízení kvality sleduje skutečný čas a velikost klíčových a navazujících snímků. Aktivita je odhad. U statické plochy dává přednost detailům, při náročném pohybu rychleji reaguje na překročení cíle. Vyšší QP znamená silnější kompresi. Jednotlivé snímky i krátké intervaly mohou cíl překročit.
+- **Nastavení → Výkon videa** platí pro celé zařízení. Automatické řízení dovolí 1–4 rozpracované snímky, nízká latence 1–2, vyvážený režim 2–3 a výkon 3–4. Při pomalém zpracování se fronta zkrátí. Prodlouží se až po sérii rychlých dokončení. Rozpracované snímky doběhnou.
+- Paměť ukazuje využití lokálního rozpočtu DXGI procesem BitWave. Při využití alespoň 90 % omezí BitWave frontu na jeden snímek a rychleji uvolňuje nevyužité prostředky. Při poklesu na 80 % nebo méně a krátkém ustálení se vrátí nastavený režim. Dostupnost údajů závisí na ovladači.
+- Kliknutím na statistiky videa otevřeš přehled přenosu. Porovnej mezery v časových značkách zdroje, převzetí snímků a dokončení videa. Při 60 FPS vychází běžný interval na 16,67 ms. Delší interval na statické ploše může znamenat, že se obraz nezměnil. Počítadla v podrobnostech GPU zahrnují i místní testy.
+- **Standardní test 4K při 60 FPS** spouštěj mimo hovor a sdílení. Pro SDR 8 bitů a HDR 10 bitů měří po dvousekundovém zahřátí vždy deset sekund syntetického pohybu. Prochází GPU převodem, kódováním a dekódováním AV1. Nezachycuje plochu, mikrofon ani provoz sítě. Neověřuje fyzický monitor. Zavření stránky nebo zahájení hovoru či sdílení test zastaví.
+
+### Cesta obrazu v aplikaci BitWave
 
 Pro sdílení potřebuješ Windows 11 24H2 (sestavení 26100) nebo novější. Používej stejnou verzi BitWave na všech zařízeních. Vysílající potřebuje ovladač s hardwarovým kódováním AV1 přes Direct3D 12 a příjemce hardwarové dekódování AV1 přes Direct3D 12. Požadovaná kombinace rozlišení, profilu a funkcí kodeku musí být podporovaná ovladačem. Aplikace se při chybě nepřepíná na jiný kodek ani softwarové dekódování. Složku media vždy kopíruj spolu s EXE.
 
@@ -748,7 +1077,7 @@ Pro sdílení potřebuješ Windows 11 24H2 (sestavení 26100) nebo novější. P
 2. Výpočetní shader Direct3D 12 zachová poměr stran, použije plošný filtr a převede lineární scRGB na NV12 pro osm bitů nebo P010 pro deset bitů. Pro HDR používá převod primárních barev do BT.2020, přenosovou funkci PQ a omezený rozsah 4:2:0. Náhledy vznikají také na GPU.
 3. Vlastní enkodér používá [D3D12 Video Encode pro AV1](https://microsoft.github.io/DirectX-Specs/d3d/D3D12_Video_Encoding_AV1.html). Získá možnosti ovladače, vytvoří enkodér a jeho paměť a předává textury NV12 nebo P010 do EncodeFrame. CPU čte komprimovaná data a metadata, ze kterých sestaví hlavičky AV1 a zprávy pro přenos mezi účastníky. Datový tok je cílová hodnota. Aplikace upravuje kvantizaci podle velikosti snímků na hranicích skupin snímků.
 4. Vlastní parser v [media/parser.h](media/parser.h) přečte hlavičky OBU podle [specifikace AV1](https://aomediacodec.github.io/av1-spec/av1-spec.pdf), rozměry, nastavení filtrů, kvantizaci, reference a hranice dlaždic. [Dekodér](media/decode.h) ověří podporu konkrétního rozlišení, připraví parametry DXVA a předá komprimované dlaždice do [Direct3D 12 Video Decode](https://learn.microsoft.com/en-us/windows/win32/medfound/direct3d-12-video-overview) přes DecodeFrame na frontě VIDEO_DECODE. Po dokončení zkontroluje stav operace. Obraz i referenční snímky zůstávají v paměti GPU.
-5. Po dokončení dekódování shader převede NV12 nebo P010 do RGBA pro egui. Pro HDR současně vytvoří lineární texturu RGBA16F. [Samostatné okno](media/hdr.h) předává tento obraz přes [DXGI ve formátu scRGB](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range) přímo z GPU. Po síti jde pouze komprimované video. Zvuk aplikace se přenáší samostatně jako stereo PCM 48 kHz, mikrofon jako mono PCM 16 kHz.
+5. Po dokončení dekódování shader převede NV12 nebo P010 do RGBA pro egui. Pro zobrazení HDR na vyžádání vytvoří lineární texturu RGBA16F. [Samostatné okno](media/hdr.h) předává tento obraz přes [DXGI ve formátu scRGB](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range) přímo z GPU. Po síti jde pouze komprimované video. Zvuk aplikace se přenáší samostatně jako stereo PCM 48 kHz, mikrofon jako mono PCM 16 kHz.
 
 Příjem podporuje proud BitWave s profilem AV1 Main, 8 nebo 10 bitů, 4:2:0, BT.709 nebo BT.2020/PQ v omezeném rozsahu, s klíčovými a navazujícími snímky s jednou referencí. Každý paket obsahuje jednu časovou jednotku s jedním OBU snímku. Klíčové snímky obsahují i hlavičku sekvence. Při výpadku číslování kodeku, chybě dekódování nebo přeplnění přijímací fronty vyšle příjemce požadavek na nový klíčový snímek. U rámců přicházejících různými cestami nejprve nechá alespoň 45 ms na srovnání pořadí. Požadavky se slučují s odstupem 250 ms a platí jen pro aktuální vysílání. Periodické klíčové snímky přibližně po sekundě zůstávají zálohou. Libovolné soubory AV1 a vícevrstvé proudy aplikace nepřehraje.
 
@@ -770,19 +1099,52 @@ Velikost pracovních bufferů se řídí rozlišením, barevnou hloubkou a objem
 
 Mezi texturami uvnitř GPU se data kopírují. Běžný přenos, zobrazení a náhledy nečtou celé nekomprimované snímky do operační paměti. Testy barev načtou jednotlivé kontrolní pixely. Metrika příjmu počítá dekódované snímky, frekvence vykreslení na displeji se může lišit.
 
-## Aktualizace bez vlastního serveru
+## BitWave Update Engine
 
-1. Vydavatel připraví nový podepsaný balíček `BitWave.bwupdate`. Kterýkoli člen přetáhne soubor do okna aplikace. Ověřený balíček se uloží jako `%LOCALAPPDATA%\OzvenaP2P\BitWave.bwupdate` a je dostupný ostatním. Pokud tam nový soubor chybí, BitWave zkusí dříve uložený `Ozvena.ozupdate`. Funguje i balíček vedle EXE, pokud není v mezipaměti jiný.
-2. Připojený člen zvolí **Nastavení → Aktualizace → Vyhledat aktualizaci u členů**. Aplikace porovná nabídky všech připojených členů a zkusí nejprve nejvyšší verzi. Po stažení ověří podpis ECDSA P-256 a shodu verze. Když přenos selže, zkusí další nabídku.
-3. Jen u novější verze se zobrazí **Nainstalovat a restartovat**. Potvrzením se ukončí spojení. Aktualizaci provede [Velopack](https://docs.velopack.io/getting-started/rust). Doporučuji předem dokončit hovor. K aktualizacím používej instalovanou verzi.
-4. P2P aktualizace podporují verze od 0.2.0. Starou kopii 0.1.0 musíš jednou nahradit pomocí instalátoru. P2P podpis balíčku je oddělený od podpisu Windows Authenticode. Instalátor nemá podpis [Microsoft Authenticode](https://learn.microsoft.com/en-us/windows-hardware/drivers/install/authenticode). Tento podpis umožňuje Windows ověřit vydavatele a zjistit, zda se podepsaný soubor změnil. U obou přípon ověřuje BitWave podpis stejným veřejným klíčem vydavatele.
+### Instalace a přechod na 0.89.0
+
+Spusť BitWave-win-Setup.exe. Volba **Pro můj účet** nabídne registrovanou cestu nebo výchozí složku %LOCALAPPDATA%\Programs\BitWave. **Přenosná kopie** přenáší jen program. Identita a historie zůstávají pod tvým účtem Windows. Instalátor hledá přenosnou verzi vedle sebe a ve výchozí přenosné složce. Další kopii vyber tlačítkem **Změnit…**. Každý režim si do zavření okna pamatuje svoji cestu. Průvodce převezme češtinu pro české a slovenské prostředí Windows, jinak angličtinu. Jazyk i motiv lze přepnout v záhlaví. Pohyb záře respektuje nastavení animací ve Windows. Na pozadí a při minimalizaci si záře nevyžaduje další snímky.
+
+Před instalací uvidíš jednoduché potvrzení připravenosti nebo důvod, proč nelze pokračovat. Volitelné funkce stav neblokují. **Podrobnosti → Technické informace** zobrazí stav podpisů vloženého balíčku, model výchozího adaptéru DirectX 12, maximální FPS hlášené ovladačem pro AV1 v obou směrech, stav HDR na hlavním monitoru, TPM a Windows Hello. Kontrola nepáruje zařízení. Údaj o FPS není měření výkonu při zátěži. Volitelný místní export JSON obsahuje verzi, výsledky kontrol a počty souborů. Vynechá model grafiky, uživatelská jména, cesty a identitu.
+
+**Aktualizace** ukáže cílovou verzi a změny. Pokud aplikace běží, požádej ji o ukončení a potvrď výzvu v klientu. Verzi před 0.85.0 ukonči ručně přes ikonu v oznamovací oblasti. Instalátor nevynucuje ukončení. Po aktualizaci se klient aktivuje při dalším spuštění a platí běžná kontrola startu s možností návratu.
+
+**Oprava** vyžaduje stejnou verzi a obsah vydání. Před zápisem porovná sedm souborů v adresáři verze, spouštěč a balíček pro opravu. Chybějící balíček u čerstvě rozbaleného ZIPu je očekávaný. Oprava ho doplní. Při chybě výměny souborů se obnovují dřívější soubory v opačném pořadí. Při neúplné obnově ponech složku se zálohou a zopakuj opravu. Tento postup řeší zachycené chyby zápisu, nezaručuje vrácení všech změn při náhlém přerušení napájení. Registrace ve Windows a volitelné zástupce se dokončují samostatně až po úspěšném zápisu souborů. Nevybrané možnosti při opravě neruší dřívější nastavení.
+
+**Přechod z 0.68.0** vyžaduje pro všechny nové funkce také nový spouštěč. Zavři BitWave včetně tray. V instalátoru vyber stávající složku a stejný typ instalace. Nový spouštěč aktivuje aktualizaci klienta při prvním spuštění. Přechod přes samotný soubor `.bwupdate` zachová spouštěč 0.68.0. Pro doplnění nového spouštěče pak spusť instalátor a vyber opravu. U přenosné verze můžeš také rozbalit celý ZIP do nové složky. Vždy spouštěj **BitWave.exe v hlavní složce**. Přenosné jsou soubory programu, identita a historie zůstávají pod příslušným účtem Windows.
+
+**Přechod z 0.67.0 a starších verzí** vyžaduje nový spouštěč. Zálohuj profil, vypni starý automatický start a ukonči aplikaci včetně tray. U přenosné verze použij nový ZIP v prázdné složce. U instalované verze nejprve odinstaluj starý program při zachování profilu a spusť nový instalátor. Samotný soubor `BitWave.bwupdate` pro BUE2 starý spouštěč nepřečte. Původ instalátoru nebo ZIPu ověř nezávisle, lokální sestavení nemá podpis Windows Authenticode.
+
+### Centrum aktualizací
+
+V **Nastavení → Aktualizace** zvol režim pro celý účet. Výchozí nastavení stáhne a ověří nabízené vydání a počká na potvrzení. Automatický režim naplánuje aktivaci na příští start. Režim upozornění přenáší jen údaje o nabídce a změny klíčů. Číslo nabízené verze je neověřené až do ověření obou podpisů. V ručním režimu si kontrolu spouštíš sám. Aktualizace klíčů zůstávají aktivní ve všech režimech.
+
+První kontrola proběhne po startu při dostupném spojení, další po šesti hodinách, při neúspěchu se pokus opakuje dříve. Nabídky se sbírají z přímých spojení v připojených místnostech. Stahuje se celý balíček od jednoho člena. Při chybě se zkouší další nabídka. Poskytování balíčku ostatním je výchozím nastavením vypnuté. Limity jsou v MiB/s na přenos. Při zapnutém pozastavení mají hovory a sdílení přednost. Dlouhé pozastavení nebo odpojení může vyžadovat nové stažení.
+
+1. Přetáhni `BitWave.bwupdate` do aplikace nebo v **Nastavení → Aktualizace** zvol **Vyhledat aktualizaci u členů**. Klient i spouštěč ověří oba podpisy, verzi, platformu, generaci profilu a otisk SHA-384 archivu. Instalátor ověřuje také vložený balíček.
+2. Změny klíčů schvalují alespoň dva ze tří držitelů kořenových klíčů. Podepsanou historii změn lze převzít od účastníků i samostatně přetažením `BitWave.bwkeys`. Po převzetí odvolání přestanou aktualizace podepsané starým klíčem procházet kontrolou, včetně dříve stažených balíčků. Odpojený počítač se o změně dozví až po doručení. Odvolání neodinstaluje již běžící kód.
+3. Po ukončení hovoru a sdílení zvol **Nainstalovat a restartovat**. Spouštěč ověří obsah a místo na disku, připraví složku ve `versions`, změní `current.json` a vyčká na potvrzení startu. Po neúspěšném startu může obnovit přesnou předchozí instalaci. Profil zůstává beze změny. Oprava vyžaduje vyšší číslo verze.
+4. Pod účtem Windows zůstává v `%LOCALAPPDATA%\BitWaveUpdate` záznam o nejvyšší přijaté a instalované verzi i o generaci klíčů. Je společný pro přenosnou i instalovanou kopii se stejným základem důvěry. Odmítnut je starší balíček i změna již ověřeného obsahu stejné verze. Úplné smazání nebo vrácení stavu účtu ze zálohy tato ochrana nepokrývá.
+5. Běžné aktualizace mění klienta. Samotný spouštěč se dodává s instalátorem a ZIPem. Podrobnosti najdeš v repozitáři v [návodu pro vydavatele](docs/BUE.md).
+
+### Oprava a návrat k funkční verzi
+
+V centru aktualizací můžeš odloženou instalaci zrušit. Opravu spustíš ze stejného místa nebo příkazem `BitWave.exe --repair` po ukončení klienta. Potřebuješ ověřenou kopii aktuálního balíčku `repair.bwupdate`, kterou vytvoří instalátor nebo běžná aktualizace novým spouštěčem. Po samotném rozbalení ZIPu nebo při chybějícím balíčku použij instalátor stejného vydání ve stejném režimu. Při opravě zůstanou cizí soubory ve složce verze i osobní profil zachované.
+
+Při aktualizaci se ověřuje generace profilu, čitelnost nastavení, přístupné úložiště, vytvoření lokálního síťového prostředí a načtení knihovny videa. Přihlášení přes Hello a připojení k internetu nejsou podmínkou potvrzení startu. Po třech po sobě jdoucích chybových ukončeních během prvních dvou minut spouštěč obnoví ověřenou zálohu. Pokud záloha chybí, zkusí nouzový start. Můžeš ho vyžádat i pomocí `BitWave.exe --safe-mode`. Při startu se vynechá automatické obnovení místností a napojení videa na grafické rozhraní. Ochrana profilu zůstává aktivní.
+
+Spouštěč a klient rozlišují protokol enginu 1 a starší instalace. Klient přes rozhraní předává požadavek na opravu, odložení či okamžitý restart. V této verzi běží pouze vestavěný engine. Distribuce samostatných verzí enginu vyžaduje další aktualizaci spouštěče. Formát BUE2 pro klienta nadále dovoluje jen sedm původních souborů.
 
 ## Sestavení pro vývojáře
 
-Potřebuješ Rust MSVC x64, Visual Studio Build Tools s C++ a Windows SDK 10.0.26100 nebo novější, PowerShell 7.2+, .NET SDK a vpk 1.2.161.
+Potřebuješ Rust MSVC x64, Visual Studio Build Tools s C++ a Windows SDK 10.0.26100 nebo novější, PowerShell 7.2+. Pouze pro přechod ze starších instalací potřebuješ i .NET SDK a vpk 1.2.161.
+
+Pro vydání s KLIPY ulož aplikační klíč platformy BitWave jako jeden řádek UTF-8 bez BOM do `%USERPROFILE%\.bitwave\klipy-app.key` mimo repozitář. Při sestavení lze zadat jinou absolutní cestu přes `BITWAVE_KLIPY_APP_KEY_FILE`. Klient zahrne hodnotu do spustitelného souboru, odkud ji lze získat. Použij pouze klíč určený k distribuci v klientovi. Změna vyžaduje nové sestavení a aktualizaci klientů. Bez konfigurace lze lokálně vyvíjet a testovat ostatní funkce. Před vytvořením balíčků ověří `tools/Publish.ps1` přítomnost klíče v klientovi offline pomocí `--verify-klipy`.
+
+V [KLIPY Partner Panelu](https://partner.klipy.com/) ponech vypnuté **Advertisements**. [Testovací limit 100 volání za hodinu](https://docs.klipy.com/getting-started) sdílí celá aplikace. Před veřejným vydáním požádej v panelu o produkční přístup. Funkčnost přístupu pro nový profil ověříš příkazem `cargo test --release --locked --bin bitwave klipy_live_catalog -- --ignored --nocapture`. Test kontaktuje KLIPY přímo a čerpá společný limit.
 
 ```powershell
-cargo build --release --locked
+cargo build --release --locked --bins
 ./media/Build-Media.ps1 -Destination target/release/media -TestParser
 cargo test --release --locked
 cargo test --release --locked hardware_ -- --ignored --nocapture
@@ -799,6 +1161,10 @@ Test `configured_tcp_no_udp_or_dht` spouští dvě instance bez UDP socketů a u
 
 Běžná sada testuje zápis a vyhledání kontaktu v izolované DHT s deseti uzly a přímou odpověď přes QUIC. Test `volunteer_dht_two_clients_no_direct_link` spouští dobrovolný uzel na místní smyčce, dvanáct izolovaných uzlů DHT a dva klienty bez přímého spojení. Test `relay_blocked_pair_failover_and_recovery` vynutí výpadek jedné přímé cesty mezi místními klienty a ověří přenos dat, změnu prostředníka a návrat na přímou cestu. `relay_requires_a_willing_common_member` ověřuje chování při vypnutí přeposílání. Test `restricted_nat_dht_to_quic` simuluje dvě brány s překladem portů a filtrováním příchozích paketů podle adresy i portu protistrany. Kontroluje odpověď STUN, nefunkční běžnou trasu, domluvu přes DHT a výměnu zprávy přes QUIC. Test `public_stun_only` ověří veřejnou službu STUN. Test `public_bootstrap_only` ověří přístup k veřejným uzlům bez zápisu místnosti. Test `saved_over_relay_only` kontroluje původní síť pro starší pozvánky.
 
+Příkaz `./tools/Video-Fixture.ps1 -DeviceLoss` spustí test výměny zařízení ve vlastním profilu. Dva místní klienti sdílejí jen testovací okno. Test za běhu vyvolá ztrátu zařízení DirectX 12 uvnitř procesu a po obnově čeká na nové snímky 4K HDR od stejného účastníka. Systémový ovladač ostatních programů zůstane spuštěný. Testy ztráty zařízení spouštěj jednotlivě v samostatných procesech.
+
+Samostatný příkaz `cargo test --release --locked hardware_av1_endurance_30min -- --ignored --nocapture` měří 15 minut SDR a 15 minut HDR. Pro export z testovací binárky nastav proměnnou `BITWAVE_TEST_REPORT` na úplnou cestu k souboru JSON v existující složce. V průběhu bude první dílčí výsledek nahrazen výsledkem obou režimů.
+
 Test hardware_av1_async_ring zaplní obě fronty čtyřmi snímky 4K HDR, ověří pořadí výstupu a ukončí přenos s nedokončenými úlohami. Test hardware_av1_large_keyframe_retry ověřuje opakované kódování šumu ve 4K. Test hardware_av1_repair_over_mesh úmyslně vynechá snímek mezi dvěma klienty a ověřuje obnovení obrazu.
 
 Testy přenosu videa včetně síťových testů potřebují kompatibilní grafiku a sestavený modul. Základní testy nesnímají plochu ani mikrofon. Integrační test živého okna ověřuje PID vlastního animovaného okna. S parametrem -Uhd po zahřátí měří 30 sekund 3840 × 2160 a následně přepne na 2560 × 1440. Bez parametru ověřuje i zvuk aplikace a náhledy v režimu 1080p.
@@ -807,22 +1173,14 @@ Příkaz `./tools/Video-Fixture.ps1 -Hdr -Strict60` používá v testovacím okn
 
 ## Nové vydání
 
-Zvyš verzi v Cargo.toml, aktualizuj Cargo.lock, sestav aplikaci a modul, pak spusť následující příkazy z kořene projektu. Zadej skutečnou cestu k soukromému klíči vydavatele. Nástroj čte klíč chráněný Windows DPAPI pod původním uživatelským účtem. Nikdy jej nepřidávej do zdrojového archivu ani nedávej hostům.
+Pro samostatnou edici MSIX použij [postup pro Microsoft Store a zkušební balíček](docs/MSIX.md). Následující postup platí pro vlastní instalátor a ZIP.
+
+Po sestavení klienta, spouštěče, nástroje vydavatele a knihovny videa postupuj podle [správy vydavatelských klíčů](docs/BUE.md). Vydání vyžaduje aktuální veřejný soubor `.bwkeys` a soukromý klíč vydavatele chráněný Windows DPAPI. Klíče pro podepisování nikdy nepřibaluj k aplikaci.
 
 ```powershell
-dotnet tool install vpk --version 1.2.161 --tool-path .tools --allow-roll-forward
-./tools/Publish.ps1 -PrivateKey C:\private\ozvena-publisher.dpapi -Target ./target -Releases ./Releases -Vpk ./.tools/vpk.exe
+./tools/Publish.ps1 -Target ./target -Releases ./Releases/0.89.0 -PrivateKey "$keys/publisher.dpapi" -KeyPolicy "$keys/1.bwkeys"
+cargo test --release --no-run --locked
+./tools/Verify-Release.ps1 -Release ./Releases/0.89.0 -TestBinary './target/release/deps/bitwave-<hash>.exe' -EngineTestBinary './target/release/deps/bitwave_engine-<hash>.exe' -Target ./target
 ```
 
-Ve složce Releases vznikne instalátor, aktualizační kanál Velopacku a podepsaný soubor `BitWave.bwupdate`. Skript vytvoří také kopii `BitWave.ozupdate` pro starší klienty. Interní identifikátor Velopacku `Ozvena` zůstává kvůli existujícím instalacím.
-
-Pro místní kontrolu vydání použij vlastní testovací program ze stejného sestavení. Příklad předpokládá vydání v samostatných složkách. Místo `<hash>` doplň hodnotu z cesty vypsané prvním příkazem.
-
-```powershell
-cargo test --release --locked --no-run
-./tools/Verify-Release.ps1 -Release ./Releases/0.65.0 -Previous ./Releases/0.64.0 -TestBinary './target/release/deps/bitwave-<hash>.exe'
-```
-
-Skript ověří podpis a přípravu aktualizace v dočasné instalaci, shodu balíčku Velopack s podepsanou aktualizací, obsah přenosného ZIPu i shodu hlavního programu a modulu médií s místním sestavením. Následuje zkouška přenosu aktualizace mezi místními klienty a ověření obnovy zálohy pod čistým profilem. Protokoly a pracovní kopie zůstanou v samostatné podsložce `target`. Skript nevyžaduje soukromý klíč vydavatele.
-
-Ve zdrojích je pouze ověřovací klíč src/publisher.bin. Skript Initialize-Publisher.ps1 slouží výhradně k založení nové identity před úplně prvním vydáním nové větve produktu. Změna klíče přeruší důvěru existujících instalací. Uschovej původní klíč i přístup k původnímu profilu Windows.
+Doplň adresář klíčů `$keys`, platnou generaci a skutečnou cestu k testovacímu programu klienta. Parametr `-Previous` lze použít od druhého vydání formátu BUE2. Volitelné přepínače `-LegacyBridge -LegacyPrivateKey <cesta> -Vpk ./.tools/vpk.exe` slouží pouze pro samostatný přechodový balíček Velopacku. Starý veřejný klíč `src/publisher.bin` patří tomuto přechodu.

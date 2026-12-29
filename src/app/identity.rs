@@ -87,6 +87,9 @@ pub(super) struct Panel {
     revoke: Option<Hash>,
 }
 impl Panel {
+    pub(super) fn updating(&self) -> bool {
+        self.change.is_some()
+    }
     pub fn reload(&mut self) {
         if cfg!(test) {
             return;
@@ -113,7 +116,7 @@ impl Panel {
         settings_ui::heading(ui, "Veřejný klíč");
         ui.label("Ve všech místnostech používáš stejný veřejný klíč. Ostatní tě podle něj poznají i pod jinou přezdívkou a při návštěvě bez ukládání.");
         let Some(key) = self.view.public else {
-            ui.colored_label(MINT,"Identita vznikne při prvním připojení. Dřívější identitu můžeš předtím obnovit na kartě Záloha.");
+            ui.colored_label(swatch().accent,"Identita vznikne při prvním připojení. Dřívější identitu můžeš předtím obnovit na kartě Záloha.");
             return;
         };
         ui.add_space(10.);
@@ -125,7 +128,10 @@ impl Panel {
             }
         });
         if let Some(fp) = self.view.hybrid {
-            ui.colored_label(MINT, "Ed25519 + ML-DSA-65 · společný bezpečnostní otisk");
+            ui.colored_label(
+                swatch().accent,
+                "Ed25519 + ML-DSA-65 · společný bezpečnostní otisk",
+            );
             ui.horizontal_wrapped(|ui| {
                 ui.monospace(fingerprint(&fp));
                 if ui.button("Kopírovat otisk").clicked() {
@@ -142,7 +148,7 @@ impl Panel {
         for item in &self.view.items {
             ui.push_id(item.room, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(TEXT, &item.title);
+                    ui.colored_label(swatch().text, &item.title);
                     ui.label(format!("Toto zařízení  ·  {}", short(&item.device)));
                     if let Some(old) = item.legacy {
                         ui.label(format!("Starší podpisy  ·  {}", short(&old)))
@@ -210,14 +216,14 @@ impl Panel {
         }
     }
     fn proofs(&mut self, ui: &mut Ui) {
-        ui.label("Tady můžeš ověřit dříve přijaté důkazy o propojení dvou klíčů z WaveRoom.");
+        ui.label("Ověř propojení dvou klíčů pomocí dříve přijatého důkazu.");
         if ui
             .add(
                 TextEdit::multiline(&mut self.proof)
                     .desired_rows(3)
                     .desired_width(f32::INFINITY)
                     .char_limit(500)
-                    .hint_text("Sem vlož důkaz wrl1-…"),
+                    .hint_text("Vlož důkaz o propojení identit…"),
             )
             .changed()
         {
@@ -246,7 +252,7 @@ impl Panel {
         });
         if let Some(keys) = self.verified {
             ui.colored_label(
-                MINT,
+                swatch().accent,
                 "Oba klíče podepsaly stejný důkaz. Porovnej je s klíči kontaktů.",
             );
             for key in keys {
@@ -321,7 +327,11 @@ impl BitWave {
                 if ui
                     .selectable_label(
                         s.page == i,
-                        RichText::new(*label).color(if s.page == i { MINT } else { TEXT }),
+                        RichText::new(*label).color(if s.page == i {
+                            swatch().accent
+                        } else {
+                            swatch().text
+                        }),
                     )
                     .clicked()
                 {
@@ -350,7 +360,7 @@ impl BitWave {
             } else if s.page == 3 {
                 ui.label(
                     RichText::new("Podepsaná historie místnosti")
-                        .color(TEXT)
+                        .color(swatch().text)
                         .size(17.),
                 );
                 ui.label(format!("Události   {}         Konce větví   {}         Čekající   {}         Konflikty   {}",l.events,l.heads,l.missing,l.conflicts));
@@ -385,7 +395,7 @@ impl BitWave {
                 }
                 if l.remaining > 0 {
                     ui.colored_label(
-                        MINT,
+                        swatch().accent,
                         format!(
                             "Ověřuji historii. Zbývá přenést přibližně {} událostí.",
                             l.remaining
@@ -435,9 +445,9 @@ impl BitWave {
                             .any(|((room, _), n)| room == &l.room && n == name);
                     ui.push_id(device, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(TEXT, name);
+                            ui.colored_label(swatch().text, name);
                             ui.colored_label(
-                                if changed { ROSE } else { MINT },
+                                if changed { ROSE } else { swatch().accent },
                                 if changed {
                                     "Klíč se změnil"
                                 } else if previous {
@@ -485,7 +495,7 @@ impl BitWave {
                     });
                 }
                 ui.separator();
-                ui.colored_label(TEXT, "Moje zařízení v této místnosti");
+                ui.colored_label(swatch().text, "Moje zařízení v této místnosti");
                 ui.label(format!("Aktuální zařízení   {}", short(&l.device)));
                 for (key, revoked) in &l.devices {
                     if *key == l.device {
@@ -510,7 +520,7 @@ impl BitWave {
             }
         });
         if !s.message.is_empty() {
-            ui.colored_label(MINT, &s.message);
+            ui.colored_label(swatch().accent, &s.message);
         }
         if !s.error.is_empty() {
             ui.colored_label(ROSE, &s.error);

@@ -2,13 +2,13 @@
 # Local post-build check. Use the test executable built from this checkout.
 param(
     [Parameter(Mandatory)][string]$Release,
-    [Parameter(Mandatory)][string]$Previous,
+    [string]$Previous,
+    [string]$EngineTestBinary,
     [Parameter(Mandatory)][string]$TestBinary,
     [string]$Target = "$PSScriptRoot/../target"
 )
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $Release).Path
-$old = (Resolve-Path -LiteralPath $Previous).Path
 $tests = (Resolve-Path -LiteralPath $TestBinary).Path
 $build = (Resolve-Path -LiteralPath $Target).Path
 $version = (Select-String '^version = "([^"]+)"' "$PSScriptRoot/../Cargo.toml").Matches[0].Groups[1].Value
@@ -38,76 +38,88 @@ function Get-BitWaveEntryHash($Entry) {
     finally { $stream.Dispose() }
 }
 
-# The updater has already checked the signature and metadata before this comparison.
-function Assert-BitWavePortable([string]$Update) {
-    $package = "$root/Ozvena-$version-full.nupkg"
-    $stream = [IO.File]::OpenRead($Update)
-    try {
-        $stream.Position = 64
-        $length = [byte[]]::new(4)
-        if ($stream.Read($length, 0, 4) -ne 4) { throw 'Chybí délka hlavičky.' }
-        $stream.Position = 68 + [BitConverter]::ToUInt32($length, 0)
-        if ((Get-FileHash -InputStream $stream).Hash -ne (Get-FileHash -LiteralPath $package).Hash) {
-            throw 'Balíček Velopack neodpovídá podepsané aktualizaci.'
-        }
-    } finally { $stream.Dispose() }
-
-    $signed = [IO.Compression.ZipFile]::OpenRead($package)
-    try {
-        $portable = [IO.Compression.ZipFile]::OpenRead("$root/BitWave-Windows-x64.zip")
-        try {
-            $files = @{}
-            foreach ($entry in $signed.Entries) {
-                if (!$entry.FullName.StartsWith('lib/app/')) { continue }
-                $file = $entry.FullName.Substring(8)
-                $path = switch -CaseSensitive ($file) {
-                    'Squirrel.exe' { 'Update.exe' }
-                    'BitWave_ExecutionStub.exe' { 'BitWave.exe' }
-                    default { "current/$file" }
-                }
-                $files.Add($path, (Get-BitWaveEntryHash $entry))
-            }
-            foreach ($file in 'BitWave.exe','Update.exe','current/BitWave.exe','current/media/ozmedia.dll') {
-                if (!$files.ContainsKey($file)) { throw "Chybí $file" }
-            }
-            foreach ($file in 'BitWave.exe','media/ozmedia.dll') {
-                if ((Get-FileHash -LiteralPath "$build/release/$file").Hash -ne $files["current/$file"]) {
-                    throw "Místní sestavení neodpovídá vydání $file"
-                }
-            }
-            $marker = $false
-            foreach ($entry in $portable.Entries) {
-                $path = $entry.FullName
-                if ($path -ceq '.portable' -and !$marker -and $entry.Length -eq 0) {
-                    $marker = $true
-                    continue
-                }
-                if (!$files.ContainsKey($path) -or $files[$path] -ne (Get-BitWaveEntryHash $entry)) {
-                    throw "Obsah přenosné verze nesouhlasí s vydáním $path"
-                }
-                $files.Remove($path)
-            }
-            if (!$marker -or $files.Count) { throw 'Neúplná přenosná verze.' }
-        } finally { $portable.Dispose() }
-    } finally { $signed.Dispose() }
-}
-
-$names = 'OZ_TEST_PREVIOUS','OZ_TEST_RELEASE','OZ_TEST_PORTABLE','OZ_TEST_CACHE','BITWAVE_VERIFY_EXE'
-$before = @{}
-foreach ($key in $names) { $before[$key] = [Environment]::GetEnvironmentVariable($key) }
+$names='OZ_TEST_RELEASE','OZ_TEST_PREVIOUS','OZ_TEST_CACHE','BITWAVE_VERIFY_EXE','LOCALAPPDATA'
+$before=@{}
+foreach($key in $names){$before[$key]=[Environment]::GetEnvironmentVariable($key)}
 try {
-    $env:OZ_TEST_PREVIOUS = "$old/BitWave.bwupdate"
-    $env:OZ_TEST_RELEASE = "$root/BitWave.bwupdate"
-    $env:OZ_TEST_PORTABLE = "$work/previous"
-    $env:OZ_TEST_CACHE = "$work/received.bwupdate"
-    Expand-Archive -LiteralPath "$old/BitWave-Windows-x64.zip" -DestinationPath $env:OZ_TEST_PORTABLE
+    $env:LOCALAPPDATA=(New-Item -ItemType Directory -Path "$work/profile").FullName
+    $env:OZ_TEST_RELEASE="$root/BitWave.bwupdate"
+    $env:OZ_TEST_PREVIOUS=if($Previous){(Resolve-Path "$Previous/BitWave.bwupdate").Path}else{$null}
+    $env:OZ_TEST_CACHE="$work/received.bwupdate"
     Invoke-BitWaveReleaseTests 'signature' @('updates::tests::check_signed_release')
-    if ((Get-FileHash -LiteralPath $env:OZ_TEST_RELEASE).Hash -ne (Get-FileHash -LiteralPath "$root/BitWave.ozupdate").Hash) {
-        throw 'Kopie pro starší klienty se liší.'
+# Verify the actual installer, including its launcher and the exact signed package.
+$setup=[IO.File]::ReadAllBytes("$root/BitWave-win-Setup.exe")
+$launcherLength=(Get-Item -LiteralPath "$build/release/bitwave-engine.exe").Length
+$packageLength=(Get-Item -LiteralPath "$root/BitWave.bwupdate").Length
+if ($setup.Length -ne $launcherLength + $packageLength + 48 -or
+    [Text.Encoding]::ASCII.GetString($setup,$setup.Length-8,8) -cne 'BUESET02' -or
+    [BitConverter]::ToInt64($setup,$setup.Length-48) -ne $packageLength) {throw 'Invalid installer footer'}
+$hasher=[Security.Cryptography.SHA256]::Create()
+try {
+    $stub=[Convert]::ToHexString($hasher.ComputeHash($setup,0,$launcherLength))
+    $embedded=[Convert]::ToHexString($hasher.ComputeHash($setup,$launcherLength,$packageLength))
+    $footer=[Convert]::ToHexString($setup,$setup.Length-40,32)
+    if ($stub -cne (Get-FileHash "$build/release/bitwave-engine.exe").Hash -or
+        $embedded -cne $footer -or $embedded -cne (Get-FileHash "$root/BitWave.bwupdate").Hash) {
+        throw 'Installer differs from verified release'
     }
-    Assert-BitWavePortable $env:OZ_TEST_RELEASE
+} finally { $hasher.Dispose() }
+$portable=[IO.Compression.ZipFile]::OpenRead("$root/BitWave-Windows-x64.zip")
+try {
+    $files=@('BitWave.exe','README.md','media/BitWave.Media.dll','media/CPAL-LICENSE.txt',
+        'media/NOTICE.md','media/SpeexDSP-LICENSE.txt','media/nnnoiseless-COPYING.txt')
+    $expected=@('BitWave.exe','current.json','BitWave.bwkeys') + @($files | ForEach-Object { "versions/$version/$_" })
+    if (Compare-Object -CaseSensitive $expected @($portable.Entries.FullName)) {throw 'Unexpected portable files'}
+    if ((Get-BitWaveEntryHash $portable.GetEntry('BitWave.bwkeys')) -cne (Get-FileHash "$root/BitWave.bwkeys").Hash) {
+        throw 'Key document mismatch'
+    }
+    $manifest=[IO.StreamReader]::new($portable.GetEntry('current.json').Open())
+    try { $state=$manifest.ReadToEnd() | ConvertFrom-Json } finally { $manifest.Dispose() }
+    if ($state.current.version -cne $version -or $state.highest -cne $version -or $state.trial -or $state.previous -or
+        $state.current.app -ne (Get-FileHash "$build/release/bitwave.exe").Hash -or
+        $state.current.media -ne (Get-FileHash "$build/release/media/BitWave.Media.dll").Hash) {throw 'Invalid initial installation state'}
+    $launcher=$portable.GetEntry("BitWave.exe")
+    if (!$launcher -or (Get-BitWaveEntryHash $launcher) -ne (Get-FileHash "$build/release/bitwave-engine.exe").Hash){throw 'Launcher mismatch'}
+    $file=[IO.File]::OpenRead("$root/BitWave.bwupdate")
+    try{
+        $reader=[IO.BinaryReader]::new($file)
+        if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes(8)) -cne "BUE2HYB`0") {throw 'Expected BUE2 magic'}
+        $size=$reader.ReadUInt32()
+        if ($size -gt 2MB) {throw 'Expected BUE header'}
+        $meta=[Text.Encoding]::UTF8.GetString($reader.ReadBytes($size)) | ConvertFrom-Json
+        if ($meta.version -ne $version -or $meta.format -ne 'BitWave/2'){throw 'Unexpected BUE version'}
+        $doc=Get-Content -Raw -LiteralPath "$root/BitWave.bwkeys" | ConvertFrom-Json
+        if (($doc | ConvertTo-Json -Compress -Depth 20) -cne ($meta.chain | ConvertTo-Json -Compress -Depth 20)) {
+            throw 'Key document differs from signed chain'
+        }
+        $file.Position+=64+3309
+        $data=[IO.MemoryStream]::new()
+        $file.CopyTo($data)
+        $data.Position=0
+        $zip=[IO.Compression.ZipArchive]::new($data,[IO.Compression.ZipArchiveMode]::Read)
+        try{
+            if(Compare-Object -CaseSensitive $files @($zip.Entries.FullName)){throw 'Unexpected update files'}
+            foreach ($entry in $zip.Entries) {
+                $name=$entry.FullName
+                $match=$portable.GetEntry("versions/$version/$name")
+                if(!$match -or (Get-BitWaveEntryHash $match) -ne (Get-BitWaveEntryHash $entry)){throw "Mismatched file $name"}
+            }
+            foreach ($path in 'BitWave.exe','media/BitWave.Media.dll'){
+                if ((Get-BitWaveEntryHash $zip.GetEntry($path)) -ne (Get-FileHash "$build/release/$path").Hash){throw "Build mismatch $path"}
+            }
+        }finally{$zip.Dispose();$data.Dispose()}
+    }finally{$file.Dispose()}
+}finally{$portable.Dispose()}
+    if ($EngineTestBinary) {
+        $clientTests=$tests
+        try {
+            $tests=(Resolve-Path -LiteralPath $EngineTestBinary).Path
+            Invoke-BitWaveReleaseTests 'transition' @('tests::setup_release_transition_and_repair')
+        } finally { $tests=$clientTests }
+    }
     Invoke-BitWaveReleaseTests 'transfer' @('network_tests::transfer_signed_update')
-    $env:BITWAVE_VERIFY_EXE = "$build/release/bitwave.exe"
+    [IO.Compression.ZipFile]::ExtractToDirectory("$root/BitWave-Windows-x64.zip","$work/portable")
+    $env:BITWAVE_VERIFY_EXE="$work/portable/BitWave.exe"
     Invoke-BitWaveReleaseTests 'restore' @('net::archive::backup::tests::verify_release_restore')
     Write-Host "Ověření vydání BitWave $version dokončeno."
 } finally {

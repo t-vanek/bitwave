@@ -22,7 +22,9 @@ struct HdrWindow : DeviceUser {
     HWND window = nullptr, child = nullptr;
     ComPtr<IDXGIFactory2> factory;
     ComPtr<IDXGISwapChain3> swap;
-    struct Buffers {
+    // Pending presentation can outlive its HWND. Keep device rebinding
+    // suspended until the last copy on that queue has retired as well.
+    struct Buffers : DeviceUser {
         Graphics copy;
         Tex inputs[Depth], targets[Depth];
         Point pending() const { return copy.pending(); }
@@ -63,7 +65,7 @@ struct HdrWindow : DeviceUser {
         wc.hInstance = instance;
         wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
         wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-        wc.lpszClassName = L"OzvenaHDR17";
+        wc.lpszClassName = L"BitWaveHDR17";
         VALID(RegisterClassW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS);
         window = CreateWindowExW(0, wc.lpszClassName, L"BitWave \u00b7 HDR", WS_POPUP | WS_CLIPCHILDREN,
                                  r.left, r.top, mw, mh, nullptr, nullptr, instance, nullptr);
@@ -101,6 +103,8 @@ struct HdrWindow : DeviceUser {
     }
     UINT64 lastPresented = 0;
     int present(ID3D12Resource *image, UINT64 serial) {
+        if (media71::lost.load())
+            return -2;
 #ifndef PROBE
         if (!IsWindowVisible(window))
             return 0;

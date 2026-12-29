@@ -28,6 +28,12 @@ impl Direct {
             sent: since,
         }
     }
+    pub(in crate::app) fn incoming(&self) -> bool {
+        self.phase == Phase::Incoming
+    }
+    pub(in crate::app) fn started(&self) -> Instant {
+        self.since
+    }
     fn expired(&self) -> bool {
         if self.phase == Phase::Active {
             self.last.elapsed() > Duration::from_secs(20)
@@ -61,7 +67,7 @@ impl Social {
 }
 
 impl BitWave {
-    fn line_busy(&self) -> bool {
+    pub(super) fn line_busy(&self) -> bool {
         self.call.is_some()
             || self.remote_media()
             || self.sharing.is_some()
@@ -85,7 +91,7 @@ impl BitWave {
             self.social.error = "Kamarád není dostupný.".into();
         }
     }
-    pub(super) fn answer_direct(&mut self) {
+    pub(in crate::app) fn answer_direct(&mut self) {
         let Some(call) = self.social.call.as_ref() else {
             return;
         };
@@ -128,7 +134,7 @@ impl BitWave {
             }
         }
     }
-    pub(super) fn finish_direct(&mut self, tell: bool) {
+    pub(in crate::app) fn finish_direct(&mut self, tell: bool) {
         let Some(call) = self.social.call.take() else {
             return;
         };

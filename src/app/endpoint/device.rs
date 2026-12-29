@@ -167,7 +167,7 @@ impl Device {
             _ if self.status == Status::Migrating => "Dokončit šifrování",
             _ => "Odemknout BitWave",
         };
-        ui.heading(RichText::new(title).color(TEXT).size(23.));
+        ui.heading(RichText::new(title).color(swatch().text).size(23.));
         ui.add_space(8.);
         if let Some(job) = &self.job {
             let n = job.progress.count.load(Ordering::Relaxed);
@@ -202,7 +202,7 @@ impl Device {
                                 RichText::new(line.as_str())
                                     .monospace()
                                     .size(16.)
-                                    .color(MINT),
+                                    .color(swatch().accent),
                             )
                             .selectable(false),
                         );
@@ -255,9 +255,9 @@ impl Device {
         if ui
             .add_sized(
                 [ui.available_width(), 40.],
-                Button::new(RichText::new(label).strong().color(INK))
-                    .fill(MINT)
-                    .corner_radius(10),
+                Button::new(RichText::new(label).strong().color(swatch().ink))
+                    .fill(swatch().accent)
+                    .corner_radius(radius(10)),
             )
             .clicked()
             || enter
@@ -371,7 +371,7 @@ impl BitWave {
             if e.device.bound() {
                 ui.label(
                     RichText::new("Aktivní   ·   TPM 2.0 a Windows Hello")
-                        .color(MINT)
+                        .color(swatch().accent)
                         .strong(),
                 );
                 settings_ui::hint(
@@ -379,7 +379,7 @@ impl BitWave {
                     "Při každém zamčení se uzavře i úložiště. Pro výměnu TPM potřebuješ obnovovací kód a původní profil Windows. Místní heslo k odemčení dat nestačí.",
                 );
             } else if status == Status::Requested {
-                ui.label(RichText::new("Čeká na další spuštění").color(MINT));
+                ui.label(RichText::new("Čeká na další spuštění").color(swatch().accent));
                 settings_ui::hint(
                     ui,
                     "Ukonči BitWave přes nabídku u hodin a znovu ho otevři. Po ověření dostaneš obnovovací kód. Data dosud chrání původní ochrana účtu Windows.",
@@ -388,10 +388,10 @@ impl BitWave {
                     toggle = Some(false);
                 }
             } else {
-                ui.label(RichText::new("Ochrana účtem Windows   ·   DPAPI").color(SUB));
+                ui.label(RichText::new("Ochrana účtem Windows   ·   DPAPI").color(swatch().sub));
                 match &e.device.tpm {
                     Some(Ok(())) => {
-                        ui.colored_label(MINT, "TPM 2.0 je dostupné.");
+                        ui.colored_label(swatch().accent, "TPM 2.0 je dostupné.");
                     }
                     Some(Err(message)) => {
                         ui.colored_label(ROSE, message);

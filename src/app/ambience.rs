@@ -37,7 +37,15 @@ impl BitWave {
         if self.effects.preview && (self.effects.global || !self.in_room()) {
             default
         } else {
-            self.effects.choice.resolve(default)
+            let mut choice = self.effects.choice.resolve(default);
+            if self.effects.choice.mode == Mode::Inherit
+                && choice.mode == Mode::Custom
+                && !self.local.quiet_pack
+                && let Some(track) = self.shared_style().and_then(|s| s.ambience)
+            {
+                choice.track = Soundscape::ALL[track as usize];
+            }
+            choice
         }
     }
     pub(super) fn ambient_options(&mut self, ui: &mut Ui) -> bool {
@@ -90,7 +98,7 @@ impl BitWave {
                     };
                     let (r, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
-                    fit_text(ui.painter(), r, name, 13., SUB);
+                    fit_text(ui.painter(), r, name, 13., swatch().sub);
                 });
             } else {
                 let mut enabled = choice.mode == Mode::Custom;
@@ -140,7 +148,11 @@ impl BitWave {
                 if auto {
                     let audible = self.drift_audible();
                     ui.colored_label(
-                        if audible { MINT } else { SUB },
+                        if audible {
+                            swatch().accent
+                        } else {
+                            swatch().sub
+                        },
                         if audible { "Hraje" } else { "Ztišeno" },
                     );
                 } else if ui
@@ -228,26 +240,26 @@ pub(super) fn tiles(ui: &mut Ui, selected: &mut Soundscape, quiet: bool) -> bool
                     r,
                     10,
                     if active {
-                        SELECTED
+                        swatch().selected
                     } else if response.hovered() {
-                        ACTION
+                        swatch().action
                     } else {
-                        INPUT
+                        swatch().input
                     },
                     if active {
-                        MINT
+                        swatch().accent
                     } else if response.has_focus() || response.hovered() {
                         IRIS
                     } else {
-                        BORDER
+                        swatch().border
                     },
                 );
                 let sky = r.shrink(3.).with_max_y(r.top() + 43.);
                 landscape(p, sky, track);
                 if active {
                     let at = pos2(sky.right() - 14., sky.top() + 13.);
-                    p.circle_filled(at, 10., MINT);
-                    icon(p, at, Icon::Check, INK);
+                    p.circle_filled(at, 10., swatch().accent);
+                    icon(p, at, Icon::Check, swatch().ink);
                 }
                 text(
                     p,
@@ -255,14 +267,18 @@ pub(super) fn tiles(ui: &mut Ui, selected: &mut Soundscape, quiet: bool) -> bool
                     r.top() + 57.,
                     name,
                     14.5,
-                    if active { MINT } else { TEXT },
+                    if active {
+                        swatch().accent
+                    } else {
+                        swatch().text
+                    },
                 );
                 fit_text(
                     p,
                     rect(r.left() + 10., r.top() + 65., r.width() - 16., 19.),
                     subtitle,
                     12.,
-                    SUB,
+                    swatch().sub,
                 );
                 response
                     .widget_info(|| WidgetInfo::selected(WidgetType::Button, true, active, name));
@@ -281,7 +297,7 @@ fn landscape(p: &Painter, r: Rect, track: Soundscape) {
     let p = p.with_clip_rect(p.clip_rect().intersect(r));
     let rgb = Color32::from_rgb;
     let (sky, light) = match track {
-        Drift => (rgb(41, 36, 82), MINT),
+        Drift => (rgb(41, 36, 82), swatch().accent),
         Rainfall => (rgb(44, 63, 97), rgb(165, 211, 255)),
         Tide => (rgb(38, 109, 138), rgb(255, 230, 174)),
         Ember => (rgb(80, 34, 52), rgb(255, 156, 76)),
@@ -318,7 +334,7 @@ fn landscape(p: &Painter, r: Rect, track: Soundscape) {
                     0.28,
                     10.,
                     k * 2.7,
-                    MINT.lerp_to_gamma(IRIS, k).gamma_multiply(0.82),
+                    swatch().accent.lerp_to_gamma(IRIS, k).gamma_multiply(0.82),
                 );
             }
         }
@@ -330,7 +346,7 @@ fn landscape(p: &Painter, r: Rect, track: Soundscape) {
                 p.rect_filled(
                     Rect::from_min_max(at(x, y), at(x + 0.07, 1.)),
                     0,
-                    sky.gamma_multiply(0.35).lerp_to_gamma(INPUT, 0.7),
+                    sky.gamma_multiply(0.35).lerp_to_gamma(swatch().input, 0.7),
                 );
                 line(
                     x + 0.025,
@@ -357,7 +373,7 @@ fn landscape(p: &Painter, r: Rect, track: Soundscape) {
                     0.05,
                     13.,
                     i as f32 * 0.7,
-                    MINT.gamma_multiply(0.65),
+                    swatch().accent.gamma_multiply(0.65),
                 );
             }
         }
@@ -382,12 +398,12 @@ fn landscape(p: &Painter, r: Rect, track: Soundscape) {
                 p.circle_filled(
                     at((i * 17 % 25) as f32 / 25., (i * i % 23) as f32 / 23.),
                     0.7,
-                    TEXT,
+                    swatch().text,
                 );
             }
             p.circle_filled(at(0.46, 0.51), 14., IRIS);
             p.circle_filled(at(0.43, 0.46), 12., rgb(91, 74, 164));
-            line(0.22, 0.74, 0.7, 0.29, TEXT);
+            line(0.22, 0.74, 0.7, 0.29, swatch().text);
         }
         Brook => {
             for i in 0..6 {

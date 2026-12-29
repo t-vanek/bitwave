@@ -193,13 +193,28 @@ pub(crate) struct Response {
     pub size: usize,
 }
 impl Response {
-    pub fn encode(self) -> Result<Frame> {
+    #[cfg(test)]
+    pub(crate) fn encode(self) -> Result<Frame> {
+        Ok(self.encode_report()?.0)
+    }
+    pub(crate) fn encode_report(self) -> Result<(Frame, Vec<crate::net::receipts::Revision>)> {
+        let mut sent = Vec::new();
         let mut rows = vec![];
         for (entry, id) in self.entries.into_iter().zip(&self.ids) {
-            let row = entry.and_then(|e| e.requested(self.room, *id).ok());
+            let row = entry.and_then(|e| {
+                let raw = e.requested(self.room, *id).ok()?;
+                if e.mine && !e.deleted {
+                    sent.push(crate::net::receipts::Revision {
+                        stamp: e.stamp,
+                        id: e.id,
+                        payload: e.meta.payload,
+                    });
+                }
+                Some(raw)
+            });
             rows.push(row);
         }
-        seal(&self.key, self.room, &self.ids, &rows)
+        Ok((seal(&self.key, self.room, &self.ids, &rows)?, sent))
     }
 }
 impl Entry {

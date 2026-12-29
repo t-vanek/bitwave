@@ -1,19 +1,7 @@
 use super::*;
 use crypto::{COMMIT, DEVICE, RESCUE, combine, open_key};
 
-const FORMAT: &[u8] = b"BitWave/vault/1\0";
-
-#[derive(Serialize, Deserialize)]
-pub(super) struct Header {
-    id: [u8; 16],
-    tpm: Vec<u8>,
-    hello: Vec<u8>,
-    device: Vec<u8>,
-    recovery: Vec<u8>,
-    pub(super) pending: bool,
-    auth: Vec<u8>,
-}
-
+use super::envelope::FORMAT;
 impl Header {
     pub(super) fn load(dir: &Path) -> Result<Self> {
         let file = dir.join(HEADER);
@@ -21,21 +9,7 @@ impl Header {
             file.metadata()?.len() <= 8192,
             "Neplatná velikost hlavičky úložiště."
         );
-        let bytes = dpapi(&fs::read(file)?, false)?;
-        let bytes = bytes
-            .strip_prefix(FORMAT)
-            .context("Neznámá verze ochrany dat.")?;
-        let (h, rest) = postcard::take_from_bytes::<Self>(bytes)?;
-        ensure!(
-            rest.is_empty()
-                && h.tpm.len() == 256
-                && h.hello.len() == 256
-                && h.device.len() == 32 + OVERHEAD
-                && h.recovery.len() == 32 + OVERHEAD
-                && h.auth.len() == OVERHEAD,
-            "Poškozené nastavení šifrování."
-        );
-        Ok(h)
+        envelope::decode(&dpapi(&fs::read(file)?, false)?)
     }
     fn auth_data(&self) -> Result<Vec<u8>> {
         Ok(postcard::to_allocvec(&(

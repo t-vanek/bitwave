@@ -221,8 +221,10 @@ impl Drop for Mic {
     }
 }
 pub struct Call {
+    started: Instant,
     speaker: Speaker,
     input: Option<Mic>,
+    interrupted_mic: bool,
     controls: Arc<Controls>,
     mixer: Mixer,
 }
@@ -236,8 +238,10 @@ impl Call {
         }
         let speaker = Speaker::open(port, Feed::Room(mixer.clone()), controls.clone())?;
         Ok(Self {
+            started: Instant::now(),
             speaker,
             input: None,
+            interrupted_mic: false,
             controls,
             mixer,
         })
@@ -256,7 +260,23 @@ impl Call {
     pub fn mic(&self) -> bool {
         self.input.is_some()
     }
+    // The timer belongs to the audio session, even when the room is parked,
+    // the output device changes or the network connection is being restored.
+    pub(crate) fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+    // Closing the native window gates all media. Its worker may already
+    // have exited or may still be waiting for the next input block. Dropping
+    // Mic joins it before a replacement can touch the same recording device.
+    // The intent lives only on this call, never on a room or global shortcut.
+    pub(crate) fn suspend_microphone(&mut self) {
+        self.interrupted_mic = self.input.take().is_some();
+    }
+    pub(crate) fn take_interrupted_mic(&mut self) -> bool {
+        std::mem::take(&mut self.interrupted_mic)
+    }
     pub fn mute(&mut self) {
+        self.interrupted_mic = false;
         self.input = None;
     }
     pub fn enable(&mut self, tx: Sender<Input>, port: &Port, hold: Option<u32>) -> Result<()> {
@@ -566,7 +586,7 @@ where
     )?;
     reference.reset();
     let worker = std::thread::Builder::new()
-        .name("ozvena-mic".into())
+        .name("bitwave-mic".into())
         .spawn(move || {
             let mut health = health::Detector::default();
             let local_test = matches!(dest, Destination::Local { .. });

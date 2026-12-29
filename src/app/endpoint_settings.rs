@@ -114,9 +114,9 @@ impl BitWave {
             ui.horizontal_wrapped(|ui| {
                 settings_ui::heading(ui, "Zámek aplikace");
                 let (state, color) = if saved.enabled {
-                    (saved.profile.title(), MINT)
+                    (saved.profile.title(), swatch().accent)
                 } else {
-                    ("Vypnutý", SUB)
+                    ("Vypnutý", swatch().sub)
                 };
                 ui.label(RichText::new(state).color(color).strong());
                 if saved.enabled {
@@ -146,14 +146,25 @@ impl BitWave {
                         let selected = draft.pending.profile == profile;
                         let button =
                             Button::new(RichText::new(profile.title()).color(if selected {
-                                MINT
+                                swatch().accent
                             } else {
-                                TEXT
+                                swatch().text
                             }))
                             .selected(selected)
-                            .fill(if selected { SELECTED } else { INPUT })
-                            .stroke(Stroke::new(1.0_f32, if selected { MINT } else { BORDER }))
-                            .corner_radius(8);
+                            .fill(if selected {
+                                swatch().selected
+                            } else {
+                                swatch().input
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if selected {
+                                    swatch().accent
+                                } else {
+                                    swatch().border
+                                },
+                            ))
+                            .corner_radius(radius(8));
                         if ui.add_sized([width, 35.], button).clicked() && !selected {
                             draft.select(profile);
                         }
@@ -168,7 +179,11 @@ impl BitWave {
                     settings_ui::switch(ui, &mut policy.hello, "Používat Windows Hello");
                 } else {
                     if policy.profile == Profile::Enhanced {
-                        ui.label(RichText::new("Doporučený profil").color(MINT).size(13.));
+                        ui.label(
+                            RichText::new("Doporučený profil")
+                                .color(swatch().accent)
+                                .size(13.),
+                        );
                     } else {
                         settings_ui::hint(
                             ui,
@@ -186,9 +201,9 @@ impl BitWave {
                 });
                 if policy.hello {
                     let (status, color) = match hello {
-                        Some(true) => ("Windows Hello je dostupné.", MINT),
+                        Some(true) => ("Windows Hello je dostupné.", swatch().accent),
                         Some(false) => ("Windows Hello není dostupné.", ROSE),
-                        None => ("Ověřuji dostupnost Windows Hello…", SUB),
+                        None => ("Ověřuji dostupnost Windows Hello…", swatch().sub),
                     };
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(status).color(color));
@@ -332,14 +347,14 @@ impl BitWave {
         let mut apply = false;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let (label, fill) = match (changed, draft.saved.enabled, draft.pending.enabled) {
-                (false, _, _) => ("Hotovo", MINT),
-                (true, false, true) => ("Zapnout zámek…", MINT),
+                (false, _, _) => ("Hotovo", swatch().accent),
+                (true, false, true) => ("Zapnout zámek…", swatch().accent),
                 (true, true, false) => ("Vypnout zámek…", ROSE),
-                _ => ("Uložit změny", MINT),
+                _ => ("Uložit změny", swatch().accent),
             };
-            let button = Button::new(RichText::new(label).color(INK).size(15.))
+            let button = Button::new(RichText::new(label).color(swatch().ink).size(15.))
                 .min_size(vec2(150., 36.))
-                .corner_radius(9)
+                .corner_radius(radius(9))
                 .fill(fill);
             if ui.add_enabled(!changed || allowed, button).clicked() {
                 close = !changed;

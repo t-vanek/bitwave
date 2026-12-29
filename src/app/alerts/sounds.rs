@@ -19,7 +19,7 @@ pub(in crate::app) enum Ringtone {
 #[serde(default)]
 pub(in crate::app) struct Actions {
     pub(in crate::app) ring: bool,
-    tone: Ringtone,
+    pub(super) tone: Ringtone,
     call: bool,
     microphone: bool,
     listening: bool,
@@ -119,7 +119,9 @@ impl Player {
         }
     }
     fn play(&mut self, cue: Cue, volume: u8, preview: bool) {
-        let data = cue.pcm();
+        self.pcm(cue.pcm(), cue, volume, preview);
+    }
+    fn pcm(&mut self, data: &[u8], cue: Cue, volume: u8, preview: bool) {
         self.failed = unsafe { wr_play(data.as_ptr(), data.len() as u32, volume.into()) } == 0;
         self.playing = (!self.failed).then(|| {
             (
@@ -252,7 +254,7 @@ impl Player {
                 for (i, (label, cue)) in std::iter::once(first).chain(second).enumerate() {
                     let area = rect(x + 105. * i as f32, r.top() + 1., 99., 30.);
                     if ui
-                        .put(area, Button::new(label).fill(FIELD))
+                        .put(area, Button::new(label).fill(swatch().field))
                         .on_hover_text(format!("Poslechnout · {name}"))
                         .clicked()
                     {
@@ -304,6 +306,24 @@ impl Alerts {
         p.chime = n.chime.unwrap_or(p.chime);
         p
     }
+    pub(in crate::app) fn play_clip(&mut self, data: &[u8]) {
+        let volume = self.room_prefs().volume;
+        if !self.private
+            && !self.quiet
+            && !self.room.muted()
+            && self.attached
+            && volume > 0
+            && data.len() <= 48000
+        {
+            self.sounds.pcm(data, Message, volume, true);
+        }
+    }
+    pub(in crate::app) fn pack_sample(&mut self, cue: Cue) {
+        let volume = self.room_prefs().volume;
+        if !self.private && !self.quiet && !self.room.muted() && self.attached && volume > 0 {
+            self.sounds.play(cue, volume, true);
+        }
+    }
     pub(in crate::app) fn direct_cue(&mut self, cue: Cue) {
         self.cue_for(cue, None);
     }
@@ -329,7 +349,9 @@ impl Alerts {
                 self.sounds.ring_tab = ring_tab;
             }
             use crate::net::history::ambience::Chime;
-            let sample = if cue == Message && ring_tab.is_some() {
+            let sample = if cue == Join && ring_tab.is_some() {
+                self.entry_chime.unwrap_or(Join)
+            } else if cue == Message && ring_tab.is_some() {
                 match p.chime {
                     Chime::Message => Message,
                     Chime::Join => Join,
@@ -352,6 +374,7 @@ impl Alerts {
         self.stop_ring_for(None);
     }
     fn stop_ring_for(&mut self, tab: Option<u64>) {
+        self.end_ringing(tab.map_or(Target::Friends, Target::Room));
         if self.sounds.ring_tab == tab && matches!(self.sounds.playing, Some((Ring(_), _, false))) {
             self.sounds.stop();
         }
@@ -403,7 +426,11 @@ impl BitWave {
             initial,
             self.alerts.prefs.actions.tone,
         ) {
-            self.alerts.cue(sound);
+            if matches!(sound, Ring(_)) {
+                self.alerts.notify(Kind::Call, &self.find.title, "");
+            } else {
+                self.alerts.cue(sound);
+            }
         }
     }
 }

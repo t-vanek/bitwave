@@ -35,7 +35,7 @@ impl Recording {
         let (report, errors) = mpsc::channel();
         // Own and close the input independently of UI repainting (minimized window).
         let guard = std::thread::Builder::new()
-            .name("ozvena-local-test".into())
+            .name("bitwave-local-test".into())
             .spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(8);
                 loop {

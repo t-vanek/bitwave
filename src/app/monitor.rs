@@ -4,15 +4,35 @@ use std::sync::atomic::Ordering;
 
 #[derive(Default)]
 pub(super) struct View {
+    pub(super) viewer: viewer::Viewer,
     pub hidden: bool,
     pub fullscreen: bool,
     pub(super) hdr: Option<crate::av1::HdrWindow>,
     tried_hdr: bool,
+    waiting_hdr: Option<Instant>,
+    demand: Option<HdrDemand>,
     last: Option<(Instant, Counters)>,
     fps: f32,
     mbps: f32,
 }
 
+// Scoped to the fullscreen viewer. Leaving a tab, locking BitWave or
+// losing a stream also drops the demand, including for a parked PiP room.
+struct HdrDemand(std::sync::Weak<crate::metrics::Metrics>);
+impl Drop for HdrDemand {
+    fn drop(&mut self) {
+        if let Some(m) = self.0.upgrade() {
+            m.hdr_requested.store(false, Ordering::Release);
+        }
+    }
+}
+impl HdrDemand {
+    fn acquire(m: &std::sync::Arc<crate::metrics::Metrics>, id: Peer) -> Self {
+        m.hdr_requested.store(true, Ordering::Release);
+        m.video.request_repair(id);
+        Self(std::sync::Arc::downgrade(m))
+    }
+}
 impl BitWave {
     pub(super) fn poll_preview(&mut self) {
         if let Some(share) = &self.sharing {
@@ -66,15 +86,39 @@ impl BitWave {
                 m.size.0, m.size.1, self.view.fps, self.view.mbps
             )
         };
-        text(&p, r.left(), r.center().y, &summary, 13., SUB);
-        if m.size.0 > 0 {
+        let viewer = self.watching() && !mine;
+        if viewer {
+            let size = if m.size.1 == 2160 && m.size.0 == 3840 {
+                "4K".to_owned()
+            } else {
+                format!("{}p", m.size.1)
+            };
+            let mut quality = if m.size.0 == 0 {
+                "Výkon videa".to_owned()
+            } else if self.view.fps > 0. {
+                format!("{size}  ·  {:.0} FPS", self.view.fps)
+            } else {
+                size
+            };
+            if self
+                .texture
+                .as_ref()
+                .is_some_and(|t| t.color == crate::video::Color::Hdr10)
+            {
+                quality.push_str("  ·  HDR → SDR");
+            }
+            fit_text(&p, r, &quality, 13., Color32::WHITE);
+        } else {
+            text(&p, r.left(), r.center().y, &summary, 13., swatch().sub);
+        }
+        if m.size.0 > 0 && !viewer {
             let info = "Podrobnosti";
             p.text(
                 r.right_center(),
                 Align2::RIGHT_CENTER,
                 info,
                 FontId::proportional(13.),
-                MINT,
+                swatch().accent,
             );
         }
         let [pack, read, upload, display, preview, present, _, _, busy] = crate::av1::timings();
@@ -83,10 +127,19 @@ impl BitWave {
         } else {
             format!("GPU · nahrání AV1 {upload} µs · převod {display} µs · HDR {present} µs")
         };
-        ui.allocate_rect(r,Sense::hover()).on_hover_text(format!("{label}\n{details}\n{gpu}\nFronta GPU {}/{} · zpracování {:.2} ms · obsazeno {busy}× od spuštění\nVynecháno ve frontách nebo při dekódování {}\nFPS a tok videa za poslední interval. RTT je doba odezvy spojení.\nU více spojení se ukazuje nejvyšší RTT a nejvyšší podíl ztracených odchozích paketů QUIC.",m.in_flight,m.limit,m.latency_us as f32/1000.,m.skipped));
+        if ui.allocate_rect(r,Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("Kliknutím otevřete výkon videa.\n{label}\n{details}\n{gpu}\nFronta GPU {}/{} · zpracování {:.2} ms · obsazeno {busy}× od spuštění\nVynecháno ve frontách nebo při dekódování {}\nFPS a tok videa za poslední interval. RTT je doba odezvy spojení.\nU více spojení se ukazuje nejvyšší RTT a nejvyšší podíl ztracených odchozích paketů QUIC.",m.in_flight,m.limit,m.latency_us as f32/1000.,m.skipped)).clicked() {
+            self.open_tab(Tab::Performance);
+        }
     }
 
     pub(super) fn detached(&mut self, ctx: &Context) {
+        self.present_detached(ctx);
+        if !self.view.fullscreen || (self.view.tried_hdr && self.view.hdr.is_none()) {
+            self.view.demand = None;
+            self.view.waiting_hdr = None;
+        }
+    }
+    fn present_detached(&mut self, ctx: &Context) {
         if !self.view.fullscreen || self.texture.is_none() {
             self.view.fullscreen = false;
             self.view.hdr = None;
@@ -100,9 +153,33 @@ impl BitWave {
         if texture.color != crate::video::Color::Hdr10 {
             self.view.hdr = None;
             self.view.tried_hdr = false;
+            self.view.demand = None;
+            self.view.waiting_hdr = None;
         } else if !self.view.tried_hdr {
+            if self.view.demand.is_none()
+                && let (Some(s), Some(id)) = (&self.session, self.room.sharing)
+                && self.me != Some(id)
+            {
+                self.view.demand = Some(HdrDemand::acquire(&s.metrics, id));
+            }
+            if texture.has_hdr() {
+                self.view.hdr = crate::av1::HdrWindow::open(texture);
+            } else if self.view.demand.is_some()
+                && self
+                    .view
+                    .waiting_hdr
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    < Duration::from_millis(1500)
+                && !ctx.input(|i| i.key_pressed(Key::Escape))
+            {
+                ctx.request_repaint_after(Duration::from_millis(20));
+                return;
+            } else if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.view.fullscreen = false;
+                return;
+            }
             self.view.tried_hdr = true;
-            self.view.hdr = crate::av1::HdrWindow::open(texture);
         }
         if let Some(window) = &self.view.hdr {
             match window.present(texture) {
@@ -133,7 +210,7 @@ impl BitWave {
         }
         let mut close = false;
         ctx.show_viewport_immediate(
-            ViewportId::from_hash_of("ozvena-theater"),
+            ViewportId::from_hash_of("bitwave-theater"),
             ViewportBuilder::default()
                 .with_title("BitWave · Sdílená obrazovka")
                 .with_fullscreen(true)
@@ -152,14 +229,19 @@ impl BitWave {
                         draw_frame(ui.painter(), ui.max_rect(), texture);
                         let top = ui.max_rect().top();
                         if child.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y < top + 76.)) {
-                            if texture.color == crate::video::Color::Hdr10 {
+                            let mapped = texture.color == crate::video::Color::Hdr10;
+                            if swatch().fluent {
+                                close |= theater_controls(ui, mapped);
+                                return;
+                            }
+                            if mapped {
                                 text(
                                     ui.painter(),
                                     ui.max_rect().left() + 18.,
                                     top + 30.,
                                     "HDR převedeno do SDR",
                                     15.,
-                                    MINT,
+                                    swatch().accent,
                                 );
                             }
                             close |= button(
@@ -167,8 +249,8 @@ impl BitWave {
                                 rect(ui.max_rect().right() - 180., top + 14., 164., 36.),
                                 "Zavřít okno · Esc",
                                 None,
-                                FIELD,
-                                TEXT,
+                                swatch().field,
+                                swatch().text,
                             );
                         }
                     });
@@ -177,6 +259,87 @@ impl BitWave {
         if close {
             self.view.fullscreen = false;
         }
+    }
+}
+
+// Only shown near the top edge of the SDR viewer. Keep the stream visible
+// without relying on the brightness or the colors of the current frame.
+fn theater_controls(ui: &mut Ui, mapped: bool) -> bool {
+    let c = swatch();
+    let r = ui.max_rect();
+    let bar = r.with_max_y(r.top() + 56.);
+    let p = ui.painter();
+    p.rect_filled(bar, 0, c.panel);
+    p.hline(bar.x_range(), bar.bottom(), Stroke::new(1_f32, c.border));
+    let y = bar.center().y;
+    let compact = bar.width() < 410.;
+    let close_width = if compact { 36. } else { 174. };
+    let action = rect(bar.right() - close_width - 12., y - 18., close_width, 36.);
+    let title = p.with_clip_rect(bar.with_max_x(action.left() - 8.));
+    icon(&title, pos2(bar.left() + 26., y), Icon::Display, c.accent);
+    text(
+        &title,
+        bar.left() + 48.,
+        y,
+        if mapped && compact {
+            "HDR → SDR"
+        } else if mapped {
+            "HDR převedeno do SDR"
+        } else {
+            "Sdílená obrazovka"
+        },
+        15.,
+        c.text,
+    );
+    if compact {
+        icon_button(
+            ui,
+            action,
+            Icon::Close,
+            "Zavřít okno · Esc",
+            c.field,
+            c.text,
+        )
+    } else {
+        button(
+            ui,
+            action,
+            "Zavřít okno · Esc",
+            Some(Icon::Close),
+            c.field,
+            c.text,
+        )
+    }
+}
+
+#[test]
+fn fluent_theater_close_action_fits_both_widths() {
+    activate(Appearance::default());
+    for width in [224., 410., 1280.] {
+        let ctx = Context::default();
+        let at = pos2(width - 30., 28.);
+        let mut closed = false;
+        for pressed in [None, Some(true), Some(false)] {
+            let mut input = RawInput {
+                screen_rect: Some(rect(0., 0., width, 240.)),
+                ..Default::default()
+            };
+            input.events.push(eframe::egui::Event::PointerMoved(at));
+            if let Some(pressed) = pressed {
+                input.events.push(eframe::egui::Event::PointerButton {
+                    pos: at,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    closed |= theater_controls(ui, true);
+                });
+            });
+        }
+        assert!(closed);
     }
 }
 
@@ -189,4 +352,15 @@ pub(super) fn draw_frame(p: &Painter, area: Rect, t: &crate::av1::Texture) {
         Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
         Color32::WHITE,
     );
+}
+
+#[test]
+fn hdr_demand_follows_only_the_open_view() {
+    let metrics = std::sync::Arc::new(crate::metrics::Metrics::default());
+    assert!(!metrics.hdr_requested.load(Ordering::Acquire));
+    let demand = HdrDemand::acquire(&metrics, 7);
+    assert!(metrics.hdr_requested.load(Ordering::Acquire));
+    assert_eq!(metrics.video.take_repair(), Some(7));
+    drop(demand);
+    assert!(!metrics.hdr_requested.load(Ordering::Acquire));
 }

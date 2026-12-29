@@ -1,17 +1,25 @@
 #[cfg(test)]
 pub use crate::av1::sample;
 use crate::av1::{Pixels, Surface};
+use crate::metrics::Stage;
+pub(crate) mod adapt;
 pub mod negotiation;
+mod rate_control;
+mod receive;
 use anyhow::{Result, ensure};
 use eframe::egui;
+use rate_control::Quantizer;
+use receive::ReceiveQueue;
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
     thread,
 };
 use tokio::sync::watch;
 
 use crate::{net::MAX_FRAME, room::Id};
+// This is the minimum user-selectable ceiling, not the height of a window.
 pub const MIN_HEIGHT: u32 = 1080;
+pub const MIN_FRAME: u32 = 16;
 pub const RATES: [u32; 5] = [15, 24, 30, 45, 60];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -69,8 +77,13 @@ impl Default for Quality {
 
 impl Quality {
     pub fn validate(self) -> Result<()> {
+        ensure!(self.height >= MIN_HEIGHT, "Neplatné nastavení přenosu.");
+        self.validate_encoder()
+    }
+
+    fn validate_encoder(self) -> Result<()> {
         ensure!(
-            (MIN_HEIGHT..=8192).contains(&self.height)
+            (MIN_FRAME..=BOUNDS.1).contains(&self.height)
                 && self.height.is_multiple_of(2)
                 && RATES.contains(&self.fps)
                 && (500..=100_000).contains(&self.kbps),
@@ -98,6 +111,14 @@ pub const BT709: u8 = 4;
 pub type Packet = (Id, Arc<Vec<u8>>);
 pub type Preview = (Id, Arc<Surface>);
 
+pub fn valid_frame(w: u32, h: u32) -> bool {
+    (MIN_FRAME..=BOUNDS.0).contains(&w)
+        && (MIN_FRAME..=BOUNDS.1).contains(&h)
+        && w * h <= 8192 * 4320
+        && w.is_multiple_of(2)
+        && h.is_multiple_of(2)
+}
+
 pub fn fit(w: u32, h: u32, limit: u32) -> (u32, u32) {
     if h == 0 {
         return (0, 0);
@@ -108,46 +129,6 @@ pub fn fit(w: u32, h: u32, limit: u32) -> (u32, u32) {
 }
 
 use crate::av1::Codec;
-// The rate is a target, not a byte cap. Change QP only at keyframes
-// so reference pictures never span incompatible encoder settings.
-#[derive(Default)]
-struct Quantizer {
-    qp: u32,
-    bytes: u64,
-    frames: u32,
-    floor: u32,
-}
-impl Quantizer {
-    fn new(q: Quality, w: u32, h: u32) -> Self {
-        let load = w as f64 * h as f64 * q.fps as f64 / (q.kbps as f64 * 1000.);
-        let qp = (25. + 5. * (load / 15.552).log2()).round().clamp(10., 48.) as u32;
-        Self {
-            qp,
-            floor: qp.saturating_sub(6).max(8),
-            ..Default::default()
-        }
-    }
-    fn adjust(&mut self, q: Quality) -> bool {
-        if self.frames < q.fps / 2 {
-            return false;
-        }
-        let ratio =
-            self.bytes as f64 * 8. * q.fps as f64 / (self.frames as f64 * q.kbps as f64 * 1000.);
-        self.frames = 0;
-        self.bytes = 0;
-        let delta = if ratio > 1.10 {
-            (ratio.log2() * 5.).ceil().min(10.)
-        } else if ratio < 0.72 {
-            -3.
-        } else {
-            0.
-        };
-        let next = (self.qp as f64 + delta).clamp(self.floor as f64, 51.) as u32;
-        let changed = next != self.qp;
-        self.qp = next;
-        changed
-    }
-}
 use std::{
     collections::VecDeque,
     rc::Rc,
@@ -156,25 +137,71 @@ use std::{
 
 struct Window {
     limit: usize,
-    fast: u32,
+    fast: u8,
+    slow: u8,
+    hold: u8,
+    simulated_pressure: bool,
 }
 impl Default for Window {
     fn default() -> Self {
-        Self { limit: 3, fast: 0 }
+        let (min, max) = crate::metrics::queue_bounds();
+        Self {
+            limit: 3_usize.clamp(min, max),
+            fast: 0,
+            slow: 0,
+            hold: 0,
+            simulated_pressure: false,
+        }
     }
 }
 impl Window {
     fn observe(&mut self, elapsed: Duration, budget: Duration) {
-        if elapsed > budget * 2 {
-            self.limit = 2;
+        self.adapt(
+            elapsed,
+            budget,
+            crate::metrics::queue_bounds(),
+            self.simulated_pressure || crate::av1::memory_pressure(),
+        );
+    }
+
+    fn adapt(
+        &mut self,
+        elapsed: Duration,
+        budget: Duration,
+        (min, max): (usize, usize),
+        pressure: bool,
+    ) {
+        // Only restrict future admissions. Jobs already submitted are still
+        // drained in order, even after a sudden drop in the memory budget.
+        if pressure {
+            self.hold = 12;
+        }
+        if self.hold != 0 {
+            self.hold -= 1;
+            self.limit = 1;
             self.fast = 0;
+            self.slow = 0;
+            return;
+        }
+        self.limit = self.limit.clamp(min, max);
+        if elapsed > budget * 2 {
+            self.fast = 0;
+            self.slow = self.slow.saturating_add(1);
+            let ceiling = if self.slow >= 3 || elapsed > budget * 4 {
+                1
+            } else {
+                2
+            };
+            self.limit = self.limit.min(ceiling).max(min);
         } else if elapsed <= budget {
+            self.slow = 0;
             self.fast += 1;
             if self.fast >= 60 {
-                self.limit = (self.limit + 1).min(4);
+                self.limit = (self.limit + 1).min(max);
                 self.fast = 0;
             }
         } else {
+            self.slow = 0;
             self.fast = 0;
         }
     }
@@ -198,7 +225,7 @@ pub struct Compressor {
 }
 impl Compressor {
     pub fn new(quality: Quality) -> Result<Self> {
-        quality.validate()?;
+        quality.validate_encoder()?;
         Ok(Self {
             quality,
             hw: None,
@@ -212,6 +239,40 @@ impl Compressor {
     }
     pub fn dimensions(&self) -> (u32, u32) {
         self.size
+    }
+    // Return true only if the capture format requires a new compressor.
+    // A rate or policy edit preserves in-flight jobs, reference frames and
+    // sequence numbers. QP changes wait for the next drained GOP boundary.
+    fn update_target(&mut self, next: Quality) -> Result<bool> {
+        if next == self.quality {
+            return Ok(false);
+        }
+        next.validate_encoder()?;
+        if self.format_changed(next) {
+            return Ok(true);
+        }
+        self.quality = next;
+        Ok(false)
+    }
+    pub(crate) fn format_changed(&self, next: Quality) -> bool {
+        (next.height, next.color, next.fps)
+            != (self.quality.height, self.quality.color, self.quality.fps)
+    }
+    // Keep sequence numbers monotonic across negotiated format changes. Old
+    // frames must finish before the encoder for the new format is created.
+    pub(crate) fn reconfigure(&mut self, next: Quality) -> Result<bool> {
+        if self.update_target(next)? {
+            if self.active() {
+                return Ok(false);
+            }
+            self.reset();
+            self.size = (0, 0);
+            self.quality = next;
+        }
+        Ok(true)
+    }
+    pub(crate) fn simulate_pressure(&mut self, enabled: bool) {
+        self.window.simulated_pressure = enabled;
     }
     pub fn active(&self) -> bool {
         !self.jobs.is_empty()
@@ -236,13 +297,14 @@ impl Compressor {
         self.jobs.clear();
         self.hw = None;
         self.gop_frames = 0;
+        self.rate.discard_sample();
     }
     pub fn submit(&mut self, raw: Rc<Pixels>, key: bool, scale: &'static str) -> Result<bool> {
         if self.full() {
             return Ok(false);
         }
         let (w, h) = (raw.width, raw.height);
-        ensure!(raw.color == self.quality.color && w <= BOUNDS.0 && h <= BOUNDS.1);
+        ensure!(raw.color == self.quality.color && valid_frame(w, h));
         let resize = self.size != (w, h);
         // The native AV1 encoder counts inputs, including outstanding jobs.
         // Quantizer statistics count completed packets and can span short GOPs.
@@ -257,7 +319,7 @@ impl Compressor {
             self.hw = None;
         }
         if boundary
-            && self.rate.adjust(self.quality)
+            && self.rate.adjust(self.quality, self.size, Instant::now())
             && !self
                 .hw
                 .as_mut()
@@ -305,6 +367,7 @@ impl Compressor {
         };
         let mut job = self.jobs.pop_front().unwrap();
         if data.is_empty() {
+            metrics.stage(Stage::Oversize);
             // All later reconstructions depend on this oversized frame.
             for _ in &self.jobs {
                 metrics.skip();
@@ -312,16 +375,14 @@ impl Compressor {
             self.reset();
             if self.rate.qp < 51 {
                 self.rate.qp = (self.rate.qp + 10).min(51);
-                self.rate.frames = 0;
-                self.rate.bytes = 0;
                 job.growth += 1;
                 ensure!(self.issue(job, true)?);
                 return Ok(None);
             }
         } else {
             self.seq = self.seq.wrapping_add(1);
-            self.rate.bytes += data.len() as u64;
-            self.rate.frames += 1;
+            self.rate.record(job.start, data[4] & 1 != 0, data.len());
+            metrics.content(self.rate.qp, self.rate.kind());
         }
         let elapsed = job.start.elapsed();
         self.window.observe(elapsed, self.quality.period());
@@ -345,6 +406,7 @@ impl Compressor {
 }
 
 struct Output {
+    received: Instant,
     id: Id,
     size: [u32; 2],
     color: Color,
@@ -352,20 +414,40 @@ struct Output {
     start: Instant,
 }
 #[derive(Default)]
-struct Player {
+pub(crate) struct Player {
     av1: Option<Codec>,
     next: Option<(Id, u32)>,
     jobs: VecDeque<Output>,
     window: Window,
 }
 #[derive(PartialEq)]
-enum Admission {
+pub(crate) enum Admission {
     Busy,
     Lost,
     Submitted,
 }
 impl Player {
-    fn submit(&mut self, id: Id, packet: &[u8]) -> Result<Admission> {
+    pub(crate) fn arm(&self) -> Result<()> {
+        if let Some(job) = self.jobs.front() {
+            ensure!(
+                job.start.elapsed() < Duration::from_secs(4),
+                "GPU nedokončilo dekódování AV1."
+            );
+            self.av1.as_ref().unwrap().arm()?;
+        }
+        Ok(())
+    }
+    pub(crate) fn submit(&mut self, id: Id, packet: &[u8]) -> Result<Admission> {
+        self.submit_output(id, packet, true, Instant::now())
+    }
+
+    fn submit_output(
+        &mut self,
+        id: Id,
+        packet: &[u8],
+        hdr: bool,
+        received: Instant,
+    ) -> Result<Admission> {
         ensure!(
             packet.len() > 9 && packet.len() <= MAX_FRAME,
             "Neplatná velikost snímku AV1."
@@ -375,13 +457,7 @@ impl Player {
         let key = packet[4] & 1 != 0;
         let w = u16::from_be_bytes(packet[5..7].try_into()?) as u32;
         let h = u16::from_be_bytes(packet[7..9].try_into()?) as u32;
-        ensure!(
-            (16..=8192).contains(&w)
-                && (16..=8192).contains(&h)
-                && w * h <= 8192 * 4320
-                && w.is_multiple_of(2)
-                && h.is_multiple_of(2)
-        );
+        ensure!(valid_frame(w, h));
         if self.jobs.len() >= self.window.limit {
             return Ok(Admission::Busy);
         }
@@ -389,7 +465,9 @@ impl Player {
             if !key {
                 return Ok(Admission::Lost);
             }
-            self.jobs.clear();
+            if !self.jobs.is_empty() {
+                return Ok(Admission::Busy);
+            }
             self.av1 = Codec::decoder();
         }
         let decoder = self
@@ -397,10 +475,12 @@ impl Player {
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("AV1 není k dispozici"))?;
         let start = Instant::now();
+        decoder.request_hdr(hdr);
         if !decoder.input(&packet[9..], key, [w, h], color)? {
             return Ok(Admission::Busy);
         }
         self.jobs.push_back(Output {
+            received,
             id,
             size: [w, h],
             color,
@@ -410,14 +490,18 @@ impl Player {
         self.next = Some((id, seq.wrapping_add(1)));
         Ok(Admission::Submitted)
     }
-    fn poll(&mut self, metrics: &crate::metrics::Metrics) -> Result<Option<(Id, Surface)>> {
+    pub(crate) fn poll(
+        &mut self,
+        metrics: &crate::metrics::Metrics,
+    ) -> Result<Option<(Id, Surface)>> {
         let Some(job) = self.jobs.front() else {
             return Ok(None);
         };
-        let Some(image) = self.av1.as_mut().unwrap().output(job.size, job.color)? else {
+        let Some(mut image) = self.av1.as_mut().unwrap().output(job.size, job.color)? else {
             return Ok(None);
         };
         let job = self.jobs.pop_front().unwrap();
+        image.received = Some(job.received);
         let codec = match image.color {
             Color::Sdr8 => "AV1 · SDR 8 bitů · DX12",
             Color::Sdr10 => "AV1 · SDR 10 bitů · DX12",
@@ -460,7 +544,7 @@ struct Inbox {
     paused: bool,
     stream: Option<(Id, u64)>,
     epoch: u64,
-    frames: VecDeque<Packet>,
+    frames: ReceiveQueue,
     closed: bool,
 }
 impl Inbox {
@@ -510,10 +594,10 @@ impl VideoTx {
         if inbox.paused {
             return Ok(());
         }
-        if inbox.frames.len() >= 5 || inbox.stream.map(|s| s.0) != Some(packet.0) {
+        if inbox.stream.map(|s| s.0) != Some(packet.0) {
             return Err(packet);
         }
-        inbox.frames.push_back(packet);
+        inbox.frames.push(packet, Instant::now())?;
         drop(inbox);
         self.0.worker.unpark();
         Ok(())
@@ -523,7 +607,7 @@ impl VideoTx {
 // Packets and GPU callbacks wake the same event loop. Keep ordered AV1
 // references, but publish only the newest completed surface to egui.
 pub fn player(
-    redraw: Arc<std::sync::OnceLock<egui::Context>>,
+    redraw: Arc<Mutex<Option<egui::Context>>>,
     metrics: Arc<crate::metrics::Metrics>,
 ) -> (VideoTx, watch::Receiver<Option<Preview>>) {
     let inbox = Arc::new(Mutex::new(Inbox::default()));
@@ -531,25 +615,35 @@ pub fn player(
     let (out, latest) = watch::channel(None);
     let worker = thread::spawn(move || {
         let mut epoch = 0;
+        let mut device_epoch = metrics.video_epoch.load(Ordering::Acquire);
         let mut player = Player::default();
         let mut waiting = None;
         let failed = |id| {
             metrics.video.request_repair(id);
+            metrics.stage(Stage::DecodeDrop);
             metrics.skip();
             metrics.video_error();
         };
         loop {
+            let current_device = metrics.video_epoch.load(Ordering::Acquire);
             let current = {
-                let q = rx.lock().unwrap();
+                let mut q = rx.lock().unwrap();
                 if q.closed {
                     break;
                 }
+                if current_device != device_epoch {
+                    q.frames.clear();
+                    if let Some((id, _)) = q.stream.filter(|_| !q.paused) {
+                        metrics.video.request_repair(id);
+                    }
+                }
                 q.epoch
             };
-            if epoch != current {
+            if epoch != current || current_device != device_epoch {
                 // Drop the decoder and all outstanding surfaces. The bridge
                 // retires resources still in use via their completion events.
                 epoch = current;
+                device_epoch = current_device;
                 waiting = None;
                 player = Player::default();
                 out.send_replace(None);
@@ -562,21 +656,23 @@ pub fn player(
                     Ok(None) => break,
                     Err(_) => {
                         failed(id);
+                        last = None;
                         player = Player::default();
                         break;
                     }
                 }
             }
-            if rx.lock().unwrap().epoch != epoch {
+            if rx.lock().unwrap().epoch != epoch
+                || metrics.video_epoch.load(Ordering::Acquire) != device_epoch
+            {
                 continue;
             }
             if let Some((id, image)) = last {
                 if out.send(Some((id, Arc::new(image)))).is_err() {
                     break;
                 }
-                #[cfg(test)]
-                metrics.trace.mark("published");
-                if let Some(ctx) = redraw.get() {
+                metrics.stage(Stage::Published);
+                if let Some(ctx) = redraw.lock().unwrap().as_ref() {
                     ctx.request_repaint();
                 }
             }
@@ -585,7 +681,10 @@ pub fn player(
                 if q.closed || q.epoch != epoch {
                     continue;
                 }
-                waiting = q.frames.pop_front();
+                let now = Instant::now();
+                if player.jobs.len() < q.frames.admissions(now, player.window.limit) {
+                    waiting = q.frames.pop(now);
+                }
                 if waiting.is_none() && player.jobs.is_empty() {
                     // A packet, stream change or final sender drop wakes us.
                     drop(q);
@@ -593,12 +692,34 @@ pub fn player(
                     continue;
                 }
             }
-            if let Some((id, packet)) = waiting.take() {
-                match player.submit(id, &packet) {
-                    Ok(Admission::Submitted) => continue,
-                    Ok(Admission::Busy) => waiting = Some((id, packet)),
+            if let Some(mut pending) = waiting.take() {
+                let id = pending.packet.0;
+                for _ in 0..std::mem::take(&mut pending.skipped) {
+                    metrics.stage(Stage::DecodeDrop);
+                    metrics.skip();
+                }
+                let hdr = metrics.hdr_requested.load(Ordering::Acquire);
+                match player.submit_output(id, &pending.packet.1, hdr, pending.at) {
+                    Ok(Admission::Submitted) => {
+                        metrics.receive_wait(pending.at.elapsed(), pending.jitter, pending.limit);
+                        continue;
+                    }
+                    Ok(Admission::Busy) => {
+                        if player.jobs.is_empty() {
+                            if pending.at.elapsed() > Duration::from_secs(4) {
+                                failed(id);
+                                player = Player::default();
+                                continue;
+                            }
+                            // A driver reporting busy with no completion event
+                            // must never turn this worker into a spin loop.
+                            thread::park_timeout(Duration::from_millis(5));
+                        }
+                        waiting = Some(pending);
+                    }
                     Ok(Admission::Lost) => {
                         metrics.video.request_repair(id);
+                        metrics.stage(Stage::DecodeDrop);
                         metrics.skip();
                         continue;
                     }
@@ -610,9 +731,7 @@ pub fn player(
                 }
             }
             if let Some(job) = player.jobs.front() {
-                if player.av1.as_ref().unwrap().arm().is_err()
-                    || job.start.elapsed() > Duration::from_secs(4)
-                {
+                if player.arm().is_err() {
                     failed(job.id);
                     player = Player::default();
                 } else {
@@ -703,6 +822,7 @@ fn hardware_av1_with_padding() -> Result<()> {
 #[test]
 #[ignore = "AV1 D3D12 keyframe cadence with queued 4K HDR inputs"]
 fn hardware_av1_keyframe_cadence() -> Result<()> {
+    let before = crate::av1::memory();
     let q = Quality {
         height: 2160,
         color: Color::Hdr10,
@@ -713,6 +833,9 @@ fn hardware_av1_keyframe_cadence() -> Result<()> {
     let raw = Rc::new(crate::av1::sample_color(3840, 2160, q.color));
     let metrics = crate::metrics::Metrics::default();
     let mut keys = Vec::new();
+    let mut player = Player::default();
+    let mut old_qp = 0;
+    let mut constrained_qp = 0;
     let mut submitted = 0;
     let mut received = 0;
     let start = Instant::now();
@@ -720,9 +843,42 @@ fn hardware_av1_keyframe_cadence() -> Result<()> {
         ensure!(start.elapsed() < Duration::from_secs(12));
         while submitted < 130 && enc.submit(raw.clone(), submitted == 5, "cadence")? {
             assert_eq!(enc.submitted_key(), matches!(submitted, 0 | 5 | 65 | 125));
+            match submitted {
+                20 | 95 => {
+                    let before = (enc.seq, enc.gop_frames, enc.jobs.len(), enc.rate.qp);
+                    assert!(enc.active());
+                    let requested = if submitted == 20 {
+                        Quality {
+                            kbps: 12_000,
+                            adaptive: false,
+                            ..q
+                        }
+                    } else {
+                        q
+                    };
+                    assert!(!enc.update_target(requested)?);
+                    assert_eq!(
+                        before,
+                        (enc.seq, enc.gop_frames, enc.jobs.len(), enc.rate.qp)
+                    );
+                    if submitted == 20 {
+                        old_qp = enc.rate.qp;
+                    }
+                }
+                64 => assert_eq!(enc.rate.qp, old_qp),
+                65 => {
+                    constrained_qp = enc.rate.qp;
+                    assert!(constrained_qp > old_qp);
+                }
+                124 => assert_eq!(enc.rate.qp, constrained_qp),
+                125 => assert!(enc.rate.qp < constrained_qp),
+                _ => {}
+            }
             submitted += 1;
         }
         if let Some((packet, _)) = enc.poll(&metrics)? {
+            assert_eq!(u32::from_be_bytes(packet[..4].try_into()?), received);
+            assert!(player.decode(77, &packet)?.is_some());
             if packet[4] & 1 != 0 {
                 keys.push(received);
             }
@@ -733,6 +889,17 @@ fn hardware_av1_keyframe_cadence() -> Result<()> {
         }
     }
     assert_eq!(keys, [0, 5, 65, 125]);
+    let after = crate::av1::memory();
+    let created = after[5] - before[5];
+    let changed = after[6] - before[6];
+    println!("Hardware encoder creations {created}, in-place changes {changed}");
+    // Some drivers lack RATE_CONTROL_RECONFIGURATION_AVAILABLE. The
+    // portable fallback is one new encoder per actual QP change.
+    assert!((created == 1 && changed >= 2) || (created >= 3 && changed == 0));
+    println!(
+        "4K HDR, 45 → 12 → 45 Mb/s, QP {old_qp} → {constrained_qp} → {}, {received} decoded frames",
+        enc.rate.qp
+    );
     Ok(())
 }
 
@@ -743,12 +910,45 @@ fn bitrate_changes_quantizer() {
     let start = rate.qp;
     q.kbps = 4000;
     assert!(Quantizer::new(q, 1920, 1080).qp > start);
-    rate.frames = 60;
-    rate.bytes = 1000000;
-    assert!(rate.adjust(q) && rate.qp > start);
-    rate.frames = 60;
-    rate.bytes = 500000;
-    assert!(!rate.adjust(q));
+    let now = Instant::now();
+    rate.record(now, true, 1_000_000);
+    assert!(rate.adjust(q, (1920, 1080), now) && rate.qp > start);
+    rate.record(now, true, 500_000);
+    assert!(!rate.adjust(q, (1920, 1080), now + Duration::from_secs(1)));
+}
+
+#[test]
+fn rate_and_policy_edits_preserve_codec_state() -> Result<()> {
+    let mut enc = Compressor::new(Quality::default())?;
+    enc.seq = 456;
+    enc.gop_frames = 23;
+    let changed = Quality {
+        kbps: 3_000,
+        adaptive: false,
+        ..enc.quality
+    };
+    assert!(!enc.update_target(changed)?);
+    assert_eq!((enc.quality, enc.seq, enc.gop_frames), (changed, 456, 23));
+    assert!(enc.update_target(Quality { fps: 24, ..changed })?);
+    assert!(enc.update_target(Quality {
+        color: Color::Hdr10,
+        ..changed
+    })?);
+    assert!(enc.update_target(Quality {
+        height: 1440,
+        ..changed
+    })?);
+    assert!(enc.update_target(Quality { kbps: 0, ..changed }).is_err());
+    assert_eq!(enc.quality, changed);
+    assert!(enc.reconfigure(Quality {
+        height: 1800,
+        ..changed
+    })?);
+    assert_eq!(
+        (enc.quality.height, enc.seq, enc.gop_frames),
+        (1800, 456, 0)
+    );
+    Ok(())
 }
 
 #[test]
@@ -861,16 +1061,44 @@ fn hardware_av1_large_keyframe_retry() -> Result<()> {
 
 #[test]
 fn pipeline_depth_stays_bounded() {
-    let mut window = Window::default();
+    let mut window = Window {
+        limit: 3,
+        ..Default::default()
+    };
     let period = Duration::from_secs_f64(1. / 60.);
-    assert_eq!(window.limit, 3);
     for _ in 0..180 {
-        window.observe(period / 2, period);
+        window.adapt(period / 2, period, (1, 4), false);
     }
     assert_eq!(window.limit, 4);
-    window.observe(period * 3, period);
+    window.adapt(period * 3, period, (1, 4), false);
     assert_eq!(window.limit, 2);
-    window.observe(period * 10, period);
+    window.adapt(period * 10, period, (1, 4), false);
+    assert_eq!(window.limit, 1);
+    for _ in 0..60 {
+        window.adapt(period / 2, period, (1, 4), false);
+    }
+    assert_eq!(window.limit, 2);
+    for _ in 0..3 {
+        window.adapt(period * 3, period, (1, 4), false);
+    }
+    assert_eq!(window.limit, 1);
+}
+
+#[test]
+fn queue_preferences_resume_only_after_pressure_clears() {
+    let mut window = Window::default();
+    let period = Duration::from_millis(16);
+    window.adapt(period, period, (3, 4), true);
+    assert_eq!(window.limit, 1);
+    for _ in 0..11 {
+        window.adapt(period, period, (3, 4), false);
+        assert_eq!(window.limit, 1);
+    }
+    window.adapt(period, period, (3, 4), false);
+    assert_eq!(window.limit, 3);
+    for _ in 0..90 {
+        window.adapt(period, period, (1, 2), false);
+    }
     assert_eq!(window.limit, 2);
 }
 
@@ -949,15 +1177,21 @@ fn stream_change_flushes_full_inbox() {
     let mut inbox = Inbox::default();
     assert!(inbox.switch(Some((7, 11))));
     for _ in 0..5 {
-        inbox.frames.push_back((7, Arc::new(vec![1])));
+        inbox
+            .frames
+            .push((7, Arc::new(vec![1])), Instant::now())
+            .unwrap();
     }
     assert!(!inbox.switch(Some((7, 11))));
     assert_eq!(inbox.frames.len(), 5);
     assert!(inbox.switch(Some((7, 12))));
-    assert!(inbox.frames.is_empty());
-    inbox.frames.push_back((7, Arc::new(vec![2])));
+    assert_eq!(inbox.frames.len(), 0);
+    inbox
+        .frames
+        .push((7, Arc::new(vec![2])), Instant::now())
+        .unwrap();
     assert!(inbox.switch(None));
-    assert!(inbox.frames.is_empty());
+    assert_eq!(inbox.frames.len(), 0);
     assert!(!inbox.switch(None));
 }
 
@@ -969,8 +1203,29 @@ fn hiding_video_discards_frames_and_resumes_at_keyframe() {
     for _ in 0..15 {
         assert!(tx.try_send((6, Arc::new(vec![1]))).is_ok());
     }
-    assert!(tx.0.inbox.lock().unwrap().frames.is_empty());
+    assert_eq!(tx.0.inbox.lock().unwrap().frames.len(), 0);
     tx.set_stream(Some((7, 13)));
     assert_eq!(tx.visible(true), Some(7));
     assert_eq!(tx.visible(true), None);
+}
+
+#[test]
+fn renderer_replacement_clears_the_surface_and_requests_a_fresh_key() {
+    let metrics = Arc::new(crate::metrics::Metrics::default());
+    let (tx, mut latest) = player(Default::default(), metrics.clone());
+    let mut wait_for_clear = || {
+        let start = Instant::now();
+        while !latest.has_changed().unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(latest.borrow_and_update().is_none());
+    };
+    tx.set_stream(Some((6, 12)));
+    wait_for_clear();
+    assert_eq!(metrics.video.take_repair(), None);
+    metrics.video_epoch.fetch_add(1, Ordering::Release);
+    tx.0.worker.unpark();
+    wait_for_clear();
+    assert_eq!(metrics.video.take_repair(), Some(6));
 }

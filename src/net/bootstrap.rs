@@ -80,11 +80,7 @@ fn path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    Some(
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
-            .join("OzvenaP2P")
-            .join("tcp-relays.dpapi"),
-    )
+    Some(crate::vault::root().ok()?.join("tcp-relays.dpapi"))
 }
 fn read(path: &Path) -> Result<Vec<Entry>> {
     if !path.try_exists()? {

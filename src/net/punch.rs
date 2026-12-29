@@ -95,7 +95,7 @@ impl Path {
             return None;
         }
         let setting = autonet::options().stun;
-        let raw = std::env::var("OZVENA_STUN").unwrap_or_else(|_| {
+        let raw = crate::net::autonet::network_env("STUN").unwrap_or_else(|_| {
             if setting.trim().is_empty() {
                 "stun.cloudflare.com:3478,stun.l.google.com:19302".into()
             } else {

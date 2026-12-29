@@ -1,14 +1,14 @@
 use std::slice;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use windows::Win32::Graphics::Dxgi::{IDXGIFactory4,IDXGIAdapter,CreateDXGIFactory1};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Foundation::LUID;
 
 // WGC must allocate on the same adapter as the D3D12 render queue.
-static CAPTURE_ADAPTER: OnceLock<LUID> = OnceLock::new();
+static CAPTURE_ADAPTER: Mutex<Option<LUID>> = Mutex::new(None);
 /// Select the adapter of the destination D3D12 device before starting capture.
 pub fn set_capture_adapter(low: u32, high: i32) {
-    let _ = CAPTURE_ADAPTER.set(LUID { LowPart: low, HighPart: high });
+    *CAPTURE_ADAPTER.lock().unwrap() = Some(LUID { LowPart: low, HighPart: high });
 }
 
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -188,9 +188,9 @@ pub fn create_d3d_device() -> Result<(ID3D11Device, ID3D11DeviceContext), Error>
     let mut feature_level = D3D_FEATURE_LEVEL::default();
     let mut d3d_device_context = None;
     unsafe {
-        let adapter: Option<IDXGIAdapter> = if let Some(luid) = CAPTURE_ADAPTER.get() {
+        let adapter: Option<IDXGIAdapter> = if let Some(luid) = *CAPTURE_ADAPTER.lock().unwrap() {
             let factory: IDXGIFactory4 = CreateDXGIFactory1()?;
-            Some(factory.EnumAdapterByLuid(*luid)?)
+            Some(factory.EnumAdapterByLuid(luid)?)
         } else { None };
         D3D11CreateDevice(
             adapter.as_ref(),

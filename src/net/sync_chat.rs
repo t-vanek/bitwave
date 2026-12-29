@@ -1,5 +1,6 @@
 use super::*;
 use crate::net::archive::{self, Origin, Post};
+use crate::net::receipts::{Event as Notice, Revision};
 use archive::dag::groups;
 use std::collections::VecDeque;
 #[path = "archive_sync.rs"]
@@ -25,12 +26,13 @@ pub(super) struct Exchange {
     group_offset: usize,
     served_groups: Option<Instant>,
     group_retry: Option<Instant>,
-    published: VecDeque<(Hash, Hash)>,
+    pub(super) published: VecDeque<(Hash, Hash)>,
+    pub(super) files: file_transfer::Serving,
     serving: Option<(Instant, u16)>,
     indexed: Option<Instant>,
     advertised: Option<(Instant, Vec<Hash>)>,
     receive_window: Option<Instant>,
-    waiting: VecDeque<Wire>,
+    waiting: VecDeque<(Wire, Revision)>,
     pending: VecDeque<(Hash, Option<String>)>,
     busy: bool,
     received: usize,
@@ -92,15 +94,19 @@ impl Exchange {
     }
 }
 impl Peer {
-    fn dispatch_chat(&mut self, wire: Wire) {
+    fn dispatch_chat(&mut self, wire: Wire, revision: Revision) -> bool {
         if self.joined {
-            self.link.control(wire);
+            if self.link.ctrl.try_send((wire, None)).is_ok() {
+                return true;
+            }
+            self.link.conn.close(1u32.into(), b"slow peer");
         } else {
             if self.chat.waiting.len() == 32 {
                 self.chat.waiting.pop_front();
             }
-            self.chat.waiting.push_back(wire);
+            self.chat.waiting.push_back((wire, revision));
         }
+        false
     }
 }
 impl Mesh {
@@ -133,8 +139,13 @@ impl Mesh {
         if self.ui.persistent && !self.net.ticket.live_only() && !ids.is_empty() {
             peer.chat.catchup = Some(paging::Catchup::new(self.archive.begin_catchup()));
         }
-        for wire in std::mem::take(&mut peer.chat.waiting) {
-            peer.dispatch_chat(wire);
+        for (wire, revision) in std::mem::take(&mut peer.chat.waiting) {
+            if peer.dispatch_chat(wire, revision) {
+                let _ = self
+                    .ui
+                    .events
+                    .try_send(Output::Receipt(Notice::History(vec![revision])));
+            }
         }
         peer.chat.advertised = Some((Instant::now(), ids.clone()));
         peer.offer_graph(&self.archive.graph);
@@ -475,39 +486,64 @@ impl Mesh {
         crate::wake_background();
     }
     pub(super) fn post(&mut self, name: String, text: String, image: &[u8], reply: Option<Hash>) {
-        if self.archive.repairing() {
-            self.chat_error("Dokonči obnovu historie před odesláním zprávy.");
-            return;
+        if let Err(e) = self.publish_post(&name, &text, image, reply, false) {
+            self.chat_error(&format!("Zprávu nelze odeslat. {e}"));
         }
-        let Ok(raw) = self.archive.create(&name, &text, image, reply) else {
-            self.chat_error("Původní zpráva už není dostupná.");
-            return;
+    }
+    pub(super) fn publish_post(
+        &mut self,
+        name: &str,
+        text: &str,
+        image: &[u8],
+        reply: Option<Hash>,
+        file: bool,
+    ) -> Result<()> {
+        ensure!(
+            !self.archive.repairing(),
+            "Dokonči obnovu historie před odesláním zprávy."
+        );
+        let raw = if file {
+            self.archive.create_post(name, text, image, reply, true)?
+        } else {
+            self.archive.create(name, text, image, reply)?
         };
-        let post = match self.archive.insert(raw.clone(), Origin::Local) {
-            Ok(Some(post)) => post,
-            Ok(None) => {
-                self.chat_error("Zprávu nelze uložit.");
-                return;
-            }
-            Err(e) => {
-                self.chat_error(&format!("Zprávu nelze odeslat. {e}"));
-                return;
-            }
-        };
-        let hash = archive::digest(&raw);
-        for peer in self.peers.values_mut() {
-            let wire = if image.is_empty() {
-                Wire::Signed((*raw).clone())
-            } else {
-                Wire::Photo(hash)
-            };
-            if self.net.ticket.live_only() {
-                peer.chat.publish(post.details.id, hash);
-            }
-            peer.dispatch_chat(wire);
-        }
+        let post = self
+            .archive
+            .insert(raw.clone(), Origin::Local)?
+            .context("Zprávu nelze uložit.")?;
+        self.dispatch_document(Revision::of(&post), &raw, !image.is_empty());
         self.sync_history();
         self.show_post(post);
+        Ok(())
+    }
+    pub(super) fn dispatch_document(&mut self, revision: Revision, raw: &Frame, image: bool) {
+        let hash = archive::digest(raw);
+        let mut targets = Vec::new();
+        let mut queued = false;
+        let mut failed = false;
+        for (id, peer) in &mut self.peers {
+            if self.archive.is_blocked(peer.chat.key, peer.chat.device) {
+                continue;
+            }
+            let wire = if image || archive::bulk_text(raw) {
+                Wire::Photo(hash)
+            } else {
+                Wire::Signed((**raw).clone())
+            };
+            if self.net.ticket.live_only() {
+                peer.chat.publish(revision.id, hash);
+            }
+            targets.push((peer.chat.key, self.room.members[id].name.clone()));
+            let posted = peer.dispatch_chat(wire, revision);
+            queued |= posted;
+            failed |= peer.joined && !posted;
+        }
+        let _ = self.ui.events.try_send(Output::Receipt(Notice::Dispatch {
+            revision,
+            targets,
+            queued,
+            failed,
+        }));
     }
     pub(super) fn change(&mut self, change: archive::Change) -> Result<()> {
         use archive::Change::*;
@@ -515,7 +551,7 @@ impl Mesh {
             Reply(id, text, image) => {
                 self.post(
                     self.room.members[&self.me].name.clone(),
-                    text.trim().to_owned(),
+                    text,
                     image.as_deref().map_or(&[], Vec::as_slice),
                     Some(id),
                 );
@@ -528,17 +564,22 @@ impl Mesh {
                     Some(Wire::Reaction(data)),
                 )
             }
-            Edit(id, _) | Delete(id) => {
-                let text = if let Edit(_, ref body) = change {
-                    Some(body.as_str())
-                } else {
-                    None
+            Edit(id, _) | Delete(id) | StopSharing(id) => {
+                let raw = match change {
+                    StopSharing(_) => self.archive.stop_sharing(id)?,
+                    Edit(_, ref body) => self.archive.revise(id, Some(body))?,
+                    Delete(_) => self.archive.revise(id, None)?,
+                    _ => unreachable!(),
                 };
-                let raw = self.archive.revise(id, text)?;
                 let post = self.archive.insert(raw.clone(), Origin::Local)?;
-                // Captions with a raster use the bounded history transfer.
+                if matches!(change, StopSharing(_))
+                    || post.as_ref().is_some_and(|p| p.details.deleted)
+                {
+                    self.clear_file_sources();
+                }
+                // Use bounded history transfer for images and large UTF-8 documents.
                 let wire = post.as_ref().map(|p| {
-                    if p.image.is_some() {
+                    if p.image.is_some() || archive::bulk_text(&raw) {
                         Wire::Photo(archive::digest(&raw))
                     } else {
                         Wire::Signed((*raw).clone())
@@ -549,10 +590,14 @@ impl Mesh {
         };
         let post = post.context("Změnu zprávy nelze uložit.")?;
         if let Some(wire) = wire {
-            for p in self
+            let announce = !post.details.deleted && !matches!(wire, Wire::Reaction(_));
+            let revision = Revision::of(&post);
+            let mut targets = Vec::new();
+            let (mut queued, mut failed) = (false, false);
+            for (who, p) in self
                 .peers
-                .values_mut()
-                .filter(|p| p.joined && p.chat.enabled)
+                .iter_mut()
+                .filter(|(_, p)| p.joined && p.chat.enabled)
             {
                 if self.net.ticket.live_only() {
                     if !post.details.deleted
@@ -569,7 +614,22 @@ impl Mesh {
                         p.chat.publish(post.details.id, hash);
                     }
                 }
-                p.link.control(wire.clone());
+                if announce {
+                    targets.push((p.chat.key, self.room.members[who].name.clone()));
+                    let ok = p.dispatch_chat(wire.clone(), revision);
+                    queued |= ok;
+                    failed |= !ok;
+                } else {
+                    p.link.control(wire.clone());
+                }
+            }
+            if announce {
+                let _ = self.ui.events.try_send(Output::Receipt(Notice::Dispatch {
+                    revision,
+                    targets,
+                    queued,
+                    failed,
+                }));
             }
         }
         self.sync_history();
@@ -655,6 +715,10 @@ impl Mesh {
         if peer.serial != serial || !peer.joined || !peer.chat.enabled {
             return;
         }
+        if ids.first() == Some(&file_transfer::MARKER) {
+            self.serve_file(who, &ids, reply);
+            return;
+        }
         let chat = &mut peer.chat;
         if self.archive.is_blocked(chat.key, chat.device)
             || (self.net.ticket.live_only() && (ids.len() != 1 || !chat.offered(ids[0])))
@@ -680,8 +744,16 @@ impl Mesh {
             return;
         }
         chat.sent += response.size;
+        let events = self.ui.events.clone();
         tokio::task::spawn_blocking(move || {
-            let _ = reply.send(response.encode().ok());
+            if let Ok((packet, sent)) = response.encode_report() {
+                if reply.send(Some(packet)).is_ok() && !sent.is_empty() {
+                    let _ = events.try_send(Output::Receipt(Notice::History(sent)));
+                    crate::wake_background();
+                }
+            } else {
+                let _ = reply.send(None);
+            }
         });
     }
     pub(super) fn download(&mut self) {

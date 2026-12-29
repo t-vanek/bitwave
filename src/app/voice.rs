@@ -23,7 +23,7 @@ fn devices(ui: &mut Ui, title: &str, list: &List) -> Option<usize> {
             } else {
                 Icon::Speaker
             },
-            MINT,
+            swatch().accent,
         );
         settings_ui::heading(ui, title);
     });
@@ -56,7 +56,7 @@ fn fader(ui: &mut Ui, title: &str, setting: &AtomicU8, max: u8) {
         ui.spacing_mut().item_spacing.x = 4.;
         ui.add_sized(
             [74., 28.],
-            Label::new(RichText::new(title).color(SUB)).halign(Align::Min),
+            Label::new(RichText::new(title).color(swatch().sub)).halign(Align::Min),
         );
         ui.spacing_mut().slider_width = ui.available_width() - 77.;
         if ui
@@ -187,17 +187,21 @@ impl BitWave {
             "Mikrofon je vypnutý".into()
         };
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Test mikrofonu").size(16.).color(TEXT));
+            ui.label(
+                RichText::new("Test mikrofonu")
+                    .size(16.)
+                    .color(swatch().text),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(msg).color(if live || recording || playing {
-                    MINT
+                    swatch().accent
                 } else {
-                    SUB
+                    swatch().sub
                 }));
             });
         });
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 9.), Sense::hover());
-        ui.painter().rect_filled(r, 4, BG);
+        ui.painter().rect_filled(r, 4, swatch().bg);
         let fill = if playing {
             progress
         } else if live || recording {
@@ -209,7 +213,11 @@ impl BitWave {
             ui.painter().rect_filled(
                 Rect::from_min_size(r.min, vec2(r.width() * fill, r.height())),
                 4,
-                if level > 0.9 && !playing { ROSE } else { MINT },
+                if level > 0.9 && !playing {
+                    ROSE
+                } else {
+                    swatch().accent
+                },
             );
         }
         if (live || recording || playing || ready)
@@ -222,7 +230,9 @@ impl BitWave {
             if ui
                 .add_sized(
                     [width, 36.],
-                    Button::new("Zastavit test").corner_radius(8).fill(FIELD),
+                    Button::new("Zastavit test")
+                        .corner_radius(radius(8))
+                        .fill(swatch().field),
                 )
                 .clicked()
             {
@@ -239,9 +249,9 @@ impl BitWave {
                 if ui
                     .add_sized(
                         [w, 36.],
-                        Button::new(RichText::new(title).color(MINT))
-                            .corner_radius(8)
-                            .fill(FIELD),
+                        Button::new(RichText::new(title).color(swatch().accent))
+                            .corner_radius(radius(8))
+                            .fill(swatch().field),
                     )
                     .clicked()
                 {
@@ -249,7 +259,10 @@ impl BitWave {
                 }
                 if ready
                     && ui
-                        .add_sized([w, 36.], Button::new("Přehrát znovu").corner_radius(8))
+                        .add_sized(
+                            [w, 36.],
+                            Button::new("Přehrát znovu").corner_radius(radius(8)),
+                        )
                         .clicked()
                     && let Err(e) = self
                         .voice
@@ -271,7 +284,7 @@ impl BitWave {
         };
         ui.label(
             RichText::new(hint)
-                .color(if live { MINT } else { SUB })
+                .color(if live { swatch().accent } else { swatch().sub })
                 .size(13.),
         );
     }
@@ -320,15 +333,25 @@ impl BitWave {
                     (Noise::Neural, "AI · RNNoise"),
                 ] {
                     let selected = settings.noise == mode;
-                    let button =
-                        Button::new(RichText::new(label).color(if selected { MINT } else { TEXT }))
-                            .fill(if selected {
-                                Color32::from_rgb(35, 68, 71)
-                            } else {
-                                FIELD
-                            })
-                            .stroke(Stroke::new(1_f32, if selected { MINT } else { BORDER }))
-                            .corner_radius(8);
+                    let button = Button::new(RichText::new(label).color(if selected {
+                        swatch().accent
+                    } else {
+                        swatch().text
+                    }))
+                    .fill(if selected {
+                        swatch().selected
+                    } else {
+                        swatch().field
+                    })
+                    .stroke(Stroke::new(
+                        1_f32,
+                        if selected {
+                            swatch().accent
+                        } else {
+                            swatch().border
+                        },
+                    ))
+                    .corner_radius(radius(8));
                     if ui
                         .add_sized(
                             [if mode == Noise::Neural { 110. } else { 77. }, 32.],
@@ -364,8 +387,8 @@ impl BitWave {
                     !active,
                     Button::new("Obnovit výchozí")
                         .min_size(vec2(165., 36.))
-                        .fill(FIELD)
-                        .corner_radius(9),
+                        .fill(swatch().field)
+                        .corner_radius(radius(9)),
                 )
                 .clicked()
             {
@@ -391,8 +414,8 @@ impl BitWave {
                     !active,
                     Button::new("Obnovit zařízení")
                         .min_size(vec2(165., 36.))
-                        .fill(FIELD)
-                        .corner_radius(9),
+                        .fill(swatch().field)
+                        .corner_radius(radius(9)),
                 )
                 .clicked()
             {

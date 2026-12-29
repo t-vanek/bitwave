@@ -41,19 +41,33 @@ static std::mutex initLock;
 static UINT users = 0;
 static ID3D12Device *device = nullptr;
 static ID3D12CommandQueue *displayQueue = nullptr;
+#include "vram.h"
+#include "health.h"
 struct DeviceUser {
+    // Intrusive fallback when even allocating a completion event fails.
+    DeviceUser *nextDrop = nullptr;
+    void (*retryDrop)(DeviceUser *) noexcept = nullptr;
     DeviceUser(const DeviceUser &) = delete;
     DeviceUser &operator=(const DeviceUser &) = delete;
     DeviceUser() {
         std::lock_guard lock(initLock);
-        if (!users) {
+        VALID(!media71::detached);
+        if (users) {
+            if (FAILED(device->GetDeviceRemovedReason()))
+                media71::removed();
+            VALID(!media71::lost.load());
+        } else {
             ComPtr<ID3D12Device> d = boundDevice;
             ComPtr<ID3D12CommandQueue> q = boundQueue;
             if (!d) {
                 CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&d)));
                 D3D12_COMMAND_QUEUE_DESC desc = {};
                 CHECK(d->CreateCommandQueue(&desc, IID_PPV_ARGS(&q)));
+                media71::lost = false;
             }
+            if (FAILED(d->GetDeviceRemovedReason()))
+                media71::removed();
+            VALID(!media71::lost.load());
             device = d.Detach();
             displayQueue = q.Detach();
         }
@@ -62,6 +76,7 @@ struct DeviceUser {
     ~DeviceUser() {
         std::lock_guard lock(initLock);
         if (!--users) {
+            vram::reset();
             displayQueue->Release();
             device->Release();
             displayQueue = nullptr;
@@ -70,15 +85,20 @@ struct DeviceUser {
     }
 };
 API int oz_set_device(ID3D12Device *d, ID3D12CommandQueue *q) {
+    media71::retryRetirements();
     std::lock_guard lock(initLock);
-    if (users || boundDevice || !d || !q)
+    if (media71::busy() || boundDevice || media71::detached || !d || !q || FAILED(d->GetDeviceRemovedReason()))
         return 0;
     boundDevice = d;
     boundQueue = q;
+    media71::lost = false;
     return 1;
 }
 #include "gpu.h"
-struct Frame {
+// A picture retained by the encoding worker can outlive its capture pool.
+// Count the allocation once, independently of the number of shared owners.
+struct Frame : DeviceUser {
+    Frame(Tex image, UINT width, UINT height) : tex(std::move(image)), w(width), h(height) {}
     Tex tex;
     UINT w, h;
     ComPtr<ID3D12Fence> ready;
@@ -91,6 +111,7 @@ static DXGI_FORMAT videoFormat(UINT color) {
     return color == SDR8 ? DXGI_FORMAT_NV12 : DXGI_FORMAT_P010;
 }
 struct Encoder : DeviceUser {
+    std::shared_ptr<WaitCache> waits = std::make_shared<WaitCache>();
     ComPtr<ID3D12VideoDevice3> vd;
     D3D12_VIDEO_ENCODER_AV1_PROFILE avProfile = {};
     D3D12_VIDEO_ENCODER_AV1_LEVEL_TIER_CONSTRAINTS avLevel = {};
@@ -209,6 +230,7 @@ struct Encoder : DeviceUser {
         hd.pResolutionList = &res;
         CHECK(vd->CreateVideoEncoderHeap(&hd, IID_PPV_ARGS(&heap)));
         allocate(support.SupportFlags);
+        ++vram::encoders;
     }
 #include "encode.h"
 };
@@ -268,11 +290,12 @@ static bool encodeTest(Encoder &e, Picture frame) {
         Sleep(1);
     return key != 0;
 }
-static void decodeTest(Decoder &d, Bytes &bytes, bool key, UINT w, UINT h, Tex &image, UINT mode = SDR8) {
+static Tex decodeTest(Decoder &d, Bytes &bytes, bool key, UINT w, UINT h, Tex &image, UINT mode = SDR8) {
     VALID(d.push(bytes.data(), int(bytes.size()), key, w, h, mode));
     Tex hdr;
     while (!d.pop(&image, &hdr))
         Sleep(1);
+    return hdr;
 }
 int main(int argc, char **argv) {
     ComPtr<ID3D12Debug> debug;
@@ -339,18 +362,27 @@ int main(int argc, char **argv) {
         for (UINT mode : {SDR10, HDR10}) {
             Encoder enc(3840, 2160, 60, 80, mode);
             Capture source(nullptr, 3840, 2160, mode);
-            for (int i = 0; i < 6; i++) {
+            for (int i = 0; i < (mode == HDR10 ? 8 : 6); i++) {
+                if (i == 6) {
+                    oz_hdr71(&decoder, 0);
+                    VALID(!media71::hdrHeld.load());
+                } else if (i == 7) {
+                    oz_hdr71(&decoder, 1);
+                }
                 auto pixels = source.scale(1 + i % 2);
                 CHECK(enc.cmd.queue->Wait(pixels->ready.Get(), pixels->point));
                 bool key = encodeTest(enc, pixels);
                 Tex view;
-                decodeTest(decoder, enc.packet, key, 3840, 2160, view, mode);
+                Tex hdr = decodeTest(decoder, enc.packet, key, 3840, 2160, view, mode);
                 uint8_t c[4] = {};
                 VALID(oz_pixel(view.Get(), 16, 16, c));
                 printf("4K mode %u frame %u: SDR RGB %u %u %u", mode, i, c[0], c[1], c[2]);
-                if (mode == HDR10) {
+                if (mode == HDR10 && i == 6) {
+                    VALID(!hdr && !media71::hdrHeld.load() && c[0] > 245 && c[1] > 245 && c[2] > 245);
+                } else if (mode == HDR10) {
+                    VALID(hdr);
                     if (argc == 3) {
-                        auto image = decoder.slots[(decoder.head - 1) % Depth].display.hdr.Get();
+                        auto image = hdr.Get();
                         const UINT64 serial = i + 1;
                         int result = check.present(image, serial);
                         VALID(result == 1 || result == 2);
@@ -364,15 +396,12 @@ int main(int argc, char **argv) {
                         }
                     }
                     uint16_t half[4] = {};
-                    VALID(decoder.slots[(decoder.head - 1) % Depth].display.hdr &&
-                          oz_pixel(decoder.slots[(decoder.head - 1) % Depth].display.hdr.Get(), 16, 16,
-                                   (uint8_t *)half));
+                    VALID(oz_pixel(hdr.Get(), 16, 16, (uint8_t *)half));
                     printf(" scRGB %x %x %x", half[0], half[1], half[2]);
                     for (UINT j = 0; j < 3; j++)
                         VALID(half[j] > 0x4900 && half[j] < 0x4b80 && c[j] > 245);
                 } else
-                    VALID(!decoder.slots[(decoder.head - 1) % Depth].display.hdr &&
-                          abs(int(c[0]) - (i % 2 ? 230 : 120)) < 24);
+                    VALID(!hdr && abs(int(c[0]) - (i % 2 ? 230 : 120)) < 24);
                 puts("");
             }
         }

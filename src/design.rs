@@ -1,21 +1,74 @@
 use eframe::egui::*;
 
-pub const CARD: Color32 = Color32::from_rgb(30, 36, 52);
-pub const INPUT: Color32 = Color32::from_rgb(18, 23, 35);
-pub const SELECTED: Color32 = Color32::from_rgb(28, 57, 60);
-pub const ACTION: Color32 = Color32::from_rgb(43, 51, 72);
-pub const BG: Color32 = Color32::from_rgb(16, 19, 29);
-pub const PANEL: Color32 = Color32::from_rgb(23, 27, 40);
-pub const FIELD: Color32 = Color32::from_rgb(32, 38, 55);
-pub const BORDER: Color32 = Color32::from_rgb(51, 58, 79);
-pub const TEXT: Color32 = Color32::from_rgb(242, 246, 255);
-pub const SUB: Color32 = Color32::from_rgb(163, 174, 199);
-pub const MINT: Color32 = Color32::from_rgb(102, 235, 199);
-pub const INK: Color32 = Color32::from_rgb(8, 38, 38);
+mod acrylic;
+pub use acrylic::{acrylic, acrylic_panel, set_aurora_phase};
+#[path = "fluent_colors.rs"]
+mod fluent_colors;
+mod surfaces;
+pub use surfaces::*;
+mod theme;
+pub use theme::*;
+
 pub const IRIS: Color32 = Color32::from_rgb(167, 156, 255);
 pub const AMBER: Color32 = Color32::from_rgb(250, 195, 124);
 pub const ROSE: Color32 = Color32::from_rgb(255, 144, 157);
-pub const LILAC: Color32 = Color32::from_rgb(70, 62, 132);
+
+/// Use the same contrast, selection and focus states in custom panels,
+/// native egui controls, menus, tooltips and dialogs.
+pub fn visuals() -> Visuals {
+    let mut v = Visuals::dark();
+    v.window_fill = swatch().panel;
+    v.panel_fill = swatch().bg;
+    v.window_stroke = Stroke::new(1_f32, swatch().border);
+    v.window_corner_radius = radius(14).into();
+    v.menu_corner_radius = 8.into();
+    v.hyperlink_color = swatch().accent;
+    v.window_shadow = window_shadow();
+    v.popup_shadow = window_shadow();
+    v.widgets.inactive.fg_stroke.color = swatch().text;
+    v.widgets.noninteractive.fg_stroke.color = swatch().sub;
+    v.selection.stroke = Stroke::new(1_f32, swatch().accent);
+    v.extreme_bg_color = swatch().input;
+    v.slider_trailing_fill = true;
+    v.selection.bg_fill = swatch().input.lerp_to_gamma(swatch().accent, 0.34);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, swatch().border);
+    v.widgets.noninteractive.bg_fill = swatch().input;
+    v.widgets.inactive.bg_fill = swatch().input;
+    v.widgets.inactive.bg_stroke = Stroke::new(1_f32, swatch().control_border());
+    v.widgets.inactive.weak_bg_fill = swatch().action;
+    v.widgets.hovered.weak_bg_fill = swatch().action.lerp_to_gamma(swatch().accent, 0.09);
+    v.widgets.hovered.bg_stroke = Stroke::new(1_f32, swatch().accent);
+    v.widgets.active.bg_stroke = Stroke::new(1_f32, swatch().accent);
+    v.widgets.active.weak_bg_fill = swatch().selected;
+    v.widgets.active.fg_stroke.color = swatch().accent;
+    v.widgets.inactive.corner_radius = 4.into();
+    v.widgets.hovered.corner_radius = 4.into();
+    v.widgets.active.corner_radius = 4.into();
+    if swatch().fluent {
+        v.widgets.open.corner_radius = 4.into();
+        v.widgets.noninteractive.corner_radius = 2.into();
+        v.widgets.hovered.fg_stroke.color = swatch().text;
+        v.widgets.open.bg_fill = swatch().selected;
+        v.widgets.open.weak_bg_fill = swatch().selected;
+        v.widgets.open.bg_stroke = Stroke::new(1_f32, swatch().accent);
+        v.widgets.open.fg_stroke.color = swatch().accent;
+        v.widgets.hovered.bg_fill = swatch().field;
+        v.widgets.active.bg_fill = swatch().selected;
+        v.warn_fg_color = AMBER;
+        v.error_fg_color = swatch().danger;
+    }
+    v.handle_shape = style::HandleShape::Circle;
+    v
+}
+
+pub fn window_shadow() -> epaint::Shadow {
+    epaint::Shadow {
+        offset: [0, 6],
+        blur: 23,
+        spread: 1,
+        color: Color32::from_black_alpha(95),
+    }
+}
 
 pub fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
@@ -25,21 +78,21 @@ pub fn text(p: &Painter, x: f32, y: f32, s: &str, size: f32, color: Color32) {
         pos2(x, y),
         Align2::LEFT_CENTER,
         s,
-        FontId::proportional(size),
+        display_font(p, size),
         color,
     );
 }
 pub fn center(p: &Painter, at: Pos2, s: &str, size: f32, color: Color32) {
-    p.text(
-        at,
-        Align2::CENTER_CENTER,
-        s,
-        FontId::proportional(size),
-        color,
-    );
+    p.text(at, Align2::CENTER_CENTER, s, display_font(p, size), color);
 }
 pub fn panel(p: &Painter, r: Rect, rad: u8, bg: Color32, border: Color32) {
-    p.rect(r, rad, bg, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+    p.rect(
+        r,
+        radius(rad),
+        bg,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
 }
 
 fn waveform(p: &Painter, at: Pos2, u: f32, c: Color32) {
@@ -49,26 +102,41 @@ fn waveform(p: &Painter, at: Pos2, u: f32, c: Color32) {
     }
 }
 pub fn brand_mark(p: &Painter, x: f32, y: f32) {
-    p.rect_filled(rect(x, y - 16., 32., 32.), 10, MINT);
-    waveform(p, pos2(x + 16., y), 1., INK);
+    p.rect_filled(rect(x, y - 16., 32., 32.), radius(10), swatch().accent);
+    waveform(p, pos2(x + 16., y), 1., swatch().ink);
 }
 pub fn brand(p: &Painter, x: f32, y: f32) {
     brand_mark(p, x, y);
-    text(p, x + 40., y - 1., "BitWave", 18., TEXT);
+    text(p, x + 40., y - 1., "BitWave", 18., swatch().text);
 }
 pub fn color(id: u32) -> Color32 {
-    [MINT, IRIS, AMBER, ROSE, Color32::from_rgb(133, 199, 255)][id as usize % 5]
+    [
+        swatch().accent,
+        IRIS,
+        AMBER,
+        ROSE,
+        Color32::from_rgb(133, 199, 255),
+    ][id as usize % 5]
 }
 pub fn avatar(p: &Painter, at: Pos2, name: &str, id: u32) {
+    avatar_sized(p, at, name, id, 34.);
+}
+
+pub fn avatar_sized(p: &Painter, at: Pos2, name: &str, id: u32, side: f32) {
     let c = color(id);
-    p.circle_filled(at, 17., c.gamma_multiply(0.17));
+    if swatch().fluent {
+        let r = Rect::from_center_size(at, Vec2::splat(side));
+        p.rect_filled(r, 3, swatch().bg.lerp_to_gamma(c, 0.24));
+    } else {
+        p.circle_filled(at, side / 2., c.gamma_multiply(0.17));
+    }
     let letter = name
         .chars()
         .next()
         .unwrap_or('?')
         .to_uppercase()
         .to_string();
-    center(p, at, &letter, 17., c);
+    center(p, at, &letter, side * 0.5, c);
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +151,7 @@ pub enum Icon {
     Bell,
     Network,
     Update,
+    Download,
     Push,
     Settings,
     AppSettings,
@@ -91,6 +160,7 @@ pub enum Icon {
     Mic,
     Mute,
     Display,
+    Performance,
     Phone,
     Exit,
     Image,
@@ -99,6 +169,7 @@ pub enum Icon {
     Edit,
     Trash,
     Search,
+    Folder,
     Pin,
     History,
     Storage,
@@ -108,9 +179,11 @@ pub enum Icon {
     Plus,
     Check,
     Expand,
+    More,
+    Link,
 }
 pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
-    let stroke = Stroke::new(1.7_f32, c);
+    let stroke = Stroke::new(if swatch().fluent { 1.4_f32 } else { 1.7_f32 }, c);
     let path = |pts: &[(f32, f32)]| {
         p.add(Shape::line(
             pts.iter().map(|(x, y)| at + vec2(*x, *y)).collect(),
@@ -126,6 +199,35 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
         );
     };
     match kind {
+        Icon::More => {
+            for dx in [-6., 0., 6.] {
+                p.circle_filled(at + vec2(dx, 0.), 1.65, c);
+            }
+        }
+        Icon::Link => {
+            path(&[
+                (-5., -1.),
+                (-8., 2.),
+                (-8., 5.),
+                (-5., 8.),
+                (-2., 8.),
+                (1., 5.),
+            ]);
+            path(&[
+                (5., 1.),
+                (8., -2.),
+                (8., -5.),
+                (5., -8.),
+                (2., -8.),
+                (-1., -5.),
+            ]);
+            path(&[(-3., 3.), (3., -3.)]);
+        }
+        Icon::Download => {
+            path(&[(0., -9.), (0., 3.)]);
+            path(&[(-5., -2.), (0., 3.), (5., -2.)]);
+            path(&[(-8., 4.), (-8., 8.), (8., 8.), (8., 4.)]);
+        }
         Icon::Sidebar => {
             outline(-9., -7., 18., 14., 2);
             path(&[(-3., -7.), (-3., 7.)]);
@@ -146,6 +248,22 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
         Icon::Close => {
             path(&[(-5., -5.), (5., 5.)]);
             path(&[(-5., 5.), (5., -5.)]);
+        }
+        Icon::Folder => {
+            path(&[
+                (-9., -5.),
+                (-8., -7.),
+                (-3., -7.),
+                (0., -4.),
+                (8., -4.),
+                (9., -3.),
+                (9., 6.),
+                (8., 7.),
+                (-8., 7.),
+                (-9., 6.),
+                (-9., -5.),
+            ]);
+            path(&[(-9., -1.), (9., -1.)]);
         }
         Icon::Storage => {
             outline(-8., -7., 16., 6., 2);
@@ -270,6 +388,14 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
             path(&[(-7., 4.), (-8., 4.), (-8., -8.), (3., -8.), (3., -7.)]);
         }
         Icon::Check => path(&[(-7., 0.), (-2., 5.), (8., -6.)]),
+        Icon::Performance => path(&[
+            (-9., 1.),
+            (-5., 1.),
+            (-2., -7.),
+            (2., 7.),
+            (5., 1.),
+            (9., 1.),
+        ]),
         Icon::Display => {
             outline(-9., -7., 18., 12., 2);
             path(&[(0., 5.), (0., 8.)]);
@@ -439,12 +565,16 @@ pub fn button_response(
         .allocate_rect(r, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
+    let hover = if ui.style().animation_time > 0. {
+        ui.ctx()
+            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.10)
+    } else {
+        u8::from(response.hovered()) as f32
+    };
     let fill = if response.is_pointer_button_down_on() {
         bg.gamma_multiply(0.8)
-    } else if response.hovered() {
-        bg.lerp_to_gamma(Color32::WHITE, 0.09)
     } else {
-        bg
+        bg.lerp_to_gamma(Color32::WHITE, 0.10 * hover)
     };
     panel(
         p,
@@ -493,33 +623,29 @@ pub fn field(
 ) -> Response {
     let id = ui.make_persistent_id(hint);
     let focus = ui.memory(|m| m.has_focus(id));
-    if hint == "Napiš zprávu…" {
-        let inner = r.shrink2(vec2(14., 0.));
-        let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
-        return crate::emoji::edit(&mut child, value, |edit| {
-            edit.id(id)
-                .frame(false)
-                .margin(0)
-                .desired_width(inner.width())
-                .min_size(inner.size())
-                .vertical_align(Align::Center)
-                .hint_text(RichText::new(hint).color(SUB))
-                .char_limit(limit)
-        });
-    }
-    panel(ui.painter(), r, 9, INPUT, if focus { MINT } else { BORDER });
+    panel(
+        ui.painter(),
+        r,
+        9,
+        swatch().input,
+        if focus {
+            swatch().accent
+        } else {
+            swatch().control_border()
+        },
+    );
     ui.place(
         r.shrink2(vec2(14., 0.)),
         TextEdit::singleline(value)
             .id(id)
             .frame(false)
             .font(FontId::proportional(16.))
-            .text_color(TEXT)
+            .text_color(swatch().text)
             .password(secret)
             .margin(0)
             .desired_width(r.width() - 28.)
             .vertical_align(Align::Center)
-            .hint_text(RichText::new(hint).color(SUB))
+            .hint_text(RichText::new(hint).color(swatch().sub))
             .char_limit(limit),
     )
 }
@@ -527,7 +653,7 @@ pub fn field(
 /// Single-line labels share one truncation rule, including long UTF-8 room names.
 pub fn fit_text(p: &Painter, r: Rect, s: &str, size: f32, color: Color32) {
     let mut job =
-        epaint::text::LayoutJob::simple_singleline(s.to_owned(), FontId::proportional(size), color);
+        epaint::text::LayoutJob::simple_singleline(s.to_owned(), display_font(p, size), color);
     job.wrap.max_width = r.width().max(1.);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -539,20 +665,20 @@ pub fn fit_text(p: &Painter, r: Rect, s: &str, size: f32, color: Color32) {
     );
 }
 
-pub fn hero(p: &Painter, r: Rect) {
+pub fn hero(p: &Painter, r: Rect, phase: f32) {
     let p = &p.with_clip_rect(r);
     let at = r.center() - vec2(0., 42.);
     let unit = (r.width() / 454.)
         .min((r.height() - 94.) / 420.)
         .clamp(0.55, 1.08);
-    let base = INPUT;
+    let base = swatch().input;
     p.rect_filled(r, 0, base);
-    for n in (1..=90).rev() {
-        let f = n as f32 / 90.;
+    for n in (1..=32).rev() {
+        let f = n as f32 / 32.;
         p.circle_filled(
             at,
             210. * unit * f,
-            base.lerp_to_gamma(LILAC, (1. - f).powi(2) * 0.66),
+            base.lerp_to_gamma(swatch().selected, (1. - f).powi(2) * 0.95),
         );
     }
     for i in -12..=12 {
@@ -571,11 +697,11 @@ pub fn hero(p: &Painter, r: Rect) {
         );
     }
     for (radius, a, size, c) in [
-        (160., 3.68, 8., MINT),
+        (160., 3.68, 8., swatch().accent),
         (120., 5.73, 11., IRIS),
-        (160., 1.02, 6., MINT),
+        (160., 1.02, 6., swatch().accent),
         (120., 2.35, 5., IRIS),
-        (203., -1.2, 3., MINT),
+        (203., -1.2, 3., swatch().accent),
     ] {
         let pt = at + Vec2::angled(a) * radius * unit;
         p.circle_filled(pt, (size + 7.) * unit, c.gamma_multiply(0.13));
@@ -585,7 +711,8 @@ pub fn hero(p: &Painter, r: Rect) {
         let points = (0..180)
             .map(|i| {
                 let x = (i as f32 - 90.) * 3.5;
-                let y = (x / 39. + j as f32 * 0.117).sin() * (14. + (x / 70.).cos().abs() * 21.)
+                let y = (x / 39. + j as f32 * 0.117 + phase).sin()
+                    * (14. + (x / 70.).cos().abs() * 21.)
                     + j as f32 * 2.
                     - 14.;
                 at + vec2(x, y) * unit
@@ -595,47 +722,68 @@ pub fn hero(p: &Painter, r: Rect) {
             points,
             Stroke::new(
                 1.1_f32,
-                IRIS.lerp_to_gamma(MINT, j as f32 / 14.)
+                IRIS.lerp_to_gamma(swatch().accent, j as f32 / 14.)
                     .gamma_multiply(0.53),
             ),
         ));
     }
-    p.circle_filled(at, 67. * unit, Color32::from_rgb(24, 28, 49));
+    p.circle_filled(at, 67. * unit, swatch().panel);
     p.circle_stroke(at, 67. * unit, Stroke::new(1.5_f32, IRIS));
-    waveform(p, at, 3.55 * unit, MINT);
-    center(p, pos2(at.x, r.bottom() - 55.), "Na jedné vlně", 26., TEXT);
+    waveform(p, at, 3.55 * unit, swatch().accent);
+    center(
+        p,
+        pos2(at.x, r.bottom() - 55.),
+        "Na jedné vlně",
+        26.,
+        swatch().text,
+    );
     center(
         p,
         pos2(at.x, r.bottom() - 24.),
         "Chat, hlas a sdílení obrazovky",
         16.,
-        SUB,
+        swatch().sub,
     );
 }
 
+/// A short pulse on pointer entry, no animation timer after it settles.
+pub fn hover_phase(ui: &Ui, key: &str, r: Rect, moving: bool) -> f32 {
+    if !moving || ui.style().animation_time == 0. {
+        return 0.;
+    }
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(ui.id().with(key), ui.rect_contains_pointer(r), 0.56);
+    t * std::f32::consts::TAU
+}
+
+pub fn welcome_wave(ui: &Ui, at: Pos2, moving: bool) {
+    let p = ui.painter();
+    let phase = hover_phase(
+        ui,
+        "empty-wave",
+        Rect::from_center_size(at, vec2(188., 56.)),
+        moving,
+    );
+    for n in 0..=28 {
+        let d = n as f32 - 14.;
+        let power = 1. - (d.abs() / 15.).powf(1.3);
+        let half = 2. + power * (4. + 12. * (d * 0.68 + phase).cos().powi(2));
+        let color = swatch()
+            .sub
+            .lerp_to_gamma(swatch().accent, power)
+            .gamma_multiply(0.30 + power * 0.70);
+        p.rect_filled(
+            rect(at.x + d * 6. - 1.7, at.y - half, 3.4, half * 2.),
+            3,
+            color,
+        );
+    }
+}
+
+#[path = "app_icon.rs"]
+mod shared_icon;
 pub fn app_icon() -> IconData {
-    let mut rgba = Vec::new();
-    for y in 0..64i32 {
-        for x in 0..64i32 {
-            let dx = ((x - 32).abs() - 18).max(0);
-            let dy = ((y - 32).abs() - 18).max(0);
-            let bar = [10, 24, 40, 20, 12]
-                .iter()
-                .enumerate()
-                .any(|(i, h)| (x - 16 - i as i32 * 8).abs() <= 2 && (y - 32).abs() <= h / 2);
-            let c = if dx * dx + dy * dy > 180 {
-                Color32::TRANSPARENT
-            } else if bar {
-                INK
-            } else {
-                MINT
-            };
-            rgba.extend(c.to_array());
-        }
-    }
-    IconData {
-        rgba,
-        width: 64,
-        height: 64,
-    }
+    let palette = swatch();
+    shared_icon::app_icon(palette.ink, palette.accent)
 }

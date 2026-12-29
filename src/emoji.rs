@@ -79,7 +79,7 @@ pub fn paint(p: &Painter, center: Pos2, g: &str, size: f32) {
             Align2::CENTER_CENTER,
             g,
             FontId::proportional(size),
-            crate::design::TEXT,
+            crate::design::swatch().text,
         );
     }
 }
@@ -87,11 +87,11 @@ pub fn button(ui: &mut Ui, g: &str, selected: bool) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(40., 40.), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let fill = if selected {
-        crate::design::MINT
-    } else if response.hovered() {
-        crate::design::BORDER
+        crate::design::swatch().accent
+    } else if response.hovered() || response.has_focus() {
+        crate::design::swatch().border
     } else {
-        crate::design::FIELD
+        crate::design::swatch().field
     };
     ui.painter().rect_filled(r, 7, fill);
     paint(ui.painter(), r.center(), g, 25.);
@@ -104,7 +104,16 @@ pub fn layout(p: &Painter, text: &str, size: f32, color: Color32, width: f32) ->
     }
     let mut job = LayoutJob::default();
     job.wrap.max_width = width;
-    let normal = TextFormat::simple(font.clone(), color);
+    append(&mut job, text, TextFormat::simple(font, color));
+    p.layout_job(job)
+}
+
+pub(crate) fn append(job: &mut LayoutJob, text: &str, normal: TextFormat) {
+    if text.is_ascii() {
+        job.append(text, 0., normal);
+        return;
+    }
+    let size = normal.font_id.size;
     let mut last = 0;
     for (offset, g) in text.grapheme_indices(true) {
         if !valid(g) {
@@ -116,7 +125,7 @@ pub fn layout(p: &Painter, text: &str, size: f32, color: Color32, width: f32) ->
         let n = g.chars().next().unwrap().len_utf8();
         let hidden = TextFormat {
             line_height: Some(size * 1.28),
-            ..TextFormat::simple(font.clone(), Color32::TRANSPARENT)
+            ..TextFormat::simple(normal.font_id.clone(), Color32::TRANSPARENT)
         };
         job.append(&g[..n], 0., hidden.clone());
         if n < g.len() {
@@ -126,13 +135,9 @@ pub fn layout(p: &Painter, text: &str, size: f32, color: Color32, width: f32) ->
         }
         last = offset + g.len();
     }
-    if last == 0 {
-        return p.layout(text.to_owned(), font, color, width);
-    }
     if last < text.len() {
         job.append(&text[last..], 0., normal);
     }
-    p.layout_job(job)
 }
 pub fn overlay(p: &Painter, at: Pos2, galley: &Galley, size: f32) {
     if galley.text().is_ascii() {
@@ -162,6 +167,29 @@ pub fn overlay(p: &Painter, at: Pos2, galley: &Galley, size: f32) {
         }
     }
 }
+/// Fit short, single-line previews without splitting a Windows emoji sequence.
+pub fn ellipsize(p: &Painter, s: &str, size: f32, width: f32) -> String {
+    let fits = |value: &str| {
+        layout(p, value, size, Color32::WHITE, f32::INFINITY)
+            .size()
+            .x
+            <= width
+    };
+    if fits(s) {
+        return s.to_owned();
+    }
+    let ends = s.grapheme_indices(true).map(|(i, _)| i).collect::<Vec<_>>();
+    let n = ends.partition_point(|&i| fits(&format!("{}…", &s[..i])));
+    let prefix = s[..ends[n.saturating_sub(1)]].trim_end();
+    let prefix = prefix.rsplit_once(' ').map_or(prefix, |(words, _)| {
+        if words.len() > prefix.len() / 2 {
+            words.trim_end()
+        } else {
+            prefix
+        }
+    });
+    format!("{prefix}…")
+}
 pub fn inline(p: &Painter, x: f32, y: f32, s: &str, size: f32, color: Color32) {
     let galley = layout(p, s, size, color, f32::INFINITY);
     let at = pos2(x, y - galley.size().y * 0.5);
@@ -178,7 +206,7 @@ pub fn edit(
             ui.painter(),
             buf.as_str(),
             16.,
-            crate::design::TEXT,
+            crate::design::swatch().text,
             f32::INFINITY,
         )
     };

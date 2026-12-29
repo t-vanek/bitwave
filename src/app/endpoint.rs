@@ -127,6 +127,12 @@ impl Endpoint {
             ) != 0
         }
     }
+    pub(crate) fn configuration_loaded(&self) -> bool {
+        self.fault.is_none()
+    }
+    pub(super) fn updating(&self) -> bool {
+        self.locked || self.pending_screen() || self.device.busy()
+    }
     pub(super) fn pending_screen(&self) -> bool {
         self.manual || self.challenge.is_some()
     }
@@ -205,6 +211,26 @@ impl BitWave {
             self.lock_endpoint("Uzamčeno při spuštění");
         }
     }
+    pub(super) fn restore_endpoint(&mut self) {
+        self.endpoint.configure_native();
+        // Preserve the locked state and never replay pending authentication.
+        let status = native::poll();
+        self.endpoint.status = status;
+        if let Some(reason) = self.endpoint.reason(status) {
+            self.lock_endpoint(reason);
+        } else if self.endpoint.locked
+            || self.endpoint.pending_screen()
+            || self.endpoint.fault.is_some()
+            || self.endpoint.device.needs_privacy()
+            || self.alerts.hidden
+                && self.endpoint.policy().enabled
+                && self.endpoint.policy().profile == Profile::Maximum
+        {
+            self.lock_endpoint("Obnovení grafického zařízení");
+        } else {
+            native::set_locked(false);
+        }
+    }
     fn lock_endpoint(&mut self, reason: &str) {
         // Dropping the challenge revokes its receiver and any one-use action.
         self.endpoint.challenge = None;
@@ -221,6 +247,7 @@ impl BitWave {
             self.close_tabs();
             self.access = Default::default();
             self.identity = Default::default();
+            self.spellbook = Default::default();
             self.find.rooms = Default::default();
             self.copied = None;
             if !self.endpoint.can_connect() {
@@ -324,6 +351,7 @@ impl BitWave {
         }
     }
     pub(super) fn media_controls(&mut self) {
+        self.thumbnail_click();
         self.with_owner(|a| {
             a.handle_keys();
             native::capture_indicator(
@@ -357,6 +385,9 @@ impl BitWave {
             && self.endpoint.fault.is_none()
         {
             self.unlock_endpoint();
+        }
+        if self.endpoint.locked {
+            spell::clear_private(ctx);
         }
         self.endpoint
             .poll_hello(!self.endpoint.locked && self.preferences.tab == Some(Tab::Security));

@@ -40,6 +40,13 @@ impl Target {
     pub fn is_window(self) -> bool {
         matches!(self, Self::Window(..))
     }
+    pub fn minimized(self) -> bool {
+        let Self::Window(window, _) = self else {
+            return false;
+        };
+        // SAFETY: IsIconic only queries the HWND. WGC still owns the capture item.
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsIconic(window.as_raw_hwnd()) != 0 }
+    }
     pub fn valid(self) -> bool {
         match self {
             Self::Window(window, pid) => {
@@ -112,23 +119,30 @@ pub fn sources() -> Vec<Source> {
     list
 }
 
+use crate::metrics::{Profile, Stage, priority, profile};
+use crate::video::adapt::Adaptation;
+
 type Latest = Arc<Mutex<Option<(Pixels, &'static str)>>>;
 type Pipe = (Latest, Arc<VideoControls>, thread::Thread);
 struct Grabber {
     pipe: Pipe,
+    target: Target,
     last: Option<Instant>,
     filter: crate::av1::Filter,
     last_preview: Option<Instant>,
+    adaptation: Adaptation,
 }
 impl GraphicsCaptureApiHandler for Grabber {
-    type Flags = Pipe;
+    type Flags = (Pipe, Target);
     type Error = anyhow::Error;
     fn new(ctx: Context<Self::Flags>) -> Result<Self> {
         Ok(Self {
-            pipe: ctx.flags,
+            pipe: ctx.flags.0,
+            target: ctx.flags.1,
             last: None,
             filter: Default::default(),
             last_preview: None,
+            adaptation: Adaptation::default(),
         })
     }
     fn on_frame_arrived(
@@ -141,42 +155,60 @@ impl GraphicsCaptureApiHandler for Grabber {
             return Ok(());
         }
         let now = Instant::now();
-        #[cfg(test)]
         self.pipe
             .1
             .metrics
-            .trace
             .capture(now, frame.timestamp()?.Duration);
         // Leave headroom for compositor jitter. The encoder sets the exact cadence.
         let q = *self.pipe.1.quality.lock().unwrap();
-        let period = q.period();
-        if self
-            .last
-            .is_some_and(|t| now.duration_since(t) < period / 3)
-            || frame.width() < 16
-            || frame.height() < 16
+        let target = self.target;
+        if target.minimized() {
+            return Ok(());
+        }
+        let native = (frame.width(), frame.height());
+        // A static window may only emit one frame at its final size.
+        let resized = self.pipe.1.native.lock().unwrap().replace(native) != Some(native);
+        if !resized
+            && self
+                .last
+                .is_some_and(|t| now.duration_since(t) < q.period() / 3)
         {
             return Ok(());
         }
         self.last = Some(now);
-        let native = (frame.width(), frame.height());
-        *self.pipe.1.native.lock().unwrap() = Some(native);
-        let offer = Offer::new(native, q);
-        ensure!(offer.valid(), "Zdroj je menší než 1080p nebo příliš velký.");
-        let Some(Some(mode)) = self.pipe.1.metrics.video.negotiate(offer) else {
+        let base = match Offer::for_source(native, q, target.is_window()) {
+            Ok(offer) => offer,
+            Err(_) if target.is_window() => return Ok(()),
+            Err(reason) => bail!(reason),
+        };
+        let metrics = &self.pipe.1.metrics;
+        let pressure = crate::av1::memory_pressure();
+        let offer = self.adaptation.update(
+            now,
+            base,
+            metrics.video.applied().flatten(),
+            priority(),
+            metrics.snapshot(),
+            pressure,
+        );
+        let mut agreed = metrics.video.negotiate(offer);
+        if offer != base && agreed == Some(None) {
+            // A GPU may support the original 4K mode but not an intermediate
+            // padded size or lower rate. Retry the user's original ceiling.
+            self.adaptation = Adaptation::default();
+            agreed = metrics.video.negotiate(base);
+        }
+        let Some(Some(mode)) = agreed else {
             return Ok(());
         };
         let q = mode.apply(q);
-        let (w, h) = crate::video::fit(frame.width(), frame.height(), q.height);
-        if w < 16 || h < 16 {
-            return Ok(());
-        }
-        let resize = (w, h) != (frame.width(), frame.height());
-        ensure!(h >= crate::video::MIN_HEIGHT, "Zdroj je menší než 1080p.");
+        let (w, h) = mode.dimensions();
+        let resize = (w, h) != native;
         let preview = self.pipe.1.preview_enabled.load(Ordering::Relaxed)
-            && self
-                .last_preview
-                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(100));
+            && self.last_preview.is_none_or(|t| {
+                now.saturating_duration_since(t)
+                    >= self.adaptation.preview_period(profile(), pressure)
+            });
         let (pixels, image) = self.filter.process(frame, w, h, preview, q.color)?;
         if self.pipe.1.stopped() {
             control.stop();
@@ -185,11 +217,14 @@ impl GraphicsCaptureApiHandler for Grabber {
         if let Some(pixels) = pixels {
             let scale = if resize { "DX12" } else { "DX12 · 1:1" };
             // One replaceable mailbox. Never queue stale unencoded desktop frames.
-            *self.pipe.0.lock().unwrap() = Some((pixels, scale));
-            #[cfg(test)]
-            self.pipe.1.metrics.trace.mark("converted");
+            let replaced = self.pipe.0.lock().unwrap().replace((pixels, scale));
+            if replaced.is_some() {
+                self.pipe.1.metrics.stage(Stage::Replaced);
+            }
+            self.pipe.1.metrics.stage(Stage::Converted);
             self.pipe.2.unpark();
         } else {
+            self.pipe.1.metrics.stage(Stage::CaptureBusy);
             self.pipe.1.metrics.skip();
         }
         // A slow local preview must never hold up the capture or the encoder.
@@ -256,6 +291,29 @@ pub struct VideoControls {
     quality: Mutex<Quality>,
 }
 impl VideoControls {
+    pub fn window_pause(&self, target: Target) -> Option<&'static str> {
+        if !target.is_window() {
+            return None;
+        }
+        if target.minimized() {
+            return Some("Obraz pozastaven · obnov okno");
+        }
+        let native = (*self.native.lock().unwrap())?;
+        let requested = self.effective();
+        let offer = match Offer::for_source(native, requested, true) {
+            Ok(offer) => offer,
+            Err(reason) => return Some(reason),
+        };
+        if self.metrics.video.applied() == Some(None) && self.metrics.video.desired() == Some(offer)
+        {
+            return Some(if native.1 < crate::video::MIN_HEIGHT {
+                "Bez společného režimu AV1 · zvětši okno nebo aktualizujte BitWave"
+            } else {
+                "Bez společného režimu AV1 · změň velikost okna nebo kvalitu"
+            });
+        }
+        None
+    }
     fn stopped(&self) -> bool {
         self.cancel.load(Ordering::Acquire) || crate::net::media_blocked()
     }
@@ -337,11 +395,7 @@ impl Cadence {
         // A callback slightly ahead of schedule after a late compositor frame
         // should not depend on the resolution of a short OS sleep. Keep the
         // absolute clock and minimum spacing so fast sources cannot run away.
-        let slack = if period <= Duration::from_millis(17) {
-            Duration::from_millis(4)
-        } else {
-            Duration::from_millis(2)
-        };
+        let slack = Self::slack(profile(), period);
         if fresh
             && until <= slack
             && self
@@ -352,6 +406,18 @@ impl Cadence {
         } else {
             until
         }
+    }
+
+    fn slack(profile: Profile, period: Duration) -> Duration {
+        let micros = match profile {
+            Profile::Gaming => 5_000,
+            Profile::Desktop => 3_000,
+            Profile::Cinema => 1_500,
+            Profile::Economy => 1_000,
+            Profile::Auto if period <= Duration::from_millis(17) => 4_000,
+            Profile::Auto => 2_000,
+        };
+        Duration::from_micros(micros).min(period / 3)
     }
 
     fn submitted(&mut self, now: Instant, period: Duration, changed: bool) {
@@ -371,6 +437,43 @@ impl Cadence {
     }
 }
 
+#[derive(Default)]
+struct CodecRecovery {
+    last: Option<Instant>,
+    previous: Option<Instant>,
+}
+
+impl CodecRecovery {
+    fn allow(&mut self, now: Instant) -> bool {
+        if self
+            .previous
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(10))
+        {
+            return false;
+        }
+        self.previous = self.last.replace(now);
+        true
+    }
+
+    fn restart(
+        &mut self,
+        encoder: &mut Compressor,
+        metrics: &crate::metrics::Metrics,
+        error: anyhow::Error,
+    ) -> Result<()> {
+        metrics.video_error();
+        metrics.skip();
+        if !self.allow(Instant::now()) {
+            return Err(error);
+        }
+        // Retire the entire failed reference chain. The next submission
+        // creates a new native encoder and starts with an independent frame.
+        encoder.reset();
+        thread::park_timeout(Duration::from_millis(40));
+        Ok(())
+    }
+}
+
 fn capture(
     tx: Sender<Input>,
     source: Source,
@@ -385,7 +488,7 @@ fn capture(
     let mut encoder = Compressor::new(prefs.effective())?;
     let frames: Latest = Default::default();
     let send = (frames.clone(), prefs.clone(), thread::current());
-    let control = source.target.start::<Grabber>(send)?;
+    let control = source.target.start::<Grabber>((send, source.target))?;
     if sound && let Target::Window(window, pid) = source.target {
         let audio = tx.clone();
         let stopped = cancel.clone();
@@ -407,6 +510,7 @@ fn capture(
     let mut cached: Option<(std::rc::Rc<Pixels>, &'static str)> = None;
     let mut fresh = false;
     let mut repair = false;
+    let mut recovery = CodecRecovery::default();
     let result = (|| -> Result<()> {
         while !prefs.stopped() && !tx.is_closed() {
             if control.is_finished() {
@@ -425,15 +529,27 @@ fn capture(
                 cancel.store(true, Ordering::Release);
                 break;
             }
-            if paused && !suspended {
+            // A minimized or transiently unsupported window pauses video only.
+            // Network absence and its timeout are independent of window size.
+            let window_paused = prefs.window_pause(source.target).is_some();
+            if paused && !suspended && !window_paused {
                 ensure!(
                     source.target.valid(),
                     "Původní sdílené okno nebo monitor už není dostupné."
                 );
             }
-            paused = suspended;
-            while let Some((packet, scale)) = encoder.poll(&prefs.metrics)? {
-                if prefs.metrics.video.suspended() {
+            paused = suspended || window_paused;
+            loop {
+                let (packet, scale) = match encoder.poll(&prefs.metrics) {
+                    Ok(Some(packet)) => packet,
+                    Ok(None) => break,
+                    Err(error) => {
+                        recovery.restart(&mut encoder, &prefs.metrics, error)?;
+                        repair = true;
+                        break;
+                    }
+                };
+                if window_paused || prefs.metrics.video.suspended() {
                     continue;
                 }
                 let bytes = packet.len();
@@ -448,10 +564,17 @@ fn capture(
                     // A missing reference invalidates every packet queued behind it.
                     encoder.reset();
                     repair = true;
+                    if bytes > 0 {
+                        prefs.metrics.stage(Stage::NetworkDrop);
+                    }
                     prefs.metrics.skip();
                 }
             }
-            encoder.arm()?;
+            if let Err(error) = encoder.arm() {
+                recovery.restart(&mut encoder, &prefs.metrics, error)?;
+                repair = true;
+                continue;
+            }
             let now = Instant::now();
             if encoder.full() {
                 thread::park_timeout(Duration::from_millis(20));
@@ -467,7 +590,7 @@ fn capture(
             }
             // Until the absence limit, keep the WGC source and its latest
             // surface without encoding or running the frame-startup deadline.
-            if prefs.metrics.video.suspended() {
+            if window_paused || prefs.metrics.video.suspended() {
                 paused = true;
                 negotiating = None;
                 awaiting_frame = None;
@@ -481,10 +604,20 @@ fn capture(
                     negotiating = None;
                     mode
                 }
-                Some(None) => bail!(
-                    "Nenalezen společný režim AV1 pro toto rozlišení. Ověř ovladače a podporu AV1."
-                ),
-                None => {
+                Some(None)
+                    if !source.target.is_window()
+                        && prefs
+                            .metrics
+                            .video
+                            .desired()
+                            .is_none_or(|offer| offer == Offer::new(offer.native, requested))
+                        && prefs.metrics.video.applied() == Some(None) =>
+                {
+                    bail!(
+                        "Nenalezen společný režim AV1 pro toto rozlišení. Ověř ovladače a podporu AV1."
+                    )
+                }
+                Some(None) | None => {
                     ensure!(
                         negotiating.get_or_insert(now).elapsed() < Duration::from_secs(8),
                         "Nepodařilo se dohodnout režim videa."
@@ -499,11 +632,14 @@ fn capture(
             } else if encoder.quality.adaptive {
                 rate = crate::metrics::Rate::new(quality.kbps);
             }
-            let changed = quality != encoder.quality;
+            let changed = encoder.format_changed(quality);
             repair |= prefs.metrics.video.take_key();
             // Windows can stop producing frames on a static desktop. Send a new
             // keyframe every second so newly joined viewers can see it too.
             if let Some((pixels, scale)) = frames.lock().unwrap().take() {
+                if fresh {
+                    prefs.metrics.stage(Stage::Replaced);
+                }
                 cached = Some((std::rc::Rc::new(pixels), scale));
                 fresh = true;
             }
@@ -528,30 +664,38 @@ fn capture(
                 fresh = false;
                 continue;
             }
-            if let Some((w, h)) = *prefs.native.lock().unwrap()
-                && crate::video::fit(w, h, quality.height) != (raw.width, raw.height)
+            if mode.dimensions() != (raw.width, raw.height)
+                || *prefs.native.lock().unwrap() != Some(mode.native)
             {
                 cached = None;
                 fresh = false;
                 continue;
             }
             awaiting_frame = None;
-            if changed {
-                encoder = Compressor::new(quality)?;
+            if !encoder.reconfigure(quality)? {
+                repair = true;
+                thread::park_timeout(Duration::from_millis(10));
+                continue;
             }
             let now = Instant::now();
             let period = quality.period();
-            if !encoder.submit(raw.clone(), key, scale)? {
+            let submitted = match encoder.submit(raw.clone(), key, scale) {
+                Ok(submitted) => submitted,
+                Err(error) => {
+                    recovery.restart(&mut encoder, &prefs.metrics, error)?;
+                    repair = true;
+                    continue;
+                }
+            };
+            if !submitted {
                 // Preserve a format change or repair across a busy GPU.
                 repair |= key;
                 thread::park_timeout(Duration::from_millis(10));
                 continue;
             }
-            #[cfg(test)]
             prefs
                 .metrics
-                .trace
-                .mark(if fresh { "fresh" } else { "repeat" });
+                .stage(if fresh { Stage::Fresh } else { Stage::Repeat });
             repair = false;
             fresh = false;
             if encoder.submitted_key() {
@@ -575,6 +719,26 @@ fn capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_trade_early_admission_for_even_frame_spacing() {
+        let period = Quality::default().period();
+        assert!(Cadence::slack(Profile::Gaming, period) > Cadence::slack(Profile::Auto, period));
+        assert!(Cadence::slack(Profile::Cinema, period) < Cadence::slack(Profile::Desktop, period));
+        assert!(Cadence::slack(Profile::Economy, period) < Cadence::slack(Profile::Auto, period));
+    }
+
+    #[test]
+    fn persistent_encoder_failure_is_not_retried_forever() {
+        let mut recovery = CodecRecovery::default();
+        let start = Instant::now();
+        assert!(recovery.allow(start));
+        assert!(recovery.allow(start + Duration::from_secs(2)));
+        assert!(!recovery.allow(start + Duration::from_secs(9)));
+        assert!(recovery.allow(start + Duration::from_secs(10)));
+        assert!(!recovery.allow(start + Duration::from_secs(11)));
+        assert!(recovery.allow(start + Duration::from_secs(12)));
+    }
 
     #[test]
     fn absence_timeout_requires_continuous_absence_and_stays_expired() {

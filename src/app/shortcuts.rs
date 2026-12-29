@@ -111,6 +111,46 @@ impl Keys {
     }
 }
 impl BitWave {
+    pub(super) fn suspend_call_input(&mut self) {
+        if let Some(call) = self.social.audio.as_mut().or(self.call.as_mut()) {
+            call.suspend_microphone();
+        }
+    }
+
+    pub(super) fn restore_call_input(&mut self) {
+        let allowed =
+            !self.media_locked() && !crate::net::media_blocked() && !self.endpoint.pending_screen();
+        if allowed {
+            self.register_keys();
+        }
+        let interrupted = self
+            .social
+            .audio
+            .as_mut()
+            .or(self.call.as_mut())
+            .is_some_and(Call::take_interrupted_mic);
+        if !interrupted {
+            return;
+        }
+        let direct = self.social.audio.is_some();
+        let live = if direct {
+            self.social
+                .audio_target()
+                .is_some_and(|s| !s.tx.is_closed())
+        } else {
+            self.in_room() && self.session.as_ref().is_some_and(|s| !s.tx.is_closed())
+        };
+        // A held PTT chord belongs to the old HWND. Require a fresh press,
+        // preserving the user's PTT block switch and microphone selection.
+        if allowed && live && !self.use_ptt() && !self.voice.trial.active() {
+            self.start_mic(None);
+        } else if direct {
+            self.social.sync_audio();
+        } else if live && allowed {
+            self.sync_call();
+        }
+    }
+
     pub(super) fn in_room(&self) -> bool {
         self.me
             .is_some_and(|id| self.room.members.contains_key(&id))
@@ -296,6 +336,13 @@ impl BitWave {
         });
     }
     pub(super) fn choose_source(&mut self) {
+        if self
+            .my_room_key()
+            .is_some_and(|k| self.media.board.rights(&k) & crate::net::custom::SHARE == 0)
+        {
+            self.error = "Tvoje role nepovoluje sdílení obrazovky.".into();
+            return;
+        }
         if self.social.call.is_some() {
             self.social.open = true;
             self.social.error = "Nejdřív ukonči soukromý hovor.".into();
@@ -370,7 +417,11 @@ impl BitWave {
             }
         }
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Ovládání v místnosti").size(16.).color(TEXT));
+            ui.label(
+                RichText::new("Ovládání v místnosti")
+                    .size(16.)
+                    .color(swatch().text),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Obnovit výchozí").clicked() {
                     self.cancel_record();
@@ -387,7 +438,7 @@ impl BitWave {
                 "Globální zkratky nejsou dostupné. Zkus aplikaci znovu spustit.",
             );
         }
-        ui.label(RichText::new("V místnosti fungují i na pozadí. Klikni na kombinaci a stiskni novou. Esc úpravu zruší.").color(SUB));
+        ui.label(RichText::new("V místnosti fungují i na pozadí. Klikni na kombinaci a stiskni novou. Esc úpravu zruší.").color(swatch().sub));
         ui.add_space(3.);
         settings_ui::card(ui, |ui| {
             for (slot, (name, glyph)) in ROWS.into_iter().enumerate() {
@@ -396,13 +447,13 @@ impl BitWave {
                 let tint = if self.keys.failed[slot] || self.reserved_key(slot) {
                     ROSE
                 } else if editing || code != 0 {
-                    MINT
+                    swatch().accent
                 } else {
-                    SUB
+                    swatch().sub
                 };
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
-                    ui.painter().rect_filled(r, 8, FIELD);
+                    ui.painter().rect_filled(r, radius(8), swatch().field);
                     icon(ui.painter(), r.center(), glyph, tint);
                     let key_width = (ui.available_width() * 0.43).min(255.);
                     let (title, _) = ui.allocate_exact_size(
@@ -415,7 +466,7 @@ impl BitWave {
                         title.center().y,
                         name,
                         15.,
-                        TEXT,
+                        swatch().text,
                     );
                     let button = Button::new(
                         RichText::new(if editing {
@@ -426,14 +477,14 @@ impl BitWave {
                         .color(tint)
                         .size(15.),
                     )
-                    .fill(FIELD)
-                    .corner_radius(8)
+                    .fill(swatch().field)
+                    .corner_radius(radius(8))
                     .stroke(Stroke::new(
                         1_f32,
                         if editing || self.keys.failed[slot] {
                             tint
                         } else {
-                            BORDER
+                            swatch().border
                         },
                     ));
                     if ui.add_sized([key_width, 36.], button).clicked() {
@@ -449,10 +500,10 @@ impl BitWave {
                     if ui
                         .add_enabled(
                             code != 0,
-                            Button::new(RichText::new("×").color(SUB).size(18.))
+                            Button::new(RichText::new("×").color(swatch().sub).size(18.))
                                 .min_size(vec2(37., 36.))
-                                .fill(FIELD)
-                                .corner_radius(8),
+                                .fill(swatch().field)
+                                .corner_radius(radius(8)),
                         )
                         .on_hover_text("Odebrat zkratku")
                         .clicked()
@@ -475,10 +526,10 @@ impl BitWave {
             self.keys.blocked = false;
             self.register_keys();
         }
-        ui.label(RichText::new("Po uvolnění klávesy se mikrofon vypne. Ztlumení mikrofonu zablokuje i Push to Talk.").color(SUB));
+        ui.label(RichText::new("Po uvolnění klávesy se mikrofon vypne. Ztlumení mikrofonu zablokuje i Push to Talk.").color(swatch().sub));
         ui.label(
             RichText::new("Sdílení vždy začíná výběrem zdroje. Dalším stiskem přenos ukončíš.")
-                .color(SUB),
+                .color(swatch().sub),
         );
         if !self.keys.message.is_empty() {
             ui.colored_label(ROSE, &self.keys.message);
@@ -504,6 +555,23 @@ impl BitWave {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn renderer_reset_forgets_native_bindings_but_keeps_ptt_configuration() {
+        let mut a = BitWave::default();
+        a.keys.config.ptt = true;
+        a.keys.blocked = true;
+        a.keys.recording = Some(PUSH);
+        a.keys.requested = a.keys.config.codes;
+        a.keys.failed[MIC] = true;
+        let config = a.keys.config;
+        a.suspend_graphics();
+        assert!(a.keys.recording.is_none());
+        assert_eq!(a.keys.requested, [0; 4]);
+        assert_eq!(a.keys.failed, [false; 4]);
+        assert!(a.keys.blocked);
+        assert_eq!(a.keys.config, config);
+    }
+
     #[test]
     fn lock_conflict_preserves_saved_chord() {
         let mut config = Config::default();

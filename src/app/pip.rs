@@ -72,18 +72,18 @@ impl BitWave {
             .on_hover_text(hint);
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, available, label));
         let bg = if pinned {
-            SELECTED
+            swatch().selected
         } else if response.hovered() && available {
-            ACTION
+            swatch().action
         } else {
-            FIELD
+            swatch().field
         };
         let fg = if pinned {
-            MINT
+            swatch().accent
         } else if available {
-            TEXT
+            swatch().text
         } else {
-            SUB
+            swatch().sub
         };
         let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
         panel(
@@ -91,7 +91,13 @@ impl BitWave {
             r,
             10,
             bg,
-            if response.has_focus() { IRIS } else { bg },
+            if swatch().fluent && (response.has_focus() || pinned) {
+                swatch().accent
+            } else if response.has_focus() {
+                IRIS
+            } else {
+                bg
+            },
         );
         let wide = r.width() > 100.;
         let c = if wide {
@@ -101,7 +107,7 @@ impl BitWave {
         };
         painter.rect_stroke(
             Rect::from_center_size(c, vec2(19., 14.)),
-            3,
+            radius(3),
             Stroke::new(1.6_f32, fg),
             StrokeKind::Middle,
         );
@@ -170,13 +176,18 @@ impl BitWave {
                         back = surface.double_clicked();
                         if child.input(|i| i.pointer.hover_pos().is_some()) {
                             let action = rect(r.center().x - 85., r.bottom() - 48., 170., 36.);
+                            let c = swatch();
+                            if c.fluent {
+                                // Keep the action legible against light and dark video alike.
+                                panel(ui.painter(), action.expand(1.), 2, c.panel, c.border);
+                            }
                             back |= button(
                                 ui,
                                 action,
                                 "Zpět do místnosti",
                                 Some(Icon::Chat),
-                                FIELD,
-                                TEXT,
+                                if c.fluent { c.panel } else { c.field },
+                                if c.fluent { c.accent } else { c.text },
                             );
                         }
                     });

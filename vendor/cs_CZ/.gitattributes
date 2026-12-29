@@ -1,0 +1,9 @@
+cs_CZ.dic -text
+cs_50k.txt -text
+cs_CZ.aff -text
+README_cs.txt -text
+cs89.idx binary
+cs89.ctx binary
+cs89.rep text eol=lf
+cs89.authors text eol=lf
+cs_usage.tsv text eol=lf

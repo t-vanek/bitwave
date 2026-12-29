@@ -14,7 +14,22 @@ use std::{
 mod access;
 mod alerts;
 mod ambience;
-pub(crate) use alerts::{launch, remove_autostart};
+mod appearance;
+mod attachment_tile;
+mod blocks;
+mod caption;
+mod composer;
+mod delivery;
+#[cfg(test)]
+mod fluent_review;
+mod formatting;
+mod import;
+mod paste;
+mod quick_find;
+mod reading;
+mod rich;
+mod selection;
+pub(crate) use alerts::launch;
 mod bubbles;
 mod endpoint;
 mod endpoint_native;
@@ -24,6 +39,7 @@ pub(crate) use endpoint::Endpoint;
 mod find;
 mod gallery;
 mod history;
+mod home;
 mod identity;
 #[cfg(test)]
 mod interaction;
@@ -37,17 +53,29 @@ mod panels;
 mod personal;
 mod pip;
 mod portraits;
+mod room_settings;
+mod studio;
 use crate::net::history::ambience::Personal;
+mod download_center;
+mod fluent;
+mod navigation;
+mod performance;
 mod preferences;
+mod recovery;
+mod room_icon;
 mod room_layout;
 mod rooms;
 mod search;
 mod security;
 mod settings_ui;
+mod shared_files;
 mod shortcuts;
 mod social;
+mod spell;
 mod tabs;
 use preferences::Tab;
+mod update_center;
+mod viewer;
 mod voice;
 
 struct Line {
@@ -68,6 +96,10 @@ pub struct BitWave {
     access: access::Access,
     alerts: alerts::Alerts,
     social: social::Social,
+    downloads_open: bool,
+    quick: quick_find::Palette,
+    spellbook: spell::Book,
+    members_drawer: bool,
     typing: social::Typing,
     effects: motion::Effects,
     name: String,
@@ -91,6 +123,7 @@ pub struct BitWave {
     call: Option<Call>,
     voice_settings: std::sync::Arc<crate::audio::Controls>,
     preferences: preferences::Panel,
+    performance: performance::Panel,
     keys: shortcuts::Keys,
     ports: crate::audio::Routing,
     voice: voice::Panel,
@@ -105,8 +138,10 @@ pub struct BitWave {
     // Per visit. Parking a tab or losing the presenter only drops the device.
     share_sound_muted: bool,
     playback: Option<crate::app_sound::Playback>,
-    updating: bool,
+    center: update_center::Center,
     update_status: String,
+    publisher_status: String,
+    publisher_revision: u64,
     texture: Option<crate::av1::Texture>,
     confirm: bool,
     expanded: bool,
@@ -118,6 +153,7 @@ impl BitWave {
         self.error = msg;
     }
     fn reset(&mut self, reason: String) {
+        self.sync_room_draft(true);
         if self.pip_here() {
             self.close_pip();
         }
@@ -139,6 +175,7 @@ impl BitWave {
         }
         let tab_id = self.hub.next_id();
         self.alerts.tab = tab_id;
+        let retry = self.me.is_none() && !reason.is_empty() && self.join && !self.invite.is_empty();
         *self = Self {
             tab_id,
             endpoint: std::mem::take(&mut self.endpoint),
@@ -154,6 +191,7 @@ impl BitWave {
             name: std::mem::take(&mut self.name),
             join: self.join,
             find: self.find.after_leave(),
+            quick: self.quick.after_leave(),
             nodes: nodes::Nodes {
                 status: String::new(),
                 ..std::mem::take(&mut self.nodes)
@@ -165,6 +203,9 @@ impl BitWave {
             error: reason,
             ..Self::default()
         };
+        if retry {
+            self.find.home.retry_invite();
+        }
     }
     fn send(&mut self, action: Action) -> bool {
         if self.session.as_ref().is_some_and(|s| s.action(action)) {
@@ -205,6 +246,13 @@ impl BitWave {
             self.effects.presence(&self.room, &next, self.me, initial);
         }
         if next.members.len() > 1 {
+            if next
+                .members
+                .keys()
+                .any(|id| !self.room.members.contains_key(id))
+            {
+                self.media.downloads.retry_waiting();
+            }
             self.alerts.initial_peers = true;
         }
         if !self.room.members.is_empty() {
@@ -226,7 +274,9 @@ impl BitWave {
                 }
                 if !self.room.members.contains_key(&id) && self.me != Some(id) {
                     if !initial && !receiving {
+                        self.alerts.entry_chime = self.join_chime(m.profile);
                         self.alerts.notify(alerts::Kind::Joined, &m.name, "");
+                        self.alerts.entry_chime = None;
                     }
                     self.add(None, format!("{} je v místnosti.", m.name));
                 }
@@ -314,6 +364,10 @@ impl BitWave {
             && !self.confirm
             && self.preferences.tab.is_none()
             && !self.social.open
+            && !self.downloads_open
+            && !self.quick.open
+            && !self.alerts.center_open
+            && !self.members_drawer
             && !self.room.members.values().any(|m| m.listening)
             && next
                 .members
@@ -346,13 +400,17 @@ impl BitWave {
         self.poll_social(ctx);
     }
     fn poll_room(&mut self, ctx: &Context, mut first: Option<Output>) {
+        self.advance_attachments(ctx);
+        let policy = self.receipt_policy(self.find.public);
         for _ in 0..if self.hub.background { 64 } else { 192 } {
             let Some(s) = &self.session else {
                 return;
             };
             match first.take().map_or_else(|| s.rx.try_recv(), Ok) {
                 Ok(Output::Social(key, signal)) => self.room_signal(key, signal),
+                Ok(Output::Settings(board)) => self.accept_board(board),
                 Ok(Output::Names(names)) => self.media.names = names,
+                Ok(Output::Receipt(e)) => self.media.delivery.event(e),
                 Ok(Output::Ledger(status)) => {
                     self.media.history.older |= status.records
                         > self.chat.iter().filter(|l| l.meta.is_some()).count()
@@ -360,9 +418,17 @@ impl BitWave {
                     self.ledger = *status;
                 }
                 Ok(Output::Page(page)) => self.media.apply(&mut self.chat, page),
-                Ok(Output::ChatError(error)) => self.error = error,
+                Ok(Output::ChatError(error)) => {
+                    self.media.delivery.sending = None;
+                    self.board_failed(&error);
+                    self.media.files.change_error(&error);
+                    self.error = error;
+                }
                 Ok(Output::Evicted(ids)) => self.released_images(ids),
-                Ok(Output::Post(post)) => self.receive_post(post),
+                Ok(Output::Post(post)) => {
+                    self.media.delivery.arrived(&post, policy);
+                    self.receive_post(post);
+                }
                 Ok(Output::Rotated(code)) => {
                     if self.hub.background {
                         if let Some(h) = &mut self.find.history {
@@ -396,6 +462,7 @@ impl BitWave {
                         self.load_ambience(&t);
                     }
                     self.ticket_tag = crate::net::nearby::room_tag(&t);
+                    self.media.delivery.live_only = crate::net::live_only(&t);
                     self.ticket = t;
                     self.find.dht_status = "Připojuji se k DHT…".into();
                     self.find.nat_status.clear();
@@ -421,18 +488,6 @@ impl BitWave {
                     }
                 },
 
-                Ok(Output::Update(result)) => {
-                    if !self.hub.background && self.preferences.tab.is_none() {
-                        self.open_tab(Tab::Updates);
-                    }
-                    self.updating = false;
-                    self.update_status = match result {
-                        Ok(v) => format!("Ověřený balíček {v} je uložený."),
-                        Err(e) => e,
-                    };
-                    self.ready =
-                        crate::updates::local_version().is_some_and(|v| crate::updates::newer(&v));
-                }
                 Ok(Output::Failed(e)) => {
                     self.reset(e);
                     return;
@@ -444,12 +499,34 @@ impl BitWave {
                 Err(_) => break,
             }
         }
+        if let Some(session) = self.session.as_ref() {
+            self.media.delivery.pump(ctx, session, policy, |k| {
+                self.room.members.values().any(|m| m.profile == Some(k))
+            });
+        }
+        if let Some(session) = self.session.as_ref()
+            && !self.media_locked()
+            && !crate::net::media_blocked()
+            && self.ledger.room != [0; 32]
+            && self.ledger.own != [0; 32]
+        {
+            self.media.downloads.bind(
+                self.ledger.room,
+                self.ledger.own,
+                self.ledger.persistent && !self.find.ephemeral,
+            );
+            self.media.downloads.tick(
+                session,
+                ctx,
+                !self.room.reconnecting && !self.room.members.is_empty(),
+            );
+        }
         if !self.hub.background {
             self.poll_preview();
         }
         if !self.hub.background || self.pip_here() {
             let frame = self.session.as_mut().and_then(|s| {
-                s.redraw.get_or_init(|| ctx.clone());
+                s.redraw.lock().unwrap().get_or_insert_with(|| ctx.clone());
                 if s.latest.has_changed().unwrap_or(false) {
                     s.latest.borrow_and_update().clone()
                 } else {
@@ -460,14 +537,24 @@ impl BitWave {
                 && self.room.sharing == Some(id)
                 && self.me != Some(id)
             {
-                if self.hub.background {
-                    if let Some(pin) = &mut self.hub.pip
-                        && pin.presenter == id
-                    {
-                        crate::av1::Texture::show(&mut pin.parked, &image);
-                    }
+                let target = if self.hub.background {
+                    self.hub
+                        .pip
+                        .as_mut()
+                        .filter(|pin| pin.presenter == id)
+                        .map(|pin| &mut pin.parked)
                 } else {
-                    crate::av1::Texture::show(&mut self.texture, &image);
+                    Some(&mut self.texture)
+                };
+                if let (Some(target), Some(session)) = (target, &self.session) {
+                    crate::av1::Texture::show(target, &image);
+                    let age = image.received.map(|at| at.elapsed()).unwrap_or_default();
+                    let audio = if self.room.sound && self.playback.is_some() {
+                        session.track.align(age)
+                    } else {
+                        0
+                    };
+                    session.metrics.handed_to_ui(age, audio);
                 }
             }
         }
@@ -499,314 +586,69 @@ impl BitWave {
     }
 
     fn lobby(&mut self, ui: &mut Ui, r: Rect) {
-        let split = (r.width() * 0.40).round().clamp(338., 520.);
+        let split = rooms::lobby_width(r.width());
         let p = ui.painter().clone();
-        p.rect_filled(r, 0, PANEL);
-        self.home_list(ui, rect(0., 0., split, r.height()));
-        let w = (r.width() - split - 90.).min(428.);
-        let x = (r.width() + split - w) / 2.;
-        let y = (r.center().y - 255.).max(20.);
-        let (heading, subtitle) = if self.session.is_some() {
-            ("Připojení", "Navazuji zabezpečené spojení.")
-        } else if self.find.active {
-            (
-                "Najít místnost",
-                "Ověření přes QUIC odhalí protistraně tvou IP adresu.",
-            )
-        } else if self.join {
-            (
-                "Připojit se",
-                if crate::net::needs_password(&self.invite) {
-                    "Soukromá místnost · pozvánka s heslem"
-                } else if crate::net::public_title(&self.invite).is_some() {
-                    "Veřejná místnost · vstup bez schválení"
-                } else {
-                    "Vlož pozvánku od někoho z místnosti."
-                },
-            )
-        } else if self.find.public {
-            (
-                "Nová místnost",
-                "LAN a DHT · Vstup bez schválení až pro 10 lidí.",
-            )
-        } else {
-            (
-                "Nová místnost",
-                if self.access.enabled {
-                    "Pro vstup je potřeba pozvánka a heslo."
-                } else {
-                    "Soukromou místnost otevře jen ten, kdo má pozvánku."
-                },
-            )
-        };
-        text(&p, x - 16., y + 14., heading, 29., TEXT);
-        text(&p, x - 16., y + 49., subtitle, 15., SUB);
-        if self.session.is_some() {
-            p.rect_filled(rect(x - 16., y + 82., w + 32., 307.), 14, CARD);
-            ui.place(
-                rect(x, y + 128., w, 44.),
-                Spinner::new().size(32.).color(MINT),
-            );
-            center(
-                &p,
-                pos2(x + w / 2., y + 201.),
-                if self.join {
-                    "Připojuji se k místnosti…"
-                } else {
-                    "Zakládám místnost…"
-                },
-                17.,
-                TEXT,
-            );
-            if self.join && !self.nodes.status.is_empty() {
-                let area = rect(x, y + 226., w, 76.);
-                let lines = p.layout(self.nodes.status.clone(), FontId::proportional(14.), SUB, w);
-                p.with_clip_rect(area).galley(area.min, lines, SUB);
-                ui.allocate_rect(area, Sense::hover())
-                    .on_hover_text(&self.nodes.status);
-            }
-            if button(ui, rect(x, y + 317., w, 46.), "Zrušit", None, FIELD, SUB) {
-                self.leave_room();
-            }
+        p.rect_filled(r, 0, swatch().bg);
+        self.home_list(ui, r.with_max_x(r.left() + split));
+        let body = r.with_min_x(r.left() + split);
+        if self.session.is_none() {
+            self.home_body(ui, body);
+            self.show_offline_history(ui);
             return;
         }
-        let tabs = rect(x - 16., y + 78., w + 32., 48.);
-        panel(&p, tabs, 12, INPUT, BORDER);
-        let rw = (tabs.width() - 8.) / 3.;
-        for (i, label) in ["Vytvořit", "Pozvánka", "Najít"].into_iter().enumerate() {
-            let active = if self.find.active {
-                i == 2
-            } else {
-                i == usize::from(self.join)
-            };
-            if button(
-                ui,
-                rect(tabs.left() + 4. + rw * i as f32, tabs.top() + 4., rw, 40.),
-                label,
-                None,
-                if active { SELECTED } else { INPUT },
-                if active { MINT } else { SUB },
-            ) {
-                if active {
-                    continue;
-                }
-                self.join = i != 0;
-                self.find.active = i == 2;
-                self.access = Default::default();
-                self.find.public = false;
-                self.find.title.clear();
-                self.find.browser = None;
-                self.error.clear();
-            }
-        }
-        let bottom = if self.find.active {
-            r.bottom() - 23.
-        } else if self.join {
-            y + 382.
-        } else {
-            y + 442.
-        };
+        let w = (body.width() - 90.).min(428.);
+        let x = body.center().x - w / 2.;
+        let y = (body.center().y - 235.).max(body.top() + 16.);
+        text(&p, x - 16., y + 14., "Připojení", 28., swatch().text);
+        text(
+            &p,
+            x - 16.,
+            y + 49.,
+            "Navazuji zabezpečené spojení.",
+            15.,
+            swatch().sub,
+        );
         p.rect_filled(
-            rect(x - 16., y + 140., w + 32., bottom - y - 140.),
-            14,
-            CARD,
+            rect(x - 16., y + 82., w + 32., 307.),
+            radius(14),
+            swatch().card,
         );
-        text(&p, x, y + 168., "Tvoje přezdívka", 15., TEXT);
-        let name = field(
-            ui,
-            rect(x, y + 186., w, 44.),
-            &mut self.name,
-            "Přezdívka v místnosti",
-            24,
-            false,
+        ui.place(
+            rect(x, y + 128., w, 44.),
+            Spinner::new().size(32.).color(swatch().accent),
         );
-        if self.find.active {
-            self.discovery(ui, x, y + 242., w, bottom - 16.);
-            return;
+        center(
+            &p,
+            pos2(x + w / 2., y + 201.),
+            if self.join {
+                "Připojuji se k místnosti…"
+            } else {
+                "Zakládám místnost…"
+            },
+            17.,
+            swatch().text,
+        );
+        if self.join && !self.nodes.status.is_empty() {
+            let area = rect(x, y + 226., w, 76.);
+            let lines = p.layout(
+                self.nodes.status.clone(),
+                FontId::proportional(14.),
+                swatch().sub,
+                w,
+            );
+            p.with_clip_rect(area).galley(area.min, lines, swatch().sub);
+            ui.allocate_rect(area, Sense::hover())
+                .on_hover_text(&self.nodes.status);
         }
-        let mut submit = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if self.join {
-            text(
-                &p,
-                x,
-                y + 257.,
-                if self.invite.trim().is_empty() {
-                    "Kód pozvánky"
-                } else if crate::net::live_only(&self.invite) {
-                    "Pozvánka · jen zprávy od připojení"
-                } else {
-                    "Pozvánka · včetně sdílené historie"
-                },
-                14.,
-                TEXT,
-            );
-            let code = field(
-                ui,
-                rect(x, y + 275., w, 44.),
-                &mut self.invite,
-                "Vlož kód pozvánky…",
-                crate::net::epoch::MAX_CODE,
-                true,
-            );
-            if self.error.is_empty() && crate::net::needs_password(&self.invite) {
-                let saved =
-                    crate::net::remembered(&self.invite, &self.find.saved().entries).is_some();
-                center(
-                    &p,
-                    pos2(x + w / 2., y + 463.),
-                    if saved {
-                        "Přístup je uložený na tomto zařízení."
-                    } else {
-                        "Po kliknutí na Připojit se zadej heslo."
-                    },
-                    13.,
-                    MINT,
-                );
-            } else if self.error.is_empty()
-                && let Some(title) = crate::net::public_title(&self.invite)
-            {
-                fit_text(
-                    &p,
-                    rect(x, y + 453., w, 22.),
-                    &format!("Veřejná · {title}"),
-                    14.,
-                    MINT,
-                );
-            }
-            if code.changed()
-                && let Some(nick) = self.find.nickname(&self.invite)
-            {
-                self.name = nick;
-            }
-            if submit {
-                code.request_focus();
-            }
-            submit = code.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        } else {
-            text(&p, x, y + 257., "Název místnosti", 15., TEXT);
-            text(
-                &p,
-                x + 131.,
-                y + 257.,
-                if self.find.public {
-                    "veřejně viditelný"
-                } else {
-                    "volitelné"
-                },
-                13.,
-                SUB,
-            );
-            let title = field(
-                ui,
-                rect(x, y + 275., w, 44.),
-                &mut self.find.title,
-                "Například Herní večery",
-                24,
-                false,
-            );
-            submit |= title.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            let half = (w - 6.) / 2.;
-            for (public, label, symbol) in [
-                (false, "Soukromá", Icon::Shield),
-                (true, "Veřejná", Icon::Network),
-            ] {
-                let active = self.find.public == public;
-                let start = if public { x + half + 6. } else { x };
-                if button(
-                    ui,
-                    rect(start, y + 326., half, 34.),
-                    label,
-                    Some(symbol),
-                    if active { SELECTED } else { INPUT },
-                    if active { MINT } else { SUB },
-                ) {
-                    if public {
-                        self.access = Default::default();
-                    }
-                    self.find.public = public;
-                    self.error.clear();
-                }
-            }
-            let history_width = if self.find.public { w } else { w - 145. };
-            if !self.find.public {
-                settings_ui::switch_at(
-                    ui,
-                    rect(x + w - 120., y + 362., 120., 30.),
-                    &mut self.access.enabled,
-                    "Heslo",
-                )
-                .on_hover_text("Po vytvoření pozvánky bude při prvním vstupu potřeba i heslo.");
-            }
-            settings_ui::switch_at(ui,rect(x,y+362.,history_width,30.),&mut self.find.live_only,"Jen zprávy od připojení")
-                .on_hover_text("Zapnutím vyloučíš starší zprávy a obrázky. Podepsaná metadata historie se synchronizují. Volbu nelze později změnit.");
-        }
-        let action = bottom + 14.;
-        settings_ui::switch_at(ui,rect(x,bottom-45.,w,30.),&mut self.find.ephemeral,"Tuto návštěvu neukládat")
-            .on_hover_text("Tato návštěva se neuloží ani neobnoví po restartu. Identita zůstane stejná a ostatní členové mohou mít své kopie.");
         if button(
             ui,
-            rect(x - 16., action, w + 32., 48.),
-            if self.join {
-                "Připojit se"
-            } else if self.access.enabled && !self.find.public {
-                "Pokračovat k heslu"
-            } else {
-                "Vytvořit místnost"
-            },
-            Some(if self.join { Icon::Arrow } else { Icon::Plus }),
-            MINT,
-            INK,
-        ) || submit
-        {
-            if !valid_name(&self.name) {
-                self.error = "Nejdřív zadej svoje jméno.".into();
-            } else if !self.join
-                && self.find.public
-                && !crate::net::valid_title(self.find.title.trim())
-            {
-                self.error = "Zadej veřejný název o délce 1 až 24 znaků.".into();
-            } else if !self.join
-                && !self.find.title.trim().is_empty()
-                && !valid_name(&self.find.title)
-            {
-                self.error = "Zkontroluj název místnosti.".into();
-            } else if self.join && self.invite.trim().is_empty() {
-                self.error = "Vlož pozvánku do místnosti.".into();
-            } else {
-                self.error.clear();
-                self.find.title = self.find.title.trim().to_owned();
-                self.submit_room();
-            }
-        }
-        self.password_dialog(ui.ctx());
-        if self.error.is_empty() && !self.join {
-            let note = if self.find.public && !self.find.live_only {
-                "Kdokoli může vstoupit a číst celou historii včetně příloh."
-            } else if self.find.live_only {
-                "Noví členové neuvidí starší zprávy."
-            } else {
-                "Noví členové získají i historii chatu."
-            };
-            center(
-                &p,
-                pos2(x + w / 2., action + 67.),
-                note,
-                13.,
-                if self.find.public && !self.find.live_only {
-                    ROSE
-                } else {
-                    SUB
-                },
-            );
-        }
-        if !self.error.is_empty() {
-            let msg = p.layout(self.error.clone(), FontId::proportional(14.), ROSE, w);
-            let res = ui.allocate_rect(
-                rect(x, action + 55., w, (r.bottom() - action - 57.).min(60.)),
-                Sense::hover(),
-            );
-            p.with_clip_rect(res.rect).galley(res.rect.min, msg, ROSE);
-            res.on_hover_text(&self.error);
+            rect(x, y + 317., w, 46.),
+            "Zrušit",
+            None,
+            swatch().field,
+            swatch().sub,
+        ) {
+            self.leave_room();
         }
     }
 
@@ -837,14 +679,8 @@ impl BitWave {
             Err(e) => self.error = format!("Zvuk přenosu: {e}"),
         }
     }
-    fn dialog(id: &str) -> Modal {
-        Modal::new(Id::new(id)).frame(
-            Frame::new()
-                .inner_margin(22)
-                .corner_radius(16)
-                .fill(PANEL)
-                .stroke(Stroke::new(1.0_f32, BORDER)),
-        )
+    fn dialog(id: &str) -> Dialog {
+        Dialog(Id::new(id))
     }
     fn dialog_style(ui: &mut Ui) {
         settings_ui::style(ui);
@@ -858,7 +694,7 @@ impl BitWave {
             ui.spacing_mut().item_spacing.x = 5.;
             ui.add_sized(
                 [108., 30.],
-                Label::new(RichText::new(title).color(SUB)).halign(Align::Min),
+                Label::new(RichText::new(title).color(swatch().sub)).halign(Align::Min),
             );
             let width = if values.len() > 5 { 53. } else { 76. };
             ui.spacing_mut().button_padding.x = 3.;
@@ -870,15 +706,26 @@ impl BitWave {
                     format!("{value}{suffix}")
                 })
                 .size(14.)
-                .color(if active { MINT } else { TEXT });
+                .color(if active {
+                    swatch().accent
+                } else {
+                    swatch().text
+                });
                 let item = Button::new(label)
-                    .corner_radius(8)
+                    .corner_radius(radius(8))
                     .fill(if active {
                         Color32::from_rgb(35, 68, 71)
                     } else {
-                        FIELD
+                        swatch().field
                     })
-                    .stroke(Stroke::new(1.0_f32, if active { MINT } else { BORDER }));
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if active {
+                            swatch().accent
+                        } else {
+                            swatch().border
+                        },
+                    ));
                 if ui.add_sized([width, 32.], item).clicked() {
                     *selected = value;
                 }
@@ -886,17 +733,26 @@ impl BitWave {
         });
     }
 
-    fn quality_ui(ui: &mut Ui, q: &mut crate::video::Quality, native: Option<(u32, u32)>) -> bool {
-        use crate::video::{MIN_HEIGHT, RATES, fit};
+    fn quality_ui(
+        ui: &mut Ui,
+        q: &mut crate::video::Quality,
+        native: Option<(u32, u32)>,
+        window: bool,
+    ) -> bool {
+        use crate::video::{MIN_HEIGHT, RATES, negotiation::Offer};
         let (w, h) = native.unwrap_or_default();
         let top = (h & !1).min(8192);
-        let ready = top >= MIN_HEIGHT;
+        let small_window = window && native.is_some() && top < MIN_HEIGHT;
         let mut height = q.height.clamp(MIN_HEIGHT, top.max(MIN_HEIGHT)) & !1;
         ui.horizontal(|ui| {
             ui.add_sized(
                 [105., 32.],
-                Label::new(RichText::new("Rozlišení").color(SUB)).halign(Align::Min),
+                Label::new(RichText::new("Rozlišení").color(swatch().sub)).halign(Align::Min),
             );
+            if small_window {
+                ui.label("Automaticky podle velikosti okna");
+                return;
+            }
             ui.spacing_mut().slider_width = 286.;
             if ui
                 .add_enabled(
@@ -906,7 +762,6 @@ impl BitWave {
                         .suffix("p"),
                 )
                 .changed()
-                && ready
             {
                 q.height = height & !1;
             }
@@ -915,7 +770,7 @@ impl BitWave {
         ui.horizontal(|ui| {
             ui.add_sized(
                 [105., 32.],
-                Label::new(RichText::new("Datový tok").color(SUB)).halign(Align::Min),
+                Label::new(RichText::new("Datový tok").color(swatch().sub)).halign(Align::Min),
             );
             ui.spacing_mut().slider_width = 286.;
             let mut mbps = q.kbps as f32 / 1000.;
@@ -935,29 +790,32 @@ impl BitWave {
             use crate::video::Color;
             ui.add_sized(
                 [105., 32.],
-                Label::new(RichText::new("Barvy").color(SUB)).halign(Align::Min),
+                Label::new(RichText::new("Barvy").color(swatch().sub)).halign(Align::Min),
             );
             for mode in [Color::Sdr8, Color::Sdr10, Color::Hdr10] {
                 ui.selectable_value(&mut q.color, mode, mode.label());
             }
         });
-        let (out_w, out_h) = fit(w, h, q.height);
-        let valid = Self::valid_output(out_w, out_h);
+        let output = Offer::for_source((w, h), *q, window);
+        let valid = output.is_ok();
         ui.horizontal(|ui| {
             ui.add_sized(
                 [105., 32.],
-                Label::new(RichText::new("Výstup").color(SUB)).halign(Align::Min),
+                Label::new(RichText::new("Výstup").color(swatch().sub)).halign(Align::Min),
             );
-            let label = if native.is_none() {
-                "Vyber zdroj obrazu".into()
-            } else if !ready {
-                "Zvětši okno alespoň na výšku 1080 px.".into()
-            } else if !valid {
-                "Sniž rozlišení výstupu.".into()
-            } else {
-                format!("{out_w} × {out_h}  ·  AV1  ·  DirectX 12")
+            let label = match output {
+                Ok(offer) => {
+                    let (out_w, out_h) = offer.dimensions();
+                    format!("{out_w} × {out_h}  ·  AV1  ·  DirectX 12")
+                }
+                Err(_) if native.is_none() => "Vyber zdroj obrazu".into(),
+                Err(reason) => reason.into(),
             };
-            ui.label(RichText::new(label).color(if valid { MINT } else { SUB }));
+            ui.label(RichText::new(label).color(if valid {
+                swatch().accent
+            } else {
+                swatch().sub
+            }));
         });
         ui.separator();
         settings_ui::switch(
@@ -975,7 +833,7 @@ impl BitWave {
         } else {
             "Rozsah posuvníku určí vybraný monitor nebo okno.".into()
         };
-        ui.label(RichText::new(hint).color(SUB).size(13.));
+        ui.label(RichText::new(hint).color(swatch().sub).size(13.));
         valid
     }
 
@@ -1001,30 +859,35 @@ impl BitWave {
                     gallery.detail(ui, &mut self.sound);
                     ui.separator();
                     let native = gallery.native();
-                    let (w, h) = native.unwrap_or_default();
-                    let (out_w, out_h) = crate::video::fit(w, h, quality.height);
-                    let valid = Self::valid_output(out_w, out_h);
-                    let mut actual = quality;
-                    actual.height = out_h;
+                    let window = gallery.selected().is_some_and(|s| s.target.is_window());
+                    let output = native.map(|size| {
+                        crate::video::negotiation::Offer::for_source(size, quality, window)
+                    });
+                    let valid = matches!(output, Some(Ok(_)));
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_width(348.);
                             ui.label(
-                                RichText::new(if valid {
-                                    actual.label()
-                                } else if native.is_none() {
-                                    "Čekám na náhled…".into()
-                                } else if h < 1080 {
-                                    "Zvětši okno alespoň na výšku 1080 px.".into()
-                                } else {
-                                    "Sniž rozlišení výstupu.".into()
+                                RichText::new(match output {
+                                    Some(Ok(mode)) if window => {
+                                        let (w, h) = mode.dimensions();
+                                        let size = if mode.height == mode.native.1 & !1 {
+                                            "nativní"
+                                        } else {
+                                            "zmenšeno"
+                                        };
+                                        format!("{w} × {h}  ·  {size}  ·  {} FPS", mode.fps)
+                                    }
+                                    Some(Ok(mode)) => mode.apply(quality).label(),
+                                    Some(Err(reason)) => reason.into(),
+                                    None => "Čekám na náhled…".into(),
                                 })
-                                .color(if valid { TEXT } else { SUB })
+                                .color(if valid { swatch().text } else { swatch().sub })
                                 .size(16.),
                             );
                             ui.label(
                                 RichText::new(format!("AV1  ·  {}", quality.color.label()))
-                                    .color(MINT),
+                                    .color(swatch().accent),
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1034,7 +897,7 @@ impl BitWave {
                     ui.add_space(12.);
                     ui.horizontal(|ui| {
                         if ui
-                            .add_sized([148., 40.], Button::new("Zrušit").corner_radius(9))
+                            .add_sized([148., 40.], Button::new("Zrušit").corner_radius(radius(9)))
                             .clicked()
                         {
                             self.confirm = false;
@@ -1042,10 +905,10 @@ impl BitWave {
                         accept = ui
                             .add_enabled(
                                 valid && gallery.selected().is_some(),
-                                Button::new(RichText::new("Spustit sdílení").color(INK))
+                                Button::new(RichText::new("Spustit sdílení").color(swatch().ink))
                                     .min_size(vec2(360., 40.))
-                                    .corner_radius(9)
-                                    .fill(MINT),
+                                    .corner_radius(radius(9))
+                                    .fill(swatch().accent),
                             )
                             .clicked();
                     });
@@ -1080,64 +943,6 @@ impl BitWave {
         self.gallery = None;
     }
 
-    fn refresh_updates(&mut self) {
-        if !self.updating {
-            let v = crate::updates::local_version();
-            self.ready = v.as_ref().is_some_and(crate::updates::newer);
-            self.update_status = v.map_or_else(
-                || "Zatím nemáš uložený balíček.".into(),
-                |v| format!("Ověřený balíček · {v}"),
-            );
-        }
-    }
-    fn updates_ui(&mut self, ui: &mut Ui) {
-        settings_ui::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(122., 40.), Sense::hover());
-                brand(ui.painter(), r.left(), r.center().y);
-                ui.colored_label(MINT, format!("Verze {}", crate::updates::CURRENT));
-            });
-            if !self.update_status.is_empty() {
-                ui.label(RichText::new(&self.update_status).color(TEXT));
-            }
-        });
-        settings_ui::card(ui, |ui| {
-            settings_ui::heading(ui, "Aktualizace od členů místnosti");
-            settings_ui::hint(
-                ui,
-                "BitWave ověří podpis stažené aktualizace před instalací.",
-            );
-            ui.label(format!("Soubor {} přetáhni do okna BitWave. Ověřenou aktualizaci můžeš sdílet s ostatními.",crate::updates::PACKAGE));
-            if self.room.members.len() > 1
-                && ui
-                    .add_enabled(!self.updating, Button::new("Vyhledat aktualizaci u členů"))
-                    .clicked()
-            {
-                if self
-                    .session
-                    .as_ref()
-                    .unwrap()
-                    .tx
-                    .try_send(Input::Fetch)
-                    .is_ok()
-                {
-                    self.updating = true;
-                    self.update_status = "Stahuji a ověřuji podpis…".into();
-                } else {
-                    self.update_status = "Přenos se nepodařilo spustit.".into();
-                }
-            }
-        });
-        if self.ready {
-            ui.label("Instalace ukončí aktuální spojení a restartuje BitWave.");
-            if ui.button("Nainstalovat a restartovat").clicked()
-                && let Err(e) = crate::updates::install()
-            {
-                self.update_status = format!("{e:#}");
-            }
-        }
-    }
-
     fn sync_call(&mut self) {
         self.send(Action::Call {
             listening: self.call.is_some(),
@@ -1156,55 +961,137 @@ impl BitWave {
     }
     fn conversation(&mut self, ui: &mut Ui, r: Rect) {
         let p = ui.painter().clone();
-        // Keep both sides of the conversation in view on wide monitors.
-        let w = (r.width() - 48.).min(1080.);
+        let fluent = swatch().fluent;
+        // Keep long lines readable on wide monitors.
+        let gutter = if self.watching() {
+            20.
+        } else if fluent {
+            32.
+        } else {
+            48.
+        };
+        let w = (r.width() - gutter).min(if fluent { 900. } else { 1080. });
         let x = r.center().x - w * 0.5;
         let bottom = r.bottom() - 24.;
-        let extra = self.reply_bar(ui, rect(x, bottom - 91., w, 36.));
+        let input_id = ui.make_persistent_id("Napiš zprávu…");
+        let insets = if fluent {
+            vec2(60., 112.)
+        } else {
+            vec2(17., 171.)
+        };
+        let reserved = if self.media.has_attachment() {
+            attachment_tile::HEIGHT + 7.
+        } else {
+            0.
+        } + if self.media.reply.is_some() { 36. } else { 0. }
+            + self.media.transfer_height();
+        let editor = self.preferences.chat.measure_frame(
+            ui,
+            input_id,
+            &self.draft,
+            vec2(w, r.height() - 142. - reserved),
+            insets,
+            self.room.sharing.is_some() || self.sharing.is_some(),
+        );
+        let growth = editor.extra;
+        let attachment = self.attachment_bar(
+            ui,
+            rect(
+                x,
+                bottom - growth - 59. - attachment_tile::HEIGHT,
+                w,
+                attachment_tile::HEIGHT,
+            ),
+        );
+        let extra =
+            attachment + self.reply_bar(ui, rect(x, bottom - growth - 91. - attachment, w, 36.));
+        let extra = extra
+            + self
+                .media
+                .file_bar(ui, rect(x, bottom - growth - 102. - extra, w, 44.));
         let mut list = ui.new_child(UiBuilder::new().max_rect(rect(
             x,
             r.top(),
             w,
-            (r.height() - 92. - extra).max(0.),
+            (r.height() - if fluent { 80. } else { 92. } - extra - growth).max(0.),
         )));
         if self.chat.is_empty() && list.max_rect().height() > 113. {
-            let at = list.max_rect().center();
-            p.circle_filled(at - vec2(0., 30.), 26., SELECTED);
-            icon(&p, at - vec2(0., 30.), Icon::Chat, MINT);
-            center(&p, at + vec2(0., 15.), "Tady začíná váš chat", 21., TEXT);
-            if r.height() > 255. {
-                center(
-                    &p,
-                    at + vec2(0., 43.),
-                    if self.room.members.len() == 1 {
-                        "Napiš první zprávu nebo zkopíruj pozvánku pro přátele."
-                    } else {
-                        "Napiš první zprávu nebo se připoj k hovoru."
-                    },
-                    14.,
-                    SUB,
+            if self.watching() {
+                let at = list.max_rect().center();
+                icon(
+                    list.painter(),
+                    at - vec2(0., 22.),
+                    Icon::Chat,
+                    swatch().accent,
                 );
+                center(
+                    list.painter(),
+                    at + vec2(0., 12.),
+                    "Napiš první zprávu",
+                    16.,
+                    swatch().sub,
+                );
+            } else {
+                self.welcome(&mut list);
             }
         } else if !self.chat.is_empty() {
             self.bubble_list(&mut list, w);
         }
-        let composer = rect(x, bottom - 54., w, 60.);
-        let input_id = ui.make_persistent_id("Napiš zprávu…");
-        let editable = ui.is_enabled() && !self.social.open;
+        let controls = if fluent {
+            rect(x, bottom - 48., w, 48.)
+        } else {
+            rect(x, bottom - 54., w, 60.)
+        };
+        let composer = controls.with_min_y(controls.top() - growth);
+        let editable = ui.is_enabled() && !self.room_dialog_open();
         if !editable {
             ui.memory_mut(|m| m.surrender_focus(input_id));
         }
         let focus = ui.memory(|m| m.has_focus(input_id));
         self.mention_keys(ui, input_id, focus);
-        panel(&p, composer, 15, CARD, if focus { MINT } else { BORDER });
-        let draft = field(
+        panel(
+            &p,
+            composer,
+            if fluent { 2 } else { 15 },
+            swatch().card,
+            if focus {
+                swatch().accent
+            } else {
+                swatch().border
+            },
+        );
+        let edit = rect(x, bottom - 48. - growth, w, 48. + growth);
+        let allow_send = editable && self.room_shortcuts_enabled(ui.ctx());
+        let mut paste = false;
+        let allow_paste = editable && self.paste_available();
+        let activity = if self.preferences.chat.spell.use_activity && !self.room.reconnecting {
+            let mine = self.me.and_then(|id| self.room.members.get(&id));
+            spell::Activity {
+                call: self.room.members.values().any(|m| m.listening)
+                    && !mine.is_some_and(|m| m.listening),
+                muted: mine.is_some_and(|m| m.listening && !m.mic),
+                viewing: self.room.sharing.is_some() && self.me != self.room.sharing,
+                sharing: self.me.is_some() && self.me == self.room.sharing,
+                downloading: self.media.downloads.receiving_now(),
+            }
+        } else {
+            Default::default()
+        };
+        let spelling = spell::Input::room(&mut self.spellbook, self.tab_id, &self.room)
+            .with_activity(activity)
+            .in_room(self.effects.room_key)
+            .with_paste(allow_paste.then_some(&mut paste));
+        let (draft, enter) = editor.show(
             ui,
-            rect(x + 3., bottom - 48., w - 160., 48.),
+            edit,
             &mut self.draft,
             "Napiš zprávu…",
-            CHAT_LIMIT,
-            false,
+            allow_send,
+            spelling,
         );
+        if paste {
+            self.paste_from_menu(ui.ctx());
+        }
         self.mention_picker(ui, composer, &draft);
         self.typing_line(ui, composer);
         if editable && std::mem::take(&mut self.media.focus) {
@@ -1213,23 +1100,81 @@ impl BitWave {
                 self.error = "Pro panel emoji stiskni Win + tečka.".into();
             }
         }
-        self.media_buttons(ui, x + w - 146., bottom - 44.);
+        self.media_buttons(ui, controls);
         p.vline(
-            x + w - 56.,
+            if fluent { x + 46. } else { x + w - 56. },
             bottom - 38.0..=bottom - 10.,
-            Stroke::new(1_f32, BORDER),
+            Stroke::new(1_f32, swatch().border),
         );
-        let enter = editable && draft.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if button(
-            ui,
-            rect(x + w - 48., bottom - 44., 40., 40.),
-            "",
-            Some(Icon::Send),
-            MINT,
-            INK,
-        ) || enter
-        {
-            if !self.draft.trim().is_empty()
+        let send = if fluent {
+            let area = controls.with_min_x(controls.right() - 52.);
+            let hit = ui
+                .allocate_rect(area, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(self.media.send_hint(self.preferences.chat));
+            hit.widget_info(|| {
+                WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Odeslat zprávu")
+            });
+            let fill = if hit.is_pointer_button_down_on() {
+                swatch().accent.gamma_multiply(0.82)
+            } else if hit.hovered() {
+                swatch().accent.lerp_to_gamma(Color32::WHITE, 0.16)
+            } else {
+                swatch().accent
+            };
+            p.rect_filled(area, 1, fill);
+            if hit.has_focus() {
+                p.rect_stroke(
+                    area.shrink(2.),
+                    1,
+                    Stroke::new(1.5_f32, swatch().ink),
+                    StrokeKind::Inside,
+                );
+            }
+            icon(&p, area.center(), Icon::Send, swatch().ink);
+            hit.clicked()
+        } else {
+            button(
+                ui,
+                rect(x + w - 48., bottom - 44., 40., 40.),
+                "",
+                Some(Icon::Send),
+                swatch().accent,
+                swatch().ink,
+            )
+        };
+        let count = self.media.attachment_count();
+        if count > 1 {
+            let at = pos2(x + w - 42., bottom - 39.);
+            p.circle_filled(at, 10., swatch().ink);
+            center(&p, at, &count.to_string(), 12., swatch().accent);
+        }
+        if editable && !self.room_dialog_open() && self.draft.chars().count() > CHAT_LIMIT {
+            let allowed = !self.media.has_attachment()
+                && self.media.reply.is_none()
+                && self.media.can_append()
+                && !self.media_locked()
+                && !crate::net::media_blocked();
+            match formatting::overflow(ui, &draft, &self.draft, allowed) {
+                formatting::Overflow::Split => {
+                    let session = self.session.as_ref();
+                    if !formatting::split(&mut self.draft, |s| {
+                        session.is_some_and(|session| session.action(Action::Chat(s)))
+                    }) {
+                        self.error = "Zbývající části zprávy zůstaly v editoru.".into();
+                    }
+                }
+                formatting::Overflow::File(path) => {
+                    self.media.open(ui.ctx(), vec![path]);
+                    self.draft.clear()
+                }
+                formatting::Overflow::Error(e) => self.error = e,
+                formatting::Overflow::Keep => {}
+            }
+        } else if (send || enter) && editable && !self.room_dialog_open() {
+            if self.media.has_attachment() {
+                self.send_attachment(ui.ctx());
+            } else if !self.draft.trim().is_empty()
                 && match self.media.reply {
                     Some(id) => self.send_change(crate::net::archive::Change::Reply(
                         id,
@@ -1239,208 +1184,108 @@ impl BitWave {
                     None => self.send(Action::Chat(self.draft.clone())),
                 }
             {
+                self.media.delivery.sending = Some(Instant::now());
                 self.media.reply = None;
                 self.draft.clear();
             }
             draft.request_focus();
         }
+        if self
+            .media
+            .delivery
+            .sending
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+            && w > 440.
+        {
+            self.media.delivery.spinner(ui, pos2(x + 6., bottom + 11.));
+            text(&p, x + 19., bottom + 11., "Odesílám…", 13., swatch().accent);
+        }
+        if editable
+            && ui.input(|i| {
+                !i.raw.hovered_files.is_empty()
+                    && !i.raw.hovered_files.iter().any(|f| {
+                        f.path
+                            .as_ref()
+                            .is_some_and(|p| crate::updates::is_package(p))
+                    })
+            })
+            && !self.media_locked()
+            && !self.room_dialog_open()
+        {
+            let p = ui
+                .ctx()
+                .layer_painter(LayerId::new(Order::Foreground, input_id.with("drop")));
+            p.rect_filled(r.shrink(5.), 8, swatch().bg.gamma_multiply(0.90));
+            p.rect_stroke(
+                r.shrink(5.),
+                8,
+                Stroke::new(1.6_f32, swatch().accent),
+                StrokeKind::Inside,
+            );
+            icon(&p, r.center() - vec2(0., 24.), Icon::Plus, swatch().accent);
+            center(
+                &p,
+                r.center() + vec2(0., 8.),
+                "Přetáhni přílohy do zprávy",
+                16.,
+                swatch().text,
+            );
+            if w > 340. {
+                center(
+                    &p,
+                    r.center() + vec2(0., 35.),
+                    "Před odesláním uvidíš náhledy",
+                    14.,
+                    swatch().sub,
+                );
+            }
+        }
         self.room_typing(&draft);
+        self.sync_room_draft(false);
     }
 
     fn room_dialog_open(&self) -> bool {
         self.find.rooms.blocks_chat()
+            || self.media.info_open
             || self.social.open
+            || self.downloads_open
+            || self.quick.open
+            || self.alerts.center_open
             || self.preferences.tab.is_some()
             || self.confirm
+            || self.media.files.open
             || self.media.search.open
             || self.media.menu.is_some()
             || self.media.reaction.is_some()
-            || self.media.preview_open()
+            || self.media.modal_open()
     }
 
     // Raw key events can still reach a Ui underneath an egui modal.
     fn room_shortcuts_enabled(&self, ctx: &Context) -> bool {
         !self.room_dialog_open()
+            && !self.hub.sidebar.sections_expanded
+            && !self.members_drawer
             && ctx.memory(|m| m.top_modal_layer().is_none())
             && !Popup::is_any_open(ctx)
     }
 
-    fn room_ui(&mut self, ui: &mut Ui, r: Rect, me: Peer) {
+    fn room_warnings(&mut self, ui: &mut Ui, x: f32, mut y: f32, w: f32) -> f32 {
         let p = ui.painter().clone();
-        let layout = room_layout::RoomLayout::new(
-            r,
-            self.hub.members_hidden,
-            self.hub.sidebar.is_collapsed(),
-        );
-        let was_covered = self.hub.sidebar.drawer;
-        if self.room_sidebar(ui, &layout) {
-            self.add_room();
-            return;
-        }
-        // Keep the footer and sidebar interactive. The key that dismisses the
-        // drawer must not reach the chat on the same frame.
-        if was_covered || self.hub.sidebar.drawer {
-            ui.disable();
-            ui.set_opacity(1.0); // The foreground area already shades the chat.
-        }
-        let close = layout.members.is_some_and(|panel| {
-            let mut list = ui.new_child(UiBuilder::new().id_salt("members").max_rect(panel));
-            self.members_panel(&mut list, panel, me)
-        });
-        let r = layout.main;
-        let x = r.left() + 24.;
-        let w = r.width() - 48.;
-        let unread = self.alerts.unread > 0;
-        let h = room_layout::Header::new(r, unread);
-        p.rect_filled(r.with_max_y(r.top() + 72.), 0, PANEL);
-        p.hline(r.x_range(), r.top() + 72., Stroke::new(1_f32, BORDER));
-        let title = if self.find.title.is_empty() {
-            "Společný chat"
-        } else {
-            &self.find.title
-        };
-        if !unread || h.unread != h.room_icon {
-            p.rect_filled(h.room_icon, 12, SELECTED);
-            icon(&p, h.room_icon.center(), Icon::Chat, MINT);
-        }
-        fit_text(&p, h.title, title, 19., TEXT);
-        ui.allocate_rect(h.title, Sense::hover())
-            .on_hover_text(title);
-        if personal::gear(ui, h.gear, "header", title) {
-            self.open_tab(Tab::Room);
-        }
-        self.security_indicator(ui, me, h.security);
-        if unread {
-            let count = self.alerts.unread;
-            let hint = format!("Nepřečtené zprávy · {count}\nPřejít na první nepřečtenou zprávu");
-            let jump = button_response(ui, h.unread, &rooms::unread_label(count), None, MINT, INK);
-            jump.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &hint));
-            if jump.on_hover_text(hint).clicked() {
-                self.alerts.jump = true;
-                self.expanded = false;
-            }
-        }
-        let visible = layout.members.is_some();
-        let toggle = button_response(
-            ui,
-            h.toggle,
-            &self.room.members.len().to_string(),
-            Some(Icon::Members),
-            if visible { SELECTED } else { FIELD },
-            if visible { MINT } else { TEXT },
-        );
-        let hint = if visible {
-            "Skrýt členy"
-        } else {
-            "Zobrazit členy"
-        };
-        toggle.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
-        if toggle.on_hover_text(hint).clicked() || close {
-            let input = ui.make_persistent_id("Napiš zprávu…");
-            if ui.memory(|m| m.has_focus(input)) {
-                self.media.focus = true;
-            }
-            self.hub.members_hidden = visible;
-            ui.ctx().request_repaint();
-        }
-        if !self.ticket.is_empty() {
-            let copied = self
-                .copied
-                .filter(|(t, _)| t.elapsed() < Duration::from_secs(3));
-            let done = copied.is_some();
-            let label = if copied.is_some_and(|(_, no_tcp)| no_tcp) {
-                "Kopie bez TCP uzlu"
-            } else if done {
-                "Zkopírováno"
-            } else {
-                "Kopírovat pozvánku"
-            };
-            let glyph = if done { Icon::Check } else { Icon::Copy };
-            let compact = h.invite.width() <= 40.;
-            let copy = button_response(
-                ui,
-                h.invite,
-                if compact { "" } else { label },
-                Some(glyph),
-                SELECTED,
-                MINT,
-            );
-            copy.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-            if compact {
-                if done {
-                    // In particular, keep the warning about a missing TCP relay visible.
-                    copy.show_tooltip_text(label);
-                } else {
-                    copy.clone().on_hover_text(label);
-                }
-            }
-            if copy.clicked() {
-                let Some(session) = self.session.as_ref() else {
-                    return;
-                };
-                let Ok(code) = session.invitation(&self.ticket) else {
-                    self.error = "Pozvánku nelze připravit.".into();
-                    return;
-                };
-                let no_tcp = self.nodes.discover()
-                    && self.ticket.starts_with("oz5-")
-                    && session.public_relays() == 0;
-                if !self.endpoint.copy_invite(code) {
-                    self.error = "Schránka není dostupná. Zkus pozvánku zkopírovat znovu.".into();
-                    return;
-                }
-                self.copied = Some((Instant::now(), no_tcp));
-            }
-        }
-        let settings = button_response(
-            ui,
-            h.settings,
-            if h.settings.width() <= 40. {
-                ""
-            } else {
-                "Nastavení"
-            },
-            Some(Icon::AppSettings),
-            FIELD,
-            TEXT,
-        );
-        settings.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Nastavení aplikace")
-        });
-        if settings.on_hover_text("Nastavení aplikace").clicked() {
-            self.open_tab(Tab::Voice);
-        }
-        for (area, glyph, label, pins) in [
-            (
-                h.search,
-                Icon::Search,
-                "Hledat ve zprávách  ·  Ctrl + F",
-                false,
-            ),
-            (h.pins, Icon::Pin, "Připnuté zprávy", true),
-        ] {
-            if icon_button(ui, area, glyph, label, FIELD, TEXT) {
-                self.media.search.begin(pins);
-                self.expanded = false;
-            }
-        }
-        if ui.is_enabled()
-            && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::F))
-            && self.room_shortcuts_enabled(ui.ctx())
-        {
-            self.media.search.begin(false);
-            self.expanded = false;
-        }
-        let mut y = r.top() + 86.;
         let issue = self
             .active_mic()
             .then(|| *self.voice_settings.health.lock().unwrap());
         if let Some(message) = issue.and_then(crate::audio::MicIssue::message) {
             let alert = rect(x, y, w, 38.);
-            panel(&p, alert, 9, FIELD, ROSE);
+            panel(&p, alert, 9, swatch().field, ROSE);
             icon(&p, pos2(x + 20., y + 19.), Icon::Mic, ROSE);
             fit_text(&p, rect(x + 39., y, w - 122., 38.), message, 13., ROSE);
-            center(&p, pos2(alert.right() - 42., y + 19.), "Zvuk", 14., TEXT);
+            center(
+                &p,
+                pos2(alert.right() - 42., y + 19.),
+                "Zvuk",
+                14.,
+                swatch().text,
+            );
             if ui
                 .allocate_rect(alert, Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -1453,7 +1298,7 @@ impl BitWave {
         }
         if !self.error.is_empty() {
             let alert = rect(x, y, w, 42.);
-            panel(&p, alert, 9, FIELD, ROSE);
+            panel(&p, alert, 9, swatch().field, ROSE);
             text(
                 &p.with_clip_rect(alert.shrink2(vec2(36., 0.))),
                 x + 36.,
@@ -1477,6 +1322,214 @@ impl BitWave {
             }
             y += 52.;
         }
+        y
+    }
+
+    fn room_ui(&mut self, ui: &mut Ui, r: Rect, me: Peer) {
+        self.remember_room();
+        self.sync_room_draft(false);
+        if self.watching() {
+            self.watch_room(ui, r, me);
+            self.chat_dialogs(ui);
+            return;
+        }
+        let p = ui.painter().clone();
+        if self.focused_video()
+            && self.room_shortcuts_enabled(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.expanded = false;
+        }
+        let narrow = r.width() < 1000.;
+        let layout = self.room_layout(r);
+        if layout.can_dock || self.focused_video() || self.room_dialog_open() {
+            self.members_drawer = false;
+        }
+        let was_covered =
+            self.hub.sidebar.drawer || self.hub.sidebar.sections_expanded || self.members_drawer;
+        if self.members_drawer {
+            ui.disable();
+            ui.set_opacity(1.);
+        }
+        if swatch().fluent && !self.focused_video() {
+            self.fluent_navigation(ui, r, &layout, me);
+            self.resize_chat_panels(ui, r, &layout);
+        }
+        if !self.focused_video() && self.room_sidebar(ui, &layout) {
+            self.add_room();
+            return;
+        }
+        let roster_opacity =
+            self.roster_opacity(ui.ctx(), self.members_drawer || layout.members.is_some());
+        if self.members_drawer {
+            // An overlay should not permanently override the desktop panel preference.
+            self.roster_drawer(ui.ctx(), r, me, roster_opacity);
+        }
+        if ui.is_enabled()
+            && (was_covered || self.hub.sidebar.drawer || self.hub.sidebar.sections_expanded)
+        {
+            ui.disable();
+            ui.set_opacity(1.0);
+        }
+        let close = layout.members.is_some_and(|panel| {
+            let mut list = ui.new_child(UiBuilder::new().id_salt("members").max_rect(panel));
+            list.multiply_opacity(roster_opacity);
+            self.members_panel(&mut list, panel, me)
+        });
+        let r = layout.main;
+        self.room_transition(ui);
+        let x = r.left() + 24.;
+        let w = r.width() - 48.;
+        let unread = self.alerts.unread > 0;
+        let fluent = swatch().fluent;
+        let visible = layout.members.is_some() || self.members_drawer;
+        let mut h = if fluent {
+            room_layout::Header::fluent(r, unread, visible)
+        } else {
+            room_layout::Header::new(r, unread)
+        };
+        let back = if fluent { swatch().bg } else { swatch().panel };
+        let fill = if fluent {
+            Color32::TRANSPARENT
+        } else {
+            swatch().field
+        };
+        p.rect_filled(r.with_max_y(r.top() + 72.), 0, back);
+        self.shared_header(ui, r.with_max_y(r.top() + 72.));
+        p.hline(
+            if fluent {
+                r.shrink(16.).x_range()
+            } else {
+                r.x_range()
+            },
+            r.top() + 72.,
+            Stroke::new(1_f32, swatch().border),
+        );
+        if fluent {
+            if self.draw_room_icon(ui, h.room_icon) {
+                h.title.min.x += 54.;
+                h.security.min.x += 54.;
+            }
+        } else if (!unread || h.unread != h.room_icon) && !self.draw_room_icon(ui, h.room_icon) {
+            p.rect_filled(h.room_icon, radius(12), swatch().selected);
+            icon(&p, h.room_icon.center(), Icon::Chat, swatch().accent);
+        }
+        if self.room_title_menu(ui, &h) {
+            return;
+        }
+        self.security_indicator(ui, me, h.security);
+        if unread {
+            let count = self.alerts.unread;
+            let hint = format!("Nepřečtené zprávy · {count}\nPřejít na první nepřečtenou zprávu");
+            let jump = button_response(
+                ui,
+                h.unread,
+                &rooms::unread_label(count),
+                None,
+                swatch().accent,
+                swatch().ink,
+            );
+            jump.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &hint));
+            if jump.on_hover_text(hint).clicked() {
+                self.alerts.jump = true;
+                self.expanded = false;
+            }
+        }
+        let toggle = if fluent {
+            !visible
+                && icon_button(
+                    ui,
+                    h.toggle,
+                    Icon::Members,
+                    "Zobrazit členy a hlasový chat",
+                    fill,
+                    swatch().text,
+                )
+        } else {
+            let toggle = button_response(
+                ui,
+                h.toggle,
+                &self.room.members.len().to_string(),
+                Some(Icon::Members),
+                if visible {
+                    swatch().selected
+                } else {
+                    swatch().field
+                },
+                if visible {
+                    swatch().accent
+                } else {
+                    swatch().text
+                },
+            );
+            let hint = if visible {
+                "Skrýt členy"
+            } else {
+                "Zobrazit členy"
+            };
+            toggle.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
+            toggle.on_hover_text(hint).clicked()
+        };
+        if toggle || close {
+            let input = ui.make_persistent_id("Napiš zprávu…");
+            if ui.memory(|m| m.has_focus(input)) {
+                self.media.focus = true;
+            }
+            self.expanded = false;
+            if narrow {
+                self.members_drawer = !visible;
+            } else {
+                self.hub.members_hidden = visible;
+                self.hub.members_shown = !visible;
+            }
+            ui.ctx().request_repaint();
+        }
+        if !fluent && !self.ticket.is_empty() {
+            self.invite_button(ui, h.invite, false);
+        }
+        let files = button_response(
+            ui,
+            h.files,
+            if h.files.width() > 40. { "Soubory" } else { "" },
+            Some(Icon::Folder),
+            fill,
+            swatch().text,
+        );
+        files.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Sdílené soubory")
+        });
+        if files.on_hover_text("Sdílené soubory").clicked() {
+            self.media.files.begin();
+            self.expanded = false;
+        }
+        for (area, glyph, label, pins) in [
+            (
+                h.search,
+                Icon::Search,
+                "Hledat ve zprávách  ·  Ctrl + F",
+                false,
+            ),
+            (h.pins, Icon::Pin, "Připnuté zprávy", true),
+        ] {
+            if icon_button(ui, area, glyph, label, fill, swatch().text) {
+                self.media.search.begin(pins);
+                self.expanded = false;
+            }
+        }
+        if ui.is_enabled()
+            && ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::F))
+            && self.room_shortcuts_enabled(ui.ctx())
+        {
+            self.media.search.begin(false);
+            self.expanded = false;
+        }
+        let mut y = r.top()
+            + if fluent && self.room.sharing.is_none() {
+                76.
+            } else {
+                86.
+            };
+        y = self.room_warnings(ui, x, y, w);
         if let Some(id) = self.room.sharing {
             let mine = id == me;
             let name = self.room.members.get(&id).map_or("Host", |m| &m.name);
@@ -1524,8 +1577,26 @@ impl BitWave {
                     .session
                     .as_ref()
                     .is_some_and(|s| s.metrics.video.suspended());
+            let window_pause = self
+                .sharing
+                .as_ref()
+                .and_then(|s| s.video.window_pause(self.source.target));
+            // Report the dimensions of the last transmitted frame, even when
+            // the next size is still being negotiated with the viewers.
+            let window_size = if mine && self.source.target.is_window() {
+                self.session.as_ref().and_then(|session| {
+                    let (w, h) = session.metrics.snapshot().size;
+                    (w > 0 && h > 0).then(|| format!("Sdílíš okno · {w} × {h}"))
+                })
+            } else {
+                None
+            };
             let summary = if paused {
                 "Čekám na diváky · snímání pokračuje"
+            } else if let Some(reason) = window_pause {
+                reason
+            } else if let Some(size) = &window_size {
+                size
             } else if mine {
                 "Sdílíš obrazovku"
             } else {
@@ -1544,11 +1615,15 @@ impl BitWave {
                 },
                 36.,
             );
-            let tint = if paused { IRIS } else { MINT };
+            let tint = if paused || window_pause.is_some() {
+                IRIS
+            } else {
+                swatch().accent
+            };
             icon(&p, pos2(x + 10., y + 18.), Icon::Display, tint);
             fit_text(&p, caption.with_min_x(x + 29.), summary, 15., tint);
             ui.allocate_rect(caption, Sense::hover())
-                .on_hover_text(&label);
+                .on_hover_text(window_pause.unwrap_or(&label));
             if mine
                 && self.sharing.is_some()
                 && button(
@@ -1556,8 +1631,8 @@ impl BitWave {
                     rect(x + w - 130., y, 130., 36.),
                     "Kvalita videa",
                     None,
-                    FIELD,
-                    TEXT,
+                    swatch().field,
+                    swatch().text,
                 )
             {
                 self.open_tab(Tab::Sharing);
@@ -1574,23 +1649,28 @@ impl BitWave {
                         "Zapnout zvuk"
                     },
                     None,
-                    FIELD,
-                    TEXT,
+                    swatch().field,
+                    swatch().text,
                 )
             {
                 self.set_share_sound_muted(self.playback.is_some());
             }
             if !mine
-                && button(
+                && icon_button(
                     ui,
                     rect(x + w - 42., y, 42., 36.),
-                    "",
-                    Some(Icon::Expand),
-                    FIELD,
-                    TEXT,
+                    Icon::Expand,
+                    if self.expanded {
+                        "Zobrazit chat a panely  ·  Esc"
+                    } else {
+                        "Soustředit se na sdílenou obrazovku"
+                    },
+                    swatch().field,
+                    swatch().text,
                 )
             {
-                self.expanded = !self.expanded;
+                self.expanded = !self.view.viewer.regular && !self.expanded;
+                self.view.viewer.regular = false;
             }
             if mine {
                 if button(
@@ -1602,8 +1682,8 @@ impl BitWave {
                         "Skrýt náhled"
                     },
                     None,
-                    FIELD,
-                    TEXT,
+                    swatch().field,
+                    swatch().text,
                 ) {
                     self.view.hidden = !self.view.hidden;
                     self.effects.video = None;
@@ -1623,8 +1703,8 @@ impl BitWave {
                     rect(x + w - end - 144., y, 144., 36.),
                     "Celá obrazovka",
                     None,
-                    FIELD,
-                    TEXT,
+                    swatch().field,
+                    swatch().text,
                 ) || (ui.is_enabled()
                     && ui.input(|i| i.key_pressed(Key::F11))
                     && self.room_shortcuts_enabled(ui.ctx()))
@@ -1636,16 +1716,23 @@ impl BitWave {
             self.telemetry(ui, rect(x, y, w, 24.), mine);
             y += 30.;
             if !mine || !self.view.hidden {
+                let reserve = if self.media.has_attachment() {
+                    attachment_tile::HEIGHT + 8.
+                } else {
+                    0.
+                };
                 let h = if self.expanded {
                     r.bottom() - y - 22.
                 } else if mine {
-                    (r.height() * 0.32).min(310.).min(r.bottom() - y - 170.)
+                    (r.height() * 0.32)
+                        .min(310.)
+                        .min(r.bottom() - y - 170. - reserve)
                 } else {
-                    (r.bottom() - y - 166.).min(w * 0.5625)
+                    (r.bottom() - y - 166. - reserve).min(w * 0.5625)
                 }
                 .max(40.);
                 let area = rect(x, y, w, h);
-                p.rect_filled(area, 10, Color32::BLACK);
+                p.rect_filled(area, radius(10), Color32::BLACK);
                 if let Some(t) = &self.texture {
                     let start = *self.effects.video.get_or_insert_with(Instant::now);
                     let f = if self.effects.moving {
@@ -1664,11 +1751,11 @@ impl BitWave {
                         self.view.fullscreen = true;
                     }
                 } else {
-                    panel(&p, area, 12, INPUT, BORDER);
+                    panel(&p, area, 12, swatch().input, swatch().border);
                     let offset = if h > 112. {
                         let at = area.center() - vec2(0., 18.);
-                        p.circle_filled(at, 22., SELECTED);
-                        icon(&p, at, Icon::Display, MINT);
+                        p.circle_filled(at, 22., swatch().selected);
+                        icon(&p, at, Icon::Display, swatch().accent);
                         22.
                     } else {
                         0.
@@ -1678,13 +1765,13 @@ impl BitWave {
                         area.center() + vec2(0., offset),
                         "Čekám na obraz…",
                         15.,
-                        SUB,
+                        swatch().sub,
                     );
                 }
                 if mine {
                     let tag = rect(x + 10., y + 10., 119., 26.);
-                    p.rect_filled(tag, 7, FIELD);
-                    center(&p, tag.center(), "Živý náhled", 13., MINT);
+                    p.rect_filled(tag, radius(7), swatch().field);
+                    center(&p, tag.center(), "Živý náhled", 13., swatch().accent);
                 }
                 y += h + 10.;
             }
@@ -1692,11 +1779,17 @@ impl BitWave {
         if !self.expanded {
             self.conversation(ui, r.with_min_y(y));
         }
+        self.chat_dialogs(ui);
+    }
+
+    fn chat_dialogs(&mut self, ui: &mut Ui) {
         if self.confirm && self.preferences.tab.is_none() {
             self.picker(ui.ctx());
         }
         if !self.confirm && self.preferences.tab.is_none() {
-            if self.media.search.open {
+            if self.media.files.open {
+                self.show_shared_files(ui.ctx());
+            } else if self.media.search.open {
                 if let Some(target) = self.media.search.show(ui.ctx(), &self.media.names, |scan| {
                     self.session
                         .as_ref()
@@ -1715,14 +1808,49 @@ impl BitWave {
 }
 
 impl eframe::App for BitWave {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        // Drain even on the lock screen, in the tray or while changing rooms.
+        let paste = self
+            .social
+            .route_paste(media::take_shortcut())
+            .map(|sequence| (self.tab_id, sequence));
         crate::first_frame();
+        crate::updates::heartbeat(ctx);
         self.begin_desktop(ctx);
+        self.apply_appearance(ctx);
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let background = self.alerts.hidden || (minimized && !self.view.fullscreen);
+        let system_motion = self.effects.windows_motion();
+        self.effects.frame(
+            system_motion
+                && !background
+                && ctx.input(|i| i.focused)
+                && self.sharing.is_none()
+                && self.room.sharing.is_none()
+                && self.hub.video_stats().is_none()
+                && !self
+                    .local
+                    .reduced_motion
+                    .unwrap_or(self.alerts.prefs.reduced_motion),
+        );
+        let appearance = self.room_appearance();
+        let pause_light = minimized
+            || self.performance.benchmark.running()
+            || self.media_locked()
+            || self.alerts.private
+            || self.endpoint.updating()
+            || !system_motion;
+        self.update_aurora(ctx, appearance, pause_light);
+        set_aurora_phase(ctx, self.effects.aurora_phase);
+        self.caption(ctx, frame);
         if self.endpoint_frame(ctx) {
+            self.performance.benchmark.cancel();
+            if !cfg!(test) {
+                crate::updates::suspend();
+            }
             self.close_pip();
             return;
         }
-        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if minimized
             && !self.was_minimized
             && !self.alerts.hidden
@@ -1734,21 +1862,29 @@ impl eframe::App for BitWave {
         {
             self.toggle_pip(id);
         }
+        if self.performance.benchmark.running()
+            && (minimized
+                || self.alerts.hidden
+                || self.preferences.tab != Some(Tab::Performance)
+                || self.media_busy())
+        {
+            self.performance.benchmark.cancel();
+        }
         self.was_minimized = minimized;
-        let background = self.alerts.hidden || (minimized && !self.view.fullscreen);
-        self.effects.frame(
-            !background
-                && !self
-                    .local
-                    .reduced_motion
-                    .unwrap_or(self.alerts.prefs.reduced_motion),
-        );
         self.media.moving = self.effects.moving;
+        let animation_time = if self.effects.moving { 0.16 } else { 0. };
+        if ctx.style().animation_time != animation_time {
+            ctx.style_mut(|style| style.animation_time = animation_time);
+        }
+        if !background {
+            self.quick_shortcut(ctx);
+        }
         self.alerts.reading = !background && self.reading_chat();
         self.load_social();
         self.poll(ctx);
         self.sync_room_audio();
         self.media_controls();
+        self.update_tick(ctx);
         if background {
             self.show_pip(ctx);
             self.flush_reads(ctx);
@@ -1760,29 +1896,35 @@ impl eframe::App for BitWave {
             self.notices(ctx);
             return;
         }
-        if let Some(path) = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .find(|p| crate::updates::is_package(p))
+        if let Some(path) = ctx.input(|i| match i.raw.dropped_files.as_slice() {
+            [file] => file.path.clone().filter(|p| crate::updates::is_package(p)),
+            _ => None,
         }) {
             self.open_tab(Tab::Updates);
-            self.update_status = match crate::updates::import(&path) {
-                Ok(v) => format!("Podpis ověřen. Máš uloženou verzi {v}."),
+            let imported = crate::updates::import(&path);
+            self.refresh_updates();
+            self.center.after_import();
+            self.update_status = match imported {
+                Ok(v) => v,
                 Err(e) => format!("{e:#}"),
             };
+            self.publisher_status = crate::updates::trust_label();
             self.ready = crate::updates::local_version().is_some_and(|v| crate::updates::newer(&v));
         } else if self.me.is_some()
             && self.preferences.tab.is_none()
             && !self.confirm
             && !self.social.open
+            && !self.downloads_open
+            && !self.quick.open
+            && !self.alerts.center_open
             && !self.hub.sidebar.drawer
+            && !self.hub.sidebar.sections_expanded
+            && !self.members_drawer
         {
             self.drop_attachment(ctx);
         }
         CentralPanel::default()
-            .frame(Frame::NONE.fill(BG))
+            .frame(Frame::NONE.fill(swatch().bg))
             .show(ctx, |ui| {
                 let r = self.room_bar(ui, ui.max_rect());
                 let mut area = ui.new_child(
@@ -1795,9 +1937,24 @@ impl eframe::App for BitWave {
                 if let Some(me) = self.me
                     && self.room.members.contains_key(&me)
                 {
-                    let panels = (self.hub.sidebar.collapsed, self.hub.members_hidden);
+                    let panels = (
+                        self.hub.sidebar.collapsed,
+                        self.hub.members_hidden,
+                        self.hub.members_shown,
+                    );
+                    if let Some((tab, sequence)) = paste
+                        && tab == self.tab_id
+                    {
+                        self.paste_shortcut(ui, sequence);
+                    }
                     self.room_ui(ui, r, me);
-                    if panels != (self.hub.sidebar.collapsed, self.hub.members_hidden) {
+                    if panels
+                        != (
+                            self.hub.sidebar.collapsed,
+                            self.hub.members_hidden,
+                            self.hub.members_shown,
+                        )
+                    {
                         self.save_panel_layout();
                     }
                 } else {
@@ -1813,6 +1970,9 @@ impl eframe::App for BitWave {
         }
         self.settings_window(ctx);
         self.social_ui(ctx);
+        self.downloads_dialog(ctx);
+        paste::show_feedback(ctx);
+        self.quick_ui(ctx);
         if self.endpoint.pending_screen() {
             ctx.request_repaint();
         }
@@ -1832,6 +1992,9 @@ impl eframe::App for BitWave {
                 100
             };
             ctx.request_repaint_after(Duration::from_millis(ms));
+        } else if self.effects.aurora_phase.is_some() && self.effects.moving && !pause_light {
+            // The lobby and its dialogs have no session polling loop.
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
 }

@@ -6,7 +6,8 @@ use zeroize::Zeroize;
 
 pub(super) const PREFIX: &[u8; 8] = b"BWVLT01\0";
 const HEADER: usize = 8 + 16 + 12;
-pub(super) const OVERHEAD: usize = HEADER + 16;
+pub(super) const OVERHEAD: usize = envelope::OVERHEAD;
+const _: () = assert!(OVERHEAD == HEADER + 16);
 pub(super) const DATA: &[u8] = b"BitWave/local-data/1";
 pub(super) const DEVICE: &[u8] = b"BitWave/local-device/1";
 pub(super) const RESCUE: &[u8] = b"BitWave/local-recovery/1";

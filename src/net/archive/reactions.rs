@@ -201,10 +201,14 @@ impl<'a> Bundle<'a> {
             }
         }
         Details {
+            payload: self.doc.payload,
+            markdown: self.doc.markdown(),
             newly_synced: false,
+            receipt_due: false,
             sender: None,
             classical: !self.doc.hybrid,
             missing_image: self.doc.missing_image(),
+            file: self.doc.file().map(|(f, _)| Box::new(f)),
             id: self.doc.id,
             reply: self.doc.revision.reply,
             deleted: self.doc.revision.deleted,

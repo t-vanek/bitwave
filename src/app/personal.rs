@@ -44,7 +44,7 @@ impl Look {
     }
     pub fn ink(self) -> Color32 {
         match self.accent {
-            Accent::Mint => MINT,
+            Accent::Mint => swatch().accent,
             Accent::Blue => Color32::from_rgb(124, 193, 255),
             Accent::Amber => Color32::from_rgb(255, 200, 112),
             Accent::Rose => Color32::from_rgb(255, 148, 185),
@@ -52,7 +52,7 @@ impl Look {
     }
     pub fn background(self) -> Color32 {
         let color = match self.theme {
-            Theme::Midnight => BG,
+            Theme::Midnight => swatch().bg,
             Theme::Ocean => Color32::from_rgb(10, 36, 49),
             Theme::Plum => Color32::from_rgb(40, 23, 52),
             Theme::Graphite => Color32::from_rgb(31, 32, 35),
@@ -61,18 +61,18 @@ impl Look {
     }
     pub fn bubble(self, mine: bool) -> Color32 {
         if mine && self.accent == Accent::Mint && self.theme == Theme::Midnight {
-            return SELECTED;
+            return swatch().selected;
         }
         if mine {
             self.background().lerp_to_gamma(self.ink(), 0.19)
         } else if self.theme == Theme::Midnight {
-            CARD
+            swatch().card
         } else {
             self.background().lerp_to_gamma(Color32::WHITE, 0.07)
         }
     }
     pub fn paint(self, painter: &Painter, r: Rect) {
-        painter.rect_filled(r, 10, self.background());
+        painter.rect_filled(r, radius(10), self.background());
         if self.pattern == Pattern::Plain || self.opacity == 0 || !r.is_finite() {
             return;
         }
@@ -116,21 +116,21 @@ impl Look {
         for (mine, label) in [(false, "Sejdeme se v osm?"), (true, "Platí, těším se!")] {
             let b = rect(
                 if mine {
-                    r.right() - 167.
-                } else {
                     r.left() + 12.
+                } else {
+                    r.right() - 167.
                 },
                 if mine { r.bottom() - 43. } else { 9. + r.top() },
                 155.,
                 34.,
             );
-            p.rect_filled(b, 10, self.bubble(mine));
+            p.rect_filled(b, radius(10), self.bubble(mine));
             center(
                 p,
                 b.center(),
                 label,
                 14.,
-                if mine { self.ink() } else { TEXT },
+                if mine { self.ink() } else { swatch().text },
             );
         }
     }
@@ -139,49 +139,26 @@ impl Look {
 pub(super) enum Section {
     #[default]
     General,
+    Badge,
+    Access,
     Look,
     Alerts,
     Audio,
     Ambient,
     Video,
+    Shared,
 }
 #[derive(Default)]
 pub(super) struct Editor {
+    pub confirm: Option<room_settings::Action>,
+    pub initial: (Personal, Choice),
+    pub studio: studio::Studio,
     pub detached: Option<(Hash, String)>,
     pub section: Section,
     pub draft: Personal,
+    pub image: portraits::Editor,
     pub choice: Choice,
     pub error: Option<String>,
-}
-impl Editor {
-    pub fn tabs(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.;
-            for (section, label) in [
-                (Section::General, "Obecné"),
-                (Section::Look, "Vzhled"),
-                (Section::Alerts, "Oznámení"),
-                (Section::Audio, "Hovor"),
-                (Section::Ambient, "Pozadí"),
-                (Section::Video, "Video"),
-            ] {
-                if section == Section::General && self.detached.is_some() {
-                    continue;
-                }
-                let active = self.section == section;
-                let b = Button::new(
-                    RichText::new(label)
-                        .color(if active { MINT } else { TEXT })
-                        .size(14.),
-                )
-                .fill(if active { SELECTED } else { FIELD })
-                .corner_radius(8);
-                if ui.add_sized([108., 34.], b).clicked() {
-                    self.section = section;
-                }
-            }
-        });
-    }
 }
 pub(super) fn gear(ui: &Ui, r: Rect, id: impl std::hash::Hash, name: &str) -> bool {
     gear_when(ui, r, id, name, true)
@@ -210,13 +187,17 @@ pub(super) fn gear_when(
         return resp.clicked();
     }
     if active {
-        ui.painter().rect_filled(r, 8, ACTION);
+        ui.painter().rect_filled(r, radius(8), swatch().action);
     }
     icon(
         ui.painter(),
         r.center(),
         Icon::Settings,
-        if active { MINT } else { SUB },
+        if active {
+            swatch().accent
+        } else {
+            swatch().sub
+        },
     );
     resp.clicked()
 }
@@ -252,17 +233,26 @@ impl BitWave {
             edit.draft = self.local;
             edit.choice = self.effects.choice;
         }
+        edit.initial = (edit.draft, edit.choice);
+        edit.image = Default::default();
         edit.error = None;
     }
     pub(super) fn commit_personal(&mut self) -> anyhow::Result<()> {
         let edit = &self.preferences.editor;
+        anyhow::ensure!(!edit.image.busy(), "Počkej na načtení obrázku místnosti.");
+        let image = edit.image.change.as_deref();
         let (next, choice) = (edit.draft, edit.choice);
         let detached = edit.detached.as_ref().map(|(id, _)| *id);
         if let Some(key) = detached.or(self.effects.room_key) {
             let store = &mut self.find.saved().ambiences;
-            if store.personal(key) != next || store.get(key).unwrap_or_default() != choice {
-                store.save_personal(key, next, choice)?;
+            if image.is_some()
+                || store.personal(key) != next
+                || store.get(key).unwrap_or_default() != choice
+            {
+                store.save_personal(key, next, choice, image)?;
             }
+        } else if let Some(pixels) = image {
+            self.find.rooms.temporary_icon = (!pixels.is_empty()).then(|| pixels.into());
         }
         if detached.is_some() {
             return Ok(());
@@ -290,9 +280,41 @@ impl BitWave {
         Ok(())
     }
     pub(super) fn personal_options(&mut self, ui: &mut Ui) {
+        self.preferences.editor.image.poll(ui.ctx());
         let section = self.preferences.editor.section;
+        if section == Section::Shared {
+            self.studio_options(ui);
+            return;
+        }
+        if section == Section::Badge {
+            card(ui, |ui| {
+                heading(ui, "Moje jméno a avatar");
+                hint(
+                    ui,
+                    "Po zveřejnění uvidí členové nové jméno a avatar i u tvých dřívějších zpráv.",
+                );
+                self.badge_settings(ui);
+                if let Some(key) = self.my_room_key()
+                    && ui.link("Upravit popis, banner a zvuk vstupu →").clicked()
+                {
+                    self.request_room_action(room_settings::Action::Card(
+                        crate::net::custom::Slot::Profile(key),
+                    ));
+                }
+            });
+            return;
+        }
+        if section == Section::Access {
+            self.room_access(ui);
+            return;
+        }
         if section == Section::General {
             self.room_options(ui);
+            if let Some(room) = self.effects.room_key {
+                card(ui, |ui| {
+                    spell::room_shortcuts(&mut self.spellbook, ui, room)
+                });
+            }
             return;
         }
         let default = self.global_choice();
@@ -305,6 +327,8 @@ impl BitWave {
                     let p = &mut editor.draft;
                     match section {
                         Section::Look => {
+                            p.ignore_style = false;
+                            p.quiet_pack = false;
                             p.theme = None;
                             p.pattern = None;
                             p.opacity = None;
@@ -312,6 +336,8 @@ impl BitWave {
                             p.intensity = None;
                             p.compact = None;
                             p.reduced_motion = None;
+                            editor.image = Default::default();
+                            editor.image.change = Some(Vec::new());
                         }
                         Section::Audio => {
                             p.audio = Default::default();
@@ -327,7 +353,7 @@ impl BitWave {
                             p.auto_pip = None;
                         }
                         Section::Ambient => editor.choice = Default::default(),
-                        Section::General => {}
+                        Section::General | Section::Badge | Section::Access | Section::Shared => {}
                     }
                 }
             });
@@ -336,6 +362,18 @@ impl BitWave {
         match section {
             Section::Look => {
                 card(ui, |ui| {
+                    self.edit_room_icon(
+                        ui,
+                        &mut editor.image,
+                        editor.detached.as_ref().map(|(key, _)| *key),
+                    )
+                });
+                card(ui, |ui| {
+                    ui.checkbox(&mut p.ignore_style, "Ignorovat společný vzhled a uvítání");
+                    ui.checkbox(
+                        &mut p.quiet_pack,
+                        "Vypnout zvuky, které vybrali členové místnosti",
+                    );
                     base.resolve(*p).preview(ui);
                     field(ui, "Motiv chatu", &mut p.theme, base.theme, theme_ui);
                     field(ui, "Zvýraznění", &mut p.accent, base.accent, accent_ui);
@@ -355,7 +393,7 @@ impl BitWave {
             Section::Audio => self.room_audio_ui(ui, p),
             Section::Video => self.room_video_ui(ui, p),
             Section::Ambient => ambient_ui(ui, &mut editor.choice, default),
-            Section::General => {}
+            Section::General | Section::Badge | Section::Access | Section::Shared => {}
         }
         self.preferences.editor = editor;
     }
@@ -371,17 +409,21 @@ fn field<T: Copy>(
         ui.horizontal(|ui| {
             ui.add_sized(
                 [149., 30.],
-                Label::new(RichText::new(label).color(TEXT)).halign(Align::Min),
+                Label::new(RichText::new(label).color(swatch().text)).halign(Align::Min),
             );
             let custom = value.is_some();
             let b = Button::new(
                 RichText::new(if custom { "Vlastní" } else { "Výchozí" }).color(if custom {
-                    MINT
+                    swatch().accent
                 } else {
-                    SUB
+                    swatch().sub
                 }),
             )
-            .fill(if custom { SELECTED } else { FIELD });
+            .fill(if custom {
+                swatch().selected
+            } else {
+                swatch().field
+            });
             if ui
                 .add_sized([81., 28.], b)
                 .on_hover_text(if custom {
@@ -440,7 +482,7 @@ fn theme_ui(ui: &mut Ui, v: &mut Theme) {
         ui,
         v,
         &[
-            (Theme::Midnight, "Půlnoc"),
+            (Theme::Midnight, "Dle motivu"),
             (Theme::Ocean, "Oceán"),
             (Theme::Plum, "Švestka"),
             (Theme::Graphite, "Grafit"),
@@ -452,7 +494,7 @@ fn accent_ui(ui: &mut Ui, v: &mut Accent) {
         ui,
         v,
         &[
-            (Accent::Mint, "Máta"),
+            (Accent::Mint, "Dle motivu"),
             (Accent::Blue, "Modrá"),
             (Accent::Amber, "Jantar"),
             (Accent::Rose, "Růže"),
@@ -530,7 +572,7 @@ impl BitWave {
                 && let Some(t) = chrono::DateTime::from_timestamp(n.muted_until as i64, 0)
             {
                 ui.colored_label(
-                    MINT,
+                    swatch().accent,
                     format!(
                         "Ztišeno do {}",
                         t.with_timezone(&chrono::Local).format("%d. %m. %H:%M")
@@ -632,7 +674,7 @@ impl BitWave {
         });
     }
     fn room_video_ui(&self, ui: &mut Ui, p: &mut Personal) {
-        use crate::video::{Color, RATES};
+        use crate::video::{Color, MIN_HEIGHT, RATES};
         let q = self.quality;
         let height = self
             .sharing
@@ -641,14 +683,19 @@ impl BitWave {
             .or_else(|| self.gallery.as_ref().and_then(|g| g.native()))
             .or(self.preferences.native)
             .map(|(_, h)| h.min(8192) & !1)
-            .unwrap_or(1080);
+            .unwrap_or(MIN_HEIGHT);
+        let small_window = self.window_source() && height < MIN_HEIGHT;
         card(ui, |ui| {
             heading(ui, "Sdílení obrazovky · AV1");
             field(ui, "Rozlišení", &mut p.height, q.height, |ui, n| {
-                let mut v = (*n).min(height.max(1080));
+                if small_window {
+                    ui.label("Automaticky podle velikosti okna");
+                    return;
+                }
+                let mut v = (*n).min(height.max(MIN_HEIGHT));
                 if ui
                     .add(
-                        Slider::new(&mut v, 1080..=height.max(1080))
+                        Slider::new(&mut v, MIN_HEIGHT..=height.max(MIN_HEIGHT))
                             .step_by(2.)
                             .suffix("p"),
                     )
@@ -689,9 +736,12 @@ impl BitWave {
                 ui,
                 "Při minimalizaci se sledovaný přenos otevře v plovoucím okně.",
             );
-            let effective = p.quality(q);
+            let mut effective = p.quality(q);
+            if small_window {
+                effective.height = height;
+            }
             ui.colored_label(
-                MINT,
+                swatch().accent,
                 format!("{}  ·  {}", effective.label(), effective.color.label()),
             );
             hint(

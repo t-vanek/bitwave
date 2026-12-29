@@ -6,6 +6,7 @@ use crate::net::{
 
 #[derive(Default)]
 pub(super) struct Finder {
+    pub(super) home: home::State,
     pub active: bool,
     query: String,
     free_only: bool,
@@ -29,12 +30,14 @@ pub(super) struct Finder {
     forward: bool,
 }
 impl Finder {
+    pub(super) fn local_changes(&self) -> bool {
+        self.edit.trim() != self.title || self.forward == self.disable_forward
+    }
     pub(super) fn copy_forward_setting(&mut self, old: &Self) {
         self.disable_forward = old.disable_forward;
     }
     pub fn after_leave(&mut self) -> Self {
         Self {
-            active: self.active,
             disable_forward: self.disable_forward,
             ephemeral: self.ephemeral,
             history: self.history.take(),
@@ -132,29 +135,41 @@ impl BitWave {
         ui.ctx().request_repaint_after(Duration::from_millis(300));
         let snapshot = self.find.browser.as_ref().unwrap().snapshot();
         let p = ui.painter().clone();
-        let search_w = w - 255.;
+        let search_w = w - 291.;
         field(
             ui,
             rect(x, y + 1., search_w, 34.),
             &mut self.find.query,
-            "Hledat místnost…",
+            if search_w < 172. {
+                "Hledat…"
+            } else {
+                "Hledat místnost…"
+            },
             48,
             false,
         );
         for (i, (label, toggle)) in [
-            ("Volné", &mut self.find.free_only),
-            ("Odezva", &mut self.find.fastest),
+            ("Jen volné", &mut self.find.free_only),
+            ("Dle odezvy", &mut self.find.fastest),
         ]
         .into_iter()
         .enumerate()
         {
             if button(
                 ui,
-                rect(x + search_w + 6. + i as f32 * 79., y + 1., 73., 34.),
+                rect(x + search_w + 6. + i as f32 * 97., y + 1., 91., 34.),
                 label,
                 None,
-                if *toggle { SELECTED } else { FIELD },
-                if *toggle { MINT } else { SUB },
+                if *toggle {
+                    swatch().selected
+                } else {
+                    swatch().field
+                },
+                if *toggle {
+                    swatch().accent
+                } else {
+                    swatch().sub
+                },
             ) {
                 *toggle = !*toggle;
             }
@@ -164,8 +179,8 @@ impl BitWave {
             rect(x + w - 91., y + 1., 91., 34.),
             "Obnovit",
             None,
-            FIELD,
-            SUB,
+            swatch().field,
+            swatch().sub,
         ) {
             self.find.restart(self.nodes.discover());
         }
@@ -207,19 +222,29 @@ impl BitWave {
             let (desc, color) = if retired {
                 ("Neplatný přístup".into(), ROSE)
             } else if let Some(local) = &local {
-                (summary(local), if local.unreachable { SUB } else { MINT })
+                (
+                    summary(local),
+                    if local.unreachable {
+                        swatch().sub
+                    } else {
+                        swatch().accent
+                    },
+                )
             } else if entry.code.starts_with("oz4-") {
-                ("Starší místnost".into(), SUB)
+                ("Starší místnost".into(), swatch().sub)
             } else if let Some(n) = count {
-                (format!("Online · {n}/{}", crate::room::CAPACITY), MINT)
+                (
+                    format!("Online · {n}/{}", crate::room::CAPACITY),
+                    swatch().accent,
+                )
             } else if snapshot.volunteers.contains(&tag) {
-                ("Uzel bez ověření".into(), SUB)
+                ("Uzel bez ověření".into(), swatch().sub)
             } else if snapshot.nat.contains(&tag) {
-                ("Čekám na ověření".into(), SUB)
+                ("Čekám na ověření".into(), swatch().sub)
             } else if snapshot.known.contains_key(&tag) {
-                ("Offline · lze otevřít".into(), SUB)
+                ("Offline · lze otevřít".into(), swatch().sub)
             } else {
-                ("Ověřuji dostupnost…".into(), SUB)
+                ("Ověřuji dostupnost…".into(), swatch().sub)
             };
             choices.push((
                 tag,
@@ -246,9 +271,9 @@ impl BitWave {
                     }
                 ),
                 if room.unreachable {
-                    SUB
+                    swatch().sub
                 } else if room.latency.is_some() {
-                    MINT
+                    swatch().accent
                 } else {
                     IRIS
                 },
@@ -273,7 +298,7 @@ impl BitWave {
         });
         choices.sort_by_key(|r| {
             (
-                r.3 == SUB,
+                r.3 == swatch().sub,
                 if self.find.fastest {
                     r.6.as_ref().and_then(|v| v.latency).unwrap_or(u64::MAX)
                 } else {
@@ -299,17 +324,17 @@ impl BitWave {
         let end = bottom - if status.is_some() { 72. } else { 34. };
         let area = rect(x, y + 42., w, (end - y - 42.).max(60.));
         if choices.is_empty() {
-            panel(&p, area, 12, INPUT, BORDER);
+            panel(&p, area, 12, swatch().input, swatch().border);
             center(
                 &p,
                 area.center() - vec2(0., 13.),
                 if filtered {
                     "Žádná shoda v načtených místnostech"
                 } else {
-                    "Hledám v místní síti a DHT…"
+                    "Hledám v místní síti a na internetu…"
                 },
                 16.,
-                TEXT,
+                swatch().text,
             );
             center(
                 &p,
@@ -320,7 +345,7 @@ impl BitWave {
                     "Soukromé místnosti otevřeš pozvánkou."
                 },
                 13.,
-                SUB,
+                swatch().sub,
             );
         }
         let mut list = ui.new_child(UiBuilder::new().max_rect(area));
@@ -342,10 +367,11 @@ impl BitWave {
                     end_visible = i + 3 >= total;
                     let ui = &mut ui.new_child(UiBuilder::new().id_salt(tag).max_rect(r));
                     let painter = ui.painter().clone();
-                    panel(&painter, r, 11, INPUT, BORDER);
+                    panel(&painter, r, 11, swatch().input, swatch().border);
                     painter.circle_filled(pos2(r.left() + 14., r.center().y), 4., color);
-                    let mut offset = if saved.is_some() { 168. } else { 132. };
-                    offset += rooms::unread_badge(ui, r.right() - offset, r.center().y, unread);
+                    let actions = if saved.is_some() { 168. } else { 132. };
+                    let offset = actions
+                        + rooms::unread_badge(ui, r.right() - actions, r.center().y, unread);
                     let clipped =
                         painter.with_clip_rect(r.intersect(ui.clip_rect()).intersect(rect(
                             r.left(),
@@ -355,7 +381,7 @@ impl BitWave {
                         )));
                     let title_box =
                         rect(r.left() + 26., r.top() + 7., r.width() - offset - 28., 22.);
-                    fit_text(&clipped, title_box, &title, 15., TEXT);
+                    fit_text(&clipped, title_box, &title, 15., swatch().text);
                     fit_text(
                         &clipped,
                         title_box.translate(vec2(0., 20.)),
@@ -372,7 +398,18 @@ impl BitWave {
                     let stored = saved.is_some();
                     let history_rect = rect(r.right() - 74., r.top() + 10., 34., 36.);
                     if let Some(code) = &saved
-                        && button(ui, history_rect, "", Some(Icon::History), FIELD, MINT)
+                        && icon_button(
+                            ui,
+                            history_rect,
+                            Icon::History,
+                            "Otevřít místní historii bez připojení",
+                            if swatch().fluent {
+                                Color32::TRANSPARENT
+                            } else {
+                                swatch().field
+                            },
+                            swatch().accent,
+                        )
                     {
                         if let Some(id) = self.hub.by_tag(tag) {
                             self.hub.select(id);
@@ -384,10 +421,6 @@ impl BitWave {
                                 "Místní historii nelze načíst. Původní soubor zůstává zachovaný."
                                     .into(),
                         }
-                    }
-                    if stored {
-                        ui.interact(history_rect, ui.id().with("read"), Sense::hover())
-                            .on_hover_text("Otevřít místní historii bez připojení");
                     }
                     let online = self.hub.by_tag(tag);
                     let full =
@@ -406,11 +439,11 @@ impl BitWave {
                     };
                     if button(
                         ui,
-                        rect(r.right() - offset + 4., r.top() + 10., 86., 36.),
+                        rect(r.right() - actions + 4., r.top() + 10., 86., 36.),
                         label,
                         None,
-                        FIELD,
-                        if full { SUB } else { MINT },
+                        swatch().field,
+                        if full { swatch().sub } else { swatch().accent },
                     ) && !full
                     {
                         if let Some(id) = self.hub.by_tag(tag) {
@@ -430,7 +463,7 @@ impl BitWave {
                             self.name = nick;
                         }
                         if !valid_name(&self.name) {
-                            self.error = "Nejdřív zadej svoje jméno.".into();
+                            self.find.home.name_error = true;
                         } else {
                             self.error.clear();
                             self.join = true;
@@ -450,13 +483,14 @@ impl BitWave {
                     }
                     if stored
                         && online.is_none()
-                        && ui
-                            .put(
-                                rect(r.right() - 36., r.top() + 10., 30., 36.),
-                                Button::new(RichText::new("×").size(21.).color(SUB)).frame(false),
-                            )
-                            .on_hover_text("Zapomenout místnost a smazat místní historii")
-                            .clicked()
+                        && icon_button(
+                            ui,
+                            rect(r.right() - 36., r.top() + 10., 30., 36.),
+                            Icon::Close,
+                            "Zapomenout místnost a smazat místní historii",
+                            Color32::TRANSPARENT,
+                            swatch().sub,
+                        )
                     {
                         self.find.confirm_forget = Some(tag);
                     }
@@ -471,8 +505,8 @@ impl BitWave {
                 rect(x + w - 96., end + 3., 96., 30.),
                 "Hledat dál",
                 None,
-                FIELD,
-                MINT,
+                swatch().field,
+                swatch().accent,
             )
             || !filtered && end_visible && public_count >= self.find.requested
         {
@@ -496,12 +530,6 @@ impl BitWave {
                 self.find.confirm_forget = None;
             }
         }
-        if let Some(mut chat) = self.find.offline.take() {
-            let remember = !self.find.ephemeral;
-            if !chat.show(ui.ctx(), &mut self.find.saved().reads, remember) {
-                self.find.offline = Some(chat);
-            }
-        }
         if let Some(tag) = remove {
             if self.hub.by_tag(tag).is_some() {
                 self.error = "Nejdřív opusť připojenou místnost.".into();
@@ -513,13 +541,18 @@ impl BitWave {
             self.find.saved().forget(tag);
             self.find.restart(self.nodes.discover());
         }
-        settings_ui::switch_at(
+        let mut remember = !self.find.ephemeral;
+        if settings_ui::switch_at(
             ui,
             rect(x, end + 4., if more { w - 104. } else { w }, 30.),
-            &mut self.find.ephemeral,
-            "Tuto návštěvu neukládat",
+            &mut remember,
+            "Zapamatovat místnost na tomto zařízení",
         )
-        .on_hover_text("Tato návštěva se neobnoví po restartu. Dostupnost starších zpráv závisí na nastavení místnosti.");
+        .on_hover_text("Po vypnutí se návštěva neuloží ani neobnoví po restartu.")
+        .changed()
+        {
+            self.find.ephemeral = !remember;
+        }
         if let Some(msg) = status {
             let galley = p.layout(msg.clone(), FontId::proportional(13.), ROSE, w);
             let area = rect(x, end + 32., w, 38.);
@@ -528,46 +561,18 @@ impl BitWave {
         }
     }
 
-    pub(super) fn room_settings(&mut self, ui: &mut Ui, area: Rect, remote: bool) {
-        let kind = if self.find.public {
-            "Veřejná"
-        } else if crate::net::protected(&self.ticket) {
-            "S heslem"
-        } else {
-            "Soukromá"
-        };
-        let hit = if remote {
-            // The active room has no phone button while media is parked elsewhere.
-            let voices = self.room.listener_count();
-            let hit = button_response(ui, area, "", None, FIELD, TEXT);
-            let label = format!("{kind} · Účastníci hovoru v otevřené místnosti · {voices}");
-            hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &label));
-            center(ui.painter(), area.center() - vec2(0., 8.), kind, 14., TEXT);
-            center(
-                ui.painter(),
-                area.center() + vec2(0., 9.),
-                &format!("Hovor · {voices}"),
-                12.,
-                if voices == 0 { SUB } else { MINT },
-            );
-            hit.on_hover_text(format!("{label}\nNastavení místnosti"))
-        } else {
-            button_response(
-                ui,
-                area,
-                kind,
-                Some(Icon::Settings),
-                FIELD,
-                if self.find.public { MINT } else { TEXT },
-            )
-            .on_hover_text("Nastavení místnosti")
-        };
-        if hit.clicked() {
-            self.open_tab(Tab::Room);
+    pub(super) fn show_offline_history(&mut self, ui: &Ui) {
+        if let Some(mut chat) = self.find.offline.take() {
+            let remember = !self.find.ephemeral;
+            if !chat.show(ui.ctx(), &mut self.find.saved().reads, remember) {
+                self.find.offline = Some(chat);
+            }
         }
     }
+
     pub(super) fn prepare_room(&mut self) {
         self.prepare_personal();
+        self.preferences.editor.studio.clear();
         if self.preferences.editor.detached.is_some() {
             return;
         }
@@ -575,7 +580,10 @@ impl BitWave {
         self.find.edit = self.find.title.clone();
         self.find.forward = !self.find.disable_forward;
     }
-    pub(super) fn room_options(&mut self, ui: &mut Ui) {
+    pub(super) fn room_access(&mut self, ui: &mut Ui) {
+        if let Some(me) = self.me {
+            settings_ui::card(ui, |ui| self.security_details(ui, me));
+        }
         settings_ui::card(ui, |ui| {
             if let Some(title) = crate::net::public_title(&self.ticket) {
                 settings_ui::heading(ui, "Veřejná místnost");
@@ -602,9 +610,14 @@ impl BitWave {
                 ui.label("Každý nový člen může načíst celou dostupnou historii včetně příloh.");
             }
         });
+        if std::mem::take(&mut self.preferences.access_jump) {
+            ui.scroll_to_cursor(Some(Align::Min));
+        }
         self.access_options(ui);
+    }
+    pub(super) fn room_options(&mut self, ui: &mut Ui) {
         settings_ui::card(ui, |ui| {
-            settings_ui::heading(ui, "Můj profil a místnost");
+            settings_ui::heading(ui, "Místnost v mém seznamu");
             ui.label("Název pouze v mém seznamu");
             ui.add(
                 TextEdit::singleline(&mut self.find.edit)
@@ -615,13 +628,13 @@ impl BitWave {
             if !valid_name(&self.find.edit) {
                 ui.colored_label(ROSE, "Zadej název místnosti o délce 1 až 24 znaků.");
             }
-            self.badge_settings(ui);
+            self.local_badge(ui);
         });
         settings_ui::card(ui, |ui| {
             ui.collapsing("Připojení a přeposílání dat", |ui| {
                 if self.ticket.starts_with("oz5-") {
                     ui.colored_label(
-                        MINT,
+                        swatch().accent,
                         if self.nodes.enabled {
                             "P2P · síť uzlů povolena"
                         } else {
@@ -646,12 +659,9 @@ impl BitWave {
                     ui.label("Používá tvoje připojení. I po vypnutí můžeš využít pomoc ostatních.");
                     ui.separator();
                 } else {
-                    ui.label("Starší místnost oz4 může používat veřejný relay.");
+                    ui.label("Tato starší místnost může používat veřejný relay.");
                 }
             });
-            if let Some(me) = self.me {
-                self.security_details(ui, me);
-            }
         });
         if let Some(error) = &self.find.saved().resume.error {
             ui.colored_label(ROSE, error);
@@ -660,48 +670,71 @@ impl BitWave {
             ui.colored_label(ROSE, self.find.saved().error.as_deref().unwrap());
         }
     }
-    pub(super) fn room_actions(&mut self, ui: &mut Ui) {
-        let enabled = self.preferences.editor.detached.is_some()
-            || !self.find.rooms.portrait.busy()
-                && valid_name(&self.find.edit)
+    pub(super) fn room_actions(&mut self, ui: &mut Ui, dirty: bool) {
+        if self.preferences.editor.section == personal::Section::Shared {
+            self.studio_actions(ui);
+            return;
+        }
+        let public_profile = self.preferences.editor.section == personal::Section::Badge;
+        let enabled = if public_profile {
+            !self.find.rooms.portrait.busy()
                 && self.me.is_some_and(|id| {
                     self.room
                         .checked_name(id, &self.find.rooms.nickname)
                         .is_ok()
-                });
+                })
+        } else {
+            self.preferences.editor.detached.is_some()
+                || !self.find.local_changes()
+                || valid_name(&self.find.edit)
+        };
         if ui
             .add_enabled(
-                enabled,
-                Button::new(RichText::new("Uložit").color(INK).size(15.))
-                    .fill(MINT)
-                    .corner_radius(9)
-                    .min_size(vec2(124., 36.)),
+                dirty && enabled && !self.preferences.editor.image.busy(),
+                Button::new(
+                    RichText::new(if public_profile {
+                        "Zveřejnit"
+                    } else {
+                        "Uložit"
+                    })
+                    .color(swatch().ink)
+                    .size(15.),
+                )
+                .fill(swatch().accent)
+                .corner_radius(radius(9))
+                .min_size(vec2(124., 36.)),
             )
             .clicked()
         {
             self.save_room_options();
         }
-        if ui.button("Zrušit změny").clicked() {
-            self.prepare_room();
+        if ui
+            .add_enabled(dirty, Button::new("Zahodit změny"))
+            .clicked()
+        {
+            self.request_room_action(room_settings::Action::Reset);
         }
     }
     pub(super) fn save_room_options(&mut self) {
-        if let Err(e) = self.commit_personal() {
-            self.preferences.editor.error = Some(format!("Nastavení se nepodařilo uložit. {e}"));
-            return;
-        }
-        if let Err(e) = self.commit_room_profile() {
-            self.preferences.editor.error = Some(format!("{e} Část změn už může být uložená."));
+        let result = match self.preferences.editor.section {
+            personal::Section::Badge if self.preferences.editor.detached.is_none() => {
+                self.commit_public_profile()
+            }
+            personal::Section::Shared | personal::Section::Access => return,
+            _ => self
+                .commit_personal()
+                .and_then(|_| self.commit_local_room()),
+        };
+        if let Err(e) = result {
+            self.preferences.editor.error = Some(format!("{e} Zkontroluj uložené změny."));
             return;
         }
         self.close_tabs();
     }
 
-    fn commit_room_profile(&mut self) -> anyhow::Result<()> {
+    fn commit_local_room(&mut self) -> anyhow::Result<()> {
         if self.preferences.editor.detached.is_some()
-            || (self.find.edit.trim() == self.find.title
-                && self.find.forward != self.find.disable_forward
-                && !self.profile_changed())
+            || (!self.find.local_changes() && !self.local_badge_changed())
         {
             return Ok(());
         }
@@ -724,6 +757,11 @@ impl BitWave {
             self.save_badge()?;
         }
         self.find.title = title;
+        Ok(())
+    }
+
+    // Only the explicit name/avatar page may publish a profile update.
+    fn commit_public_profile(&mut self) -> anyhow::Result<()> {
         if let Some(pixels) = &self.find.rooms.portrait.change {
             if !self
                 .session

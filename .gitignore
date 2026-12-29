@@ -13,3 +13,4 @@
 *.key
 .env
 .env.local
+/output/pdf/BitWave-*.pdf

@@ -1,6 +1,75 @@
 use super::*;
 
 #[test]
+fn bitwave_profile_migrates_all_files_once_and_keeps_encrypted_bytes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let old = temp.path().join(LEGACY_PROFILE);
+    let new = temp.path().join("BitWave");
+    fs::create_dir_all(old.join("chat/segments"))?;
+    let sealed = protect(b"test identity", true)?;
+    let files = [
+        "wallet.dpapi",
+        "rooms.dpapi",
+        "rooms.tabs",
+        "rooms.ambience",
+        "endpoint.dpapi",
+        "chat/segments/first",
+        "start.log",
+        "media.json",
+        "other",
+    ];
+    for name in files {
+        fs::write(old.join(name), &sealed)?;
+    }
+    drop(lock_file(&old.join("profile.lock"))?);
+    let guard = claim_at(&new)?;
+    assert!(!old.try_exists()?);
+    assert!(claim_at(&new).is_err());
+    drop(guard);
+    let _guard = claim_at(&new)?;
+    for name in files {
+        assert_eq!(fs::read(new.join(name))?, sealed);
+    }
+    assert_eq!(
+        protect(&fs::read(new.join("wallet.dpapi"))?, false)?,
+        b"test identity"
+    );
+    Ok(())
+}
+
+#[test]
+fn bitwave_profile_never_merges_or_replaces_two_profiles() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let old = temp.path().join(LEGACY_PROFILE);
+    let new = temp.path().join("BitWave");
+    drop(claim_at(&new)?);
+    fs::write(new.join("wallet.dpapi"), b"new")?;
+    fs::create_dir(&old)?;
+    fs::write(old.join("wallet.dpapi"), b"old")?;
+    assert!(claim_at(&new).is_err());
+    assert_eq!(fs::read(old.join("wallet.dpapi"))?, b"old");
+    assert_eq!(fs::read(new.join("wallet.dpapi"))?, b"new");
+    Ok(())
+}
+
+#[test]
+fn bitwave_profile_does_not_move_busy_or_invalid_profiles() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let old = temp.path().join(LEGACY_PROFILE);
+    let new = temp.path().join("BitWave");
+    fs::create_dir(&old)?;
+    let guard = lock_file(&old.join("profile.lock"))?;
+    assert!(claim_at(&new).is_err());
+    assert!(old.is_dir() && !new.try_exists()?);
+    drop(guard);
+    fs::write(&new, b"occupied")?;
+    assert!(claim_at(&new).is_err());
+    assert!(old.is_dir());
+    assert_eq!(fs::read(&new)?, b"occupied");
+    Ok(())
+}
+
+#[test]
 fn device_envelope_preserves_dpapi_commitments_and_rejects_plain_downgrades() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("wallet.dpapi");

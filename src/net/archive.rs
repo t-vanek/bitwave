@@ -7,7 +7,10 @@ use std::time::Instant;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(crate) const COUNT: usize = 128;
@@ -67,10 +70,9 @@ fn path(ticket: &Ticket) -> Option<PathBuf> {
     )
 }
 fn archive_path(room: Hash) -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA").filter(|p| !p.is_empty())?;
     Some(
-        PathBuf::from(base)
-            .join("OzvenaP2P")
+        crate::vault::root()
+            .ok()?
             .join("chat")
             .join(format!("{}.dpapi", B64.encode(room))),
     )
@@ -95,6 +97,11 @@ fn entry_in_graph(graph: &dag::Graph, e: &Entry) -> bool {
     ) && e.meta.votes.iter().all(|id| graph.known(id))
 }
 pub(super) fn forget(code: &str) -> std::io::Result<()> {
+    if !cfg!(test)
+        && let Ok(t) = parse_ticket(code)
+    {
+        custom::forget(&t)?;
+    }
     if !cfg!(test)
         && let Ok(ticket) = parse_ticket(code)
         && let Some(file) = path(&ticket)
@@ -122,6 +129,11 @@ pub(super) fn forget(code: &str) -> std::io::Result<()> {
         segments::prune::clear_stage(&file, room).map_err(std::io::Error::other)?;
         segments::forget(&file)?;
     }
+    if !cfg!(test)
+        && let Ok(ticket) = parse_ticket(code)
+    {
+        crate::files::store::forget(scope(&ticket)).map_err(std::io::Error::other)?;
+    }
     Ok(())
 }
 #[derive(Serialize, Deserialize)]
@@ -141,8 +153,14 @@ struct Revision {
 }
 #[derive(Default, Clone)]
 pub struct Details {
+    // Local-only association with the signed revision shown in this row.
+    pub payload: Hash,
+    pub markdown: bool,
+    pub file: Option<Box<crate::files::Meta>>,
     // Local provenance only. Restored rows, edits and votes are not new deliveries.
     pub newly_synced: bool,
+    // Only the first successful import of a remote document or its new revision.
+    pub receipt_due: bool,
     pub sender: Option<Id>,
     pub classical: bool,
     pub missing_image: bool,
@@ -157,6 +175,11 @@ pub struct Details {
 }
 pub const PIN: &str = "📌";
 impl Details {
+    pub fn stoppable_file(&self, mine: bool) -> Option<&crate::files::Meta> {
+        self.file
+            .as_deref()
+            .filter(|file| mine && self.editable && !self.deleted && !file.expired())
+    }
     pub fn pin(&self) -> Option<bool> {
         self.extra
             .iter()
@@ -168,6 +191,7 @@ pub enum Change {
     Reply(Hash, String, Option<Frame>),
     Edit(Hash, String),
     Delete(Hash),
+    StopSharing(Hash),
     React(Hash, String),
 }
 pub struct Post {
@@ -228,7 +252,51 @@ struct Document<'a> {
     attachment: Attachment,
     payload: Hash,
 }
+// The high half of the revision space is reserved for withdrawn offers.
+// V4 clients compare revision numbers too. An offline caption edit cannot
+// restore an offer. The remaining text can still be edited and deleted.
+const FILE_STOPPED: u64 = 1 << 63;
+
+// Signed content markers, following the existing file envelope convention.
+// The original nonce, document ID and proof are retained across revisions.
+const MARKDOWN: [u8; 4] = *b"BWM1";
+
+pub(super) fn bulk_text(raw: &[u8]) -> bool {
+    // Check the serialized frame including the signature, leaving space for the wire envelope.
+    raw.len() > CONTROL_MAX - 256
+}
+
 impl Document<'_> {
+    fn markdown(&self) -> bool {
+        self.proof.is_some()
+            && (self.message.nonce.starts_with(&MARKDOWN)
+                || self
+                    .message
+                    .nonce
+                    .starts_with(&crate::files::MARKDOWN_MAGIC))
+    }
+    fn file(&self) -> Option<(crate::files::Meta, &str)> {
+        if self.revision.number < FILE_STOPPED
+            && self.proof.is_some()
+            && self.hybrid
+            && self.attachment.is_none()
+            && !self.revision.deleted
+            && self.message.image.is_empty()
+            && (self
+                .message
+                .nonce
+                .starts_with(&crate::files::MARKDOWN_MAGIC)
+                || self.message.nonce.starts_with(&crate::files::MAGIC)
+                || self.message.nonce.starts_with(&crate::files::LEGACY_MAGIC))
+        {
+            let (meta, caption) = crate::files::Meta::decode(self.message.text)?;
+            let legacy = meta.validity == crate::files::Validity::Legacy;
+            (legacy == self.message.nonce.starts_with(&crate::files::LEGACY_MAGIC))
+                .then_some((meta, caption))
+        } else {
+            None
+        }
+    }
     fn missing_image(&self) -> bool {
         self.attachment.is_some() && self.message.image.is_empty()
     }
@@ -316,11 +384,31 @@ fn verify<'a>(scope: &Hash, raw: &'a [u8]) -> Result<Document<'a>> {
     };
     ensure!(valid_name(m.name) && m.name.trim() == m.name);
     ensure!(m.stamp >= 1_700_000_000_000 && m.stamp <= now() + 300_000);
-    ensure!(m.text.chars().count() <= CHAT_LIMIT && m.text.trim() == m.text);
+    if m.text.chars().count() > CHAT_LIMIT {
+        // Count the caption without the generated, verified file descriptor.
+        ensure!(
+            proof.is_some()
+                && m.text.len() <= 4 * CHAT_LIMIT + 2048
+                && (m.nonce.starts_with(&crate::files::MARKDOWN_MAGIC)
+                    || m.nonce.starts_with(&crate::files::MAGIC))
+        );
+        if revision.number == FILE_STOPPED {
+            let (name, caption) = m
+                .text
+                .strip_prefix("📎 ")
+                .and_then(|s| s.split_once("\nSdílení ukončeno.\n"))
+                .context("Neplatný popisek ukončeného sdílení.")?;
+            ensure!(
+                name.len() <= 1024 && !name.contains('\n') && caption.chars().count() <= CHAT_LIMIT
+            );
+        } else {
+            ensure!(revision.number < FILE_STOPPED && crate::files::Meta::decode(m.text).is_some());
+        }
+    }
     if revision.deleted {
         ensure!(revision.number > 0 && m.text.is_empty() && m.image.is_empty());
     } else {
-        ensure!(!m.text.is_empty() || !m.image.is_empty() || attachment.is_some());
+        ensure!(!m.text.trim().is_empty() || !m.image.is_empty() || attachment.is_some());
     }
     ensure!(m.image.len() <= crate::picture::LIMIT);
     ensure!(
@@ -353,14 +441,15 @@ fn verify<'a>(scope: &Hash, raw: &'a [u8]) -> Result<Document<'a>> {
 pub mod backup;
 mod content;
 pub(crate) mod dag;
+mod file_scan;
 pub(crate) mod names;
 mod reactions;
 mod segments;
 pub mod storage;
 use content::Body;
 pub(crate) use content::{Cursor, Direction, PAGE, PAGE_BYTES, Page, Scan};
+pub(crate) use file_scan::{FilePage, FileScan};
 use reactions::{Bundle, Vote};
-use std::sync::atomic::{AtomicBool, Ordering};
 // Run on a bounded blocking worker before admitting any fetched media.
 pub(super) fn checked_page(
     scope: Hash,
@@ -399,6 +488,20 @@ struct Entry {
     mine: bool,
     size: usize,
     raw: Arc<Mutex<Body>>,
+}
+impl Entry {
+    fn file_meta(&self, scope: &Hash) -> Result<crate::files::Meta> {
+        let bytes = self.bytes()?;
+        let b = Bundle::parse(scope, &bytes)?;
+        ensure!(
+            b.doc.id == self.id
+                && b.doc.message.stamp == self.stamp
+                && digest(b.raw) == self.document
+                && b.doc.message.author == self.author
+        );
+        let (file, _) = b.doc.file().context("Nedostupná nabídka")?;
+        Ok(file)
+    }
 }
 type Snapshot = Vec<Entry>;
 type Checkpoint = (Snapshot, segments::Frozen, Option<usize>, hybrid::Signer);
@@ -605,6 +708,8 @@ pub(super) struct Archive {
     entries: Snapshot,
     cleanup: storage::Cleanup,
     recent: VecDeque<Hash>,
+    // Only active workers and the per-peer read cache keep these flags alive.
+    file_watches: BTreeMap<Hash, Weak<AtomicBool>>,
     writer: Option<Writer>,
     resume: Option<usize>,
     repair: Option<segments::repair::Repair>,
@@ -634,6 +739,12 @@ impl Bundle<'_> {
         Ok(())
     }
 }
+#[cfg(test)]
+pub(crate) fn receipt_profile(pixels: Vec<u8>) -> (Hash, names::Names) {
+    let mut room = Archive::new(&Ticket(rand::random(), Route::Dht));
+    room.set_avatar(pixels).unwrap();
+    (room.public(), room.names().clone())
+}
 impl Archive {
     pub fn new(ticket: &Ticket) -> Self {
         Self {
@@ -645,6 +756,7 @@ impl Archive {
             entries: vec![],
             cleanup: Default::default(),
             recent: VecDeque::new(),
+            file_watches: BTreeMap::new(),
             writer: None,
             resume: None,
             repair: None,
@@ -654,6 +766,9 @@ impl Archive {
     #[cfg(test)]
     pub(super) fn set_test_profile(&mut self, signer: hybrid::Signer) {
         self.secret = signer;
+    }
+    pub(super) fn custom_signer(&self) -> &hybrid::Signer {
+        &self.secret
     }
     pub fn use_profile(&mut self) -> Result<()> {
         self.secret = identity::profile_key()?;
@@ -778,10 +893,21 @@ impl Archive {
     // A verified deletion is authoritative even when the small content cache
     // of every online peer has already evicted the signed tombstone.
     pub fn purge_deleted(&mut self) -> Vec<Post> {
+        self.file_watches.retain(|_, flag| flag.strong_count() > 0);
         let mut updates = vec![];
         self.entries.retain(|entry| {
             if entry.deleted {
                 return true;
+            }
+            // The DAG may reach us before the updated message body.
+            if self.file_watches.contains_key(&entry.id)
+                && self.graph.stale(entry.author, entry.id, FILE_STOPPED - 1)
+                && let Some(flag) = self
+                    .file_watches
+                    .remove(&entry.id)
+                    .and_then(|w| w.upgrade())
+            {
+                flag.store(true, Ordering::Release);
             }
             let Some(revision) = self.graph.deleted(entry.author, entry.id) else {
                 return true;
@@ -879,6 +1005,7 @@ impl Archive {
             entries: vec![],
             cleanup: Default::default(),
             recent: VecDeque::new(),
+            file_watches: BTreeMap::new(),
             writer: None,
             resume: None,
             repair: None,
@@ -1031,6 +1158,30 @@ impl Archive {
             checkpoint: digest(heads.as_flattened()),
         }
     }
+    fn receipt_entry(&self, r: super::receipts::Revision) -> Option<&Entry> {
+        if !r.valid() {
+            return None;
+        }
+        let entry = &self.entries[self
+            .entries
+            .binary_search_by_key(&(r.stamp, r.id), Entry::cursor)
+            .ok()?];
+        (!entry.deleted && entry.meta.payload == r.payload).then_some(entry)
+    }
+    pub(super) fn receipt_for(&self, r: super::receipts::Revision, author: Hash) -> bool {
+        self.receipt_entry(r)
+            .is_some_and(|e| *e.author.as_bytes() == author)
+    }
+    pub(super) fn retry_post(&self, r: super::receipts::Revision) -> Result<(Frame, bool)> {
+        let entry = self
+            .receipt_entry(r)
+            .context("Zpráva už byla změněna nebo smazána.")?;
+        ensure!(*entry.author.as_bytes() == self.public() && entry.mine);
+        let bytes = entry.bytes()?;
+        let b = Bundle::parse(&self.scope, &bytes)?;
+        ensure!(b.doc.id == r.id && b.doc.payload == r.payload);
+        Ok((Arc::new(b.raw.to_vec()), !b.doc.message.image.is_empty()))
+    }
     pub fn ids(&self) -> Vec<Hash> {
         self.select(Direction::Latest).ids()
     }
@@ -1087,6 +1238,112 @@ impl Archive {
         image: &[u8],
         reply: Option<Hash>,
     ) -> Result<Frame> {
+        self.create_post(name, text, image, reply, false)
+    }
+    // Called on the mesh thread immediately after validating the signed offer.
+    pub fn watch_file(&mut self, id: Hash) -> Arc<AtomicBool> {
+        if let Some(flag) = self.file_watches.get(&id).and_then(Weak::upgrade) {
+            return flag;
+        }
+        self.file_watches.retain(|_, flag| flag.strong_count() > 0);
+        let flag = Arc::new(AtomicBool::new(false));
+        self.file_watches.insert(id, Arc::downgrade(&flag));
+        flag
+    }
+
+    pub fn stop_sharing(&mut self, id: Hash) -> Result<Frame> {
+        let bytes = self.find(id)?;
+        let doc = Bundle::parse(&self.scope, &bytes)?.doc;
+        ensure!(
+            self.signing_key(doc.message.author).is_some(),
+            "Sdílení může ukončit jen odesílatel souboru."
+        );
+        let (file, caption) = doc.file().context("Soubor se už nesdílí.")?;
+        ensure!(
+            !self.graph.stale(doc.message.author, id, FILE_STOPPED - 1),
+            "Soubor se už nesdílí."
+        );
+        // Plain text is also safe to display on older clients. The signed
+        // replacement no longer contains a file descriptor, token or hashes.
+        let mut text = format!("📎 {}\nSdílení ukončeno.", file.name);
+        if !caption.is_empty() {
+            text.push('\n');
+            text.push_str(caption);
+        }
+        let mut revision = doc.revision;
+        revision.number = FILE_STOPPED;
+        self.prepare_document(
+            Message {
+                text: &text,
+                ..doc.message
+            },
+            revision,
+        )
+    }
+
+    // A long download must not scan the whole archive for every MiB.
+    pub fn file_current(&self, id: Hash, stamp: u64, version: Hash) -> bool {
+        self.entries
+            .binary_search_by_key(&(stamp, id), |e| (e.stamp, e.id))
+            .is_ok_and(|i| {
+                let e = &self.entries[i];
+                !e.deleted
+                    && e.document == version
+                    && !self.graph.stale(e.author, id, FILE_STOPPED - 1)
+            })
+    }
+    pub fn file_stamp(&self, id: Hash) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e.id == id && !e.deleted)
+            .map(|e| e.stamp)
+    }
+    // Snapshot one signed record on the mesh thread. Disk access and signature
+    // verification are deferred to the caller's blocking worker.
+    pub fn probe_offer(
+        &self,
+        stamp: u64,
+        id: Hash,
+    ) -> Result<(
+        Hash,
+        impl FnOnce() -> Result<crate::files::Meta> + Send + 'static + use<>,
+    )> {
+        let index = self
+            .entries
+            .binary_search_by_key(&(stamp, id), |e| (e.stamp, e.id))
+            .ok()
+            .context("Nedostupná nabídka")?;
+        let entry = self.entries[index].clone();
+        ensure!(
+            !entry.deleted && !self.graph.stale(entry.author, id, FILE_STOPPED - 1),
+            "Sdílení souboru bylo ukončeno."
+        );
+        let scope = self.scope;
+        Ok((*entry.author.as_bytes(), move || entry.file_meta(&scope)))
+    }
+    pub fn offered_file(&self, id: Hash) -> Result<(Hash, u64, Hash, crate::files::Meta)> {
+        let entry = self
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.id == id && !e.deleted)
+            .context("Nedostupná nabídka")?;
+        ensure!(
+            !self.graph.stale(entry.author, id, FILE_STOPPED - 1),
+            "Sdílení souboru bylo ukončeno."
+        );
+        let file = entry.file_meta(&self.scope)?;
+        Ok((*entry.author.as_bytes(), entry.stamp, entry.document, file))
+    }
+    pub fn create_post(
+        &mut self,
+        name: &str,
+        text: &str,
+        image: &[u8],
+        reply: Option<Hash>,
+        file: bool,
+    ) -> Result<Frame> {
         if let Some(id) = reply {
             ensure!(
                 !Bundle::parse(&self.scope, &self.find(id)?)?
@@ -1096,10 +1353,21 @@ impl Archive {
                 "Zpráva byla smazána."
             );
         }
+        let mut nonce: [u8; 16] = rand::random();
+        // Offers without captions need no Markdown marker and remain readable
+        // by previous clients. New formatted captions use the versioned tag.
+        let marker = if !file {
+            MARKDOWN
+        } else if crate::files::Meta::decode(text).is_some_and(|(_, caption)| caption.is_empty()) {
+            crate::files::MAGIC
+        } else {
+            crate::files::MARKDOWN_MAGIC
+        };
+        nonce[..4].copy_from_slice(&marker);
         let m = Message {
             author: self.secret.public(),
             stamp: now(),
-            nonce: rand::random(),
+            nonce,
             name,
             text,
             image,
@@ -1119,6 +1387,29 @@ impl Archive {
             text.is_none() || !bundle.doc.missing_image(),
             "Nejdřív znovu stáhni přílohu."
         );
+        let offer = bundle.doc.file();
+        if let Some(body) = text {
+            if offer.is_some() {
+                ensure!(
+                    !self
+                        .graph
+                        .stale(bundle.doc.message.author, id, FILE_STOPPED - 1),
+                    "Sdílení souboru bylo ukončeno."
+                );
+            } else if bundle.doc.revision.number >= FILE_STOPPED {
+                ensure!(
+                    crate::files::Meta::decode(body.trim()).is_none(),
+                    "Pro nové sdílení vyber soubor znovu."
+                );
+            }
+        }
+        let encoded;
+        let text = if let (Some((file, _)), Some(caption)) = (offer, text) {
+            encoded = file.encode(caption)?;
+            Some(encoded.as_str())
+        } else {
+            text
+        };
         let Document {
             mut message,
             mut revision,
@@ -1128,12 +1419,12 @@ impl Archive {
         ensure!(!legacy && !revision.deleted, "Tuto zprávu nemůžeš změnit.");
         revision.number = revision.number.checked_add(1).context("Limit úprav")?;
         revision.deleted = text.is_none();
-        message.text = text.unwrap_or_default().trim();
+        message.text = text.unwrap_or_default();
         if revision.deleted {
             message.image = &[];
         }
         ensure!(
-            revision.deleted || !message.text.is_empty() || !message.image.is_empty(),
+            revision.deleted || !message.text.trim().is_empty() || !message.image.is_empty(),
             "Prázdnou zprávu nelze uložit."
         );
         self.prepare_document(message, revision)
@@ -1229,7 +1520,7 @@ impl Archive {
                     .any(|e| e.id == doc.id && e.author == doc.message.author);
             ensure!(doc.hybrid && (doc.message.author.as_bytes() == &author || known_edit));
             ensure!(doc.revision.number > 0 || doc.message.name == name);
-            ensure!(photo != doc.message.image.is_empty());
+            ensure!(photo == (!doc.message.image.is_empty() || bulk_text(&raw)));
         }
         let id = bundle.doc.id;
         let old = self.entries.iter().position(|e| e.id == id);
@@ -1258,6 +1549,7 @@ impl Archive {
             )?;
         }
         let mut legacy_mine = false;
+        let mut removed_file = None;
         let previous_bytes;
         if let Some(i) = old {
             let previous = &self.entries[i];
@@ -1273,7 +1565,12 @@ impl Archive {
                 bundle.doc.message.image = &[];
             }
             previous_bytes = previous.bytes()?;
-            bundle.merge(Bundle::parse(&self.scope, &previous_bytes)?);
+            let previous = Bundle::parse(&self.scope, &previous_bytes)?;
+            let prior_offer = previous.doc.file().map(|(m, _)| m);
+            bundle.merge(previous);
+            if prior_offer.is_some() && bundle.doc.file().map(|(m, _)| m) != prior_offer {
+                removed_file = prior_offer;
+            }
         }
         bundle
             .votes
@@ -1293,6 +1590,10 @@ impl Archive {
             self.legacy.as_ref().map(hybrid::Signer::public),
         );
         let mine = details.editable || (bundle.doc.legacy && legacy_mine);
+        details.receipt_due = !mine
+            && !details.deleted
+            && matches!(origin, Origin::Direct(..) | Origin::History)
+            && old.is_none_or(|i| self.entries[i].meta.payload != details.payload);
         details.newly_synced = old.is_none() && matches!(origin, Origin::History);
         let historical = old.is_some()
             || details.revision != 0
@@ -1309,6 +1610,11 @@ impl Archive {
                 meta.evicted = previous.evicted;
             }
         }
+        let body = bundle
+            .doc
+            .file()
+            .map_or(bundle.doc.message.text, |(_, caption)| caption)
+            .to_owned();
         let m = bundle.doc.message;
         let stamp = m.stamp;
         let author = m.author;
@@ -1319,7 +1625,7 @@ impl Archive {
             mine,
             historical,
             name: m.name.to_owned(),
-            body: m.text.to_owned(),
+            body,
             image: (!m.image.is_empty()).then(|| Arc::new(m.image.to_vec())),
         };
         if let Some(i) = old {
@@ -1343,6 +1649,25 @@ impl Archive {
                 raw: Body::new(packed),
             },
         );
+        if let Some(file) = removed_file {
+            if let Some(flag) = self.file_watches.remove(&id).and_then(|w| w.upgrade()) {
+                flag.store(true, Ordering::Release);
+            }
+            let scope = self.scope;
+            let owner = self.public();
+            let mine = post.mine;
+            let cleanup = move || {
+                if mine {
+                    crate::files::store::remove(scope, &file);
+                }
+                crate::files::store::unshare(scope, id, owner, &file);
+            };
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(cleanup);
+            } else {
+                cleanup();
+            }
+        }
         self.recent.push_back(incoming);
         if self.recent.len() > 1024 {
             self.recent.pop_front();
@@ -1416,6 +1741,36 @@ mod tests {
         hybrid::Signer::fresh()
     }
     #[test]
+    fn receipts_require_current_revision_room_and_author() -> Result<()> {
+        use crate::net::receipts::Revision as Version;
+        let t = Ticket(rand::random(), Route::Dht);
+        let mut a = Archive::new(&t);
+        let mut b = Archive::new(&t);
+        let raw = a.create("Eva", "Zdravím", &[], None)?;
+        let p = a.insert(raw.clone(), Origin::Local)?.unwrap();
+        let k = Version::of(&p);
+        assert!(a.receipt_for(k, a.public()) && !a.receipt_for(k, b.public()));
+        assert!(!b.receipt_for(k, a.public()));
+        let received = b.insert(raw, Origin::History)?.unwrap();
+        assert!(received.details.receipt_due && b.receipt_for(k, a.public()));
+        assert!(b.retry_post(k).is_err());
+        let next = a.revise(p.details.id, Some("Změna"))?;
+        let edit = a.insert(next.clone(), Origin::Local)?.unwrap();
+        assert!(a.retry_post(k).is_err() && !a.receipt_for(k, a.public()));
+        assert!(a.retry_post(Version::of(&edit)).is_ok());
+        assert!(
+            b.insert(next, Origin::History)?
+                .unwrap()
+                .details
+                .receipt_due
+        );
+        assert!(!b.receipt_for(k, a.public()));
+        let del = a.revise(p.details.id, None)?;
+        a.insert(del, Origin::Local)?;
+        assert!(!a.receipt_for(Version::of(&edit), a.public()));
+        Ok(())
+    }
+    #[test]
     fn hybrid_binding_and_history_are_channel_and_scope_bound() -> Result<()> {
         let t = Ticket(rand::random(), Route::Dht);
         let mut a = Archive::new(&t);
@@ -1478,7 +1833,7 @@ mod tests {
         );
         let from_author = open_history(a.scope, a.public(), h, (*a.seal_history(h, raw)?).clone())?;
         let p = a.insert(from_author, Origin::History)?.unwrap();
-        assert!(p.details.classical);
+        assert!(p.details.classical && !p.details.markdown);
         let edit = a.revise(p.details.id, Some("Změněná"))?;
         let p2 = a.insert(edit, Origin::Local)?.unwrap();
         assert!(!p2.details.classical);
@@ -1517,6 +1872,84 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn stopped_file_dominates_offline_edits_and_replayed_offers() -> Result<()> {
+        let t = Ticket(rand::random(), Route::Dht);
+        let mut a = Archive::new(&t);
+        let mut offline = Archive::new(&t);
+        offline.secret = a.secret.clone();
+        let mut peer = Archive::new(&t);
+        let meta = crate::files::Meta {
+            name: "notes.txt".into(),
+            validity: crate::files::Validity::Original,
+            size: 9,
+            hash: [1; 32],
+            token: rand::random(),
+            root: [3; 32],
+        };
+        let caption = "č".repeat(CHAT_LIMIT);
+        let text = meta.encode(&caption)?;
+        let original = a.create_post("Eva", &text, &[], None, true)?;
+        let id = a
+            .insert(original.clone(), Origin::Local)?
+            .unwrap()
+            .details
+            .id;
+        peer.insert(original.clone(), Origin::History)?;
+        offline.insert(original.clone(), Origin::History)?;
+        let (_, stamp, version, _) = peer.offered_file(id)?;
+        let flag = peer.watch_file(id);
+        let vote = a.toggle(id, PIN)?;
+        a.react(&vote, a.public())?;
+        let stopped = a.stop_sharing(id)?;
+        let post = a.insert(stopped.clone(), Origin::Local)?.unwrap();
+        assert_eq!(post.details.pin(), Some(true));
+        assert!(post.body.ends_with(&caption));
+        assert!(post.details.file.is_none() && !post.body.contains("BitWave.File/"));
+        assert!(a.stop_sharing(id).is_err());
+        assert!(a.revise(id, Some(&text)).is_err());
+
+        // A second device has not seen the stop yet.
+        let mut edited = original.clone();
+        for caption in ["one", "two", "three"] {
+            edited = offline.revise(id, Some(caption))?;
+            offline.insert(edited.clone(), Origin::Local)?;
+        }
+        offline.insert(stopped.clone(), Origin::History)?;
+        assert!(offline.offered_file(id).is_err());
+        // DAG-only sync must cut off both in-flight and cached readers.
+        for n in a.graph.snapshot() {
+            peer.graph.receive(&peer.scope, (*n).clone())?;
+        }
+        peer.purge_deleted();
+        assert!(flag.load(Ordering::Acquire));
+        assert!(!peer.file_current(id, stamp, version));
+        assert!(peer.offered_file(id).is_err());
+        peer.insert(stopped, Origin::History)?;
+        peer.insert(edited, Origin::History)?;
+        peer.recent.clear();
+        peer.insert(original, Origin::Page)?;
+        assert!(peer.offered_file(id).is_err());
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("archive");
+        save(&path, &a.entries, &a.graph.snapshot())?;
+        let (_, entries, graph) = load(&path, &a.scope)?;
+        let mut reopened = Archive::new(&t);
+        reopened.secret = a.secret.clone();
+        reopened.device = a.device.clone();
+        reopened.graph = graph;
+        let restored = reopened.install_records(entries)?.remove(0);
+        assert!(restored.body.contains("Sdílení ukončeno") && restored.details.file.is_none());
+        assert_eq!(restored.details.pin(), Some(true));
+        assert!(reopened.offered_file(id).is_err());
+        let next = reopened.revise(id, Some("Archivováno"))?;
+        reopened.insert(next.clone(), Origin::Local)?;
+        let updated = peer.insert(next, Origin::History)?.unwrap();
+        assert!(updated.details.file.is_none() && updated.body == "Archivováno");
+        assert!(a.stop_sharing(id).is_err());
+        Ok(())
+    }
+
     #[test]
     fn missing_tombstone_drops_old_copy_and_concurrent_edits_resolve() -> Result<()> {
         let t = Ticket(rand::random(), Route::Dht);

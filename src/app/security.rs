@@ -4,36 +4,70 @@ impl BitWave {
     pub(super) fn security_indicator(&mut self, ui: &mut Ui, me: Peer, area: Rect) {
         let (ready, total) = self.room.hybrid_links(me);
         let (label, tint) = if total == 0 {
-            ("Šifrování povinné".to_owned(), SUB)
+            ("Šifrování povinné".to_owned(), swatch().sub)
         } else if ready == total && self.room.reported_pairs < self.room.other_pairs() {
             (format!("Moje spojení {ready}/{total} · šifrováno"), IRIS)
         } else if ready == total {
-            (format!("Šifrováno · {ready}/{total} spojení"), MINT)
+            (
+                format!("Šifrováno · {ready}/{total} spojení"),
+                swatch().accent,
+            )
         } else {
             (format!("Obnovuji spojení · {ready}/{total}"), ROSE)
         };
+        let status = self.room_status(&label);
+        let full = ui
+            .painter()
+            .layout_no_wrap(status.clone(), FontId::proportional(13.), tint)
+            .size()
+            .x
+            + 25.
+            <= area.width();
         let res = ui.allocate_rect(area, Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Zprávy, hovory i obraz vyžadují šifrování. Kliknutím zobrazíš ověření svých spojení i hlášení ostatních členů.");
+            .on_hover_text(format!("{status}\nZprávy, hovory i obraz vyžadují šifrování. Kliknutím zobrazíš ověření svých spojení i hlášení ostatních členů."));
         let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
         if res.hovered() {
-            p.rect_filled(area, 6, FIELD);
+            p.rect_filled(area, radius(6), swatch().field);
         }
-        icon(&p, area.left_center() + vec2(10., 0.), Icon::Shield, tint);
-        fit_text(&p, area.with_min_x(area.left() + 24.), &label, 13., tint);
+        icon(
+            &p,
+            area.left_center() + vec2(10., 0.),
+            Icon::Shield,
+            if swatch().fluent && total == 0 {
+                swatch().accent
+            } else {
+                tint
+            },
+        );
+        fit_text(
+            &p,
+            area.with_min_x(area.left() + 24.),
+            if full { &status } else { &label },
+            13.,
+            tint,
+        );
         if res.clicked() {
             self.open_tab(Tab::Room);
+            self.preferences.editor.section = personal::Section::Access;
         }
     }
 
     pub(super) fn security_details(&self, ui: &mut Ui, me: Peer) {
         let (ready, total) = self.room.hybrid_links(me);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Zabezpečení přenosu").strong().color(TEXT));
+            ui.label(
+                RichText::new("Zabezpečení přenosu")
+                    .strong()
+                    .color(swatch().text),
+            );
             if total == 0 {
-                ui.colored_label(SUB, "Čekám na další členy");
+                ui.colored_label(swatch().sub, "Čekám na další členy");
             } else if ready == total {
-                ui.colored_label(MINT, format!("Ověřeno {ready} z {total} spojení"));
+                ui.colored_label(
+                    swatch().accent,
+                    format!("Ověřeno {ready} z {total} spojení"),
+                );
             } else {
                 ui.colored_label(
                     ROSE,
@@ -60,19 +94,19 @@ impl BitWave {
             };
             ui.horizontal_wrapped(|ui| {
                 if member.hybrid {
-                    ui.colored_label(MINT, "X25519MLKEM768 · ML-DSA-65");
+                    ui.colored_label(swatch().accent, "X25519MLKEM768 · ML-DSA-65");
                 } else {
                     ui.colored_label(ROSE, "Čekám na spojení");
                 }
                 ui.label(RichText::new(&member.name).strong());
-                ui.colored_label(SUB, path);
+                ui.colored_label(swatch().sub, path);
             });
         }
         let pairs = self.room.other_pairs();
         if pairs > 0 {
             ui.colored_label(
                 if pairs == self.room.reported_pairs {
-                    MINT
+                    swatch().accent
                 } else {
                     IRIS
                 },
