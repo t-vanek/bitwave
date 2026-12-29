@@ -1,5 +1,7 @@
 # Ilustrace pro BitWave
 
+Snímek [instalator.png](assets/instalator.png) pochází z náhledu českého instalátoru 0.85.9 v `target/custom859/preview/fluent-form.png`. Ukazuje přechod z 0.85.8 pod ukázkovým účtem Alex.
+
 Čtyři ilustrace vytvořené vestavěným nástrojem ImageGen. Web používá kopie ve formátu WebP. Níže jsou úplná zadání pro jednotlivé obrázky.
 
 ## [aurora.webp](assets/aurora.webp)

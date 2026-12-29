@@ -1,3 +1,5 @@
+mod comparison;
+mod features;
 mod icons;
 mod page;
 mod preview;
@@ -15,7 +17,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 fn build(root: &Path, dist: &Path, sites: bool) -> io::Result<()> {
-    let source = root.join("../Releases").join(VERSION);
+    let source = release::source_dir(root, VERSION);
     let downloads = dist.join("downloads");
     release::prepare(&source, &downloads, sites)?;
     let files = page::Downloads::read(&downloads, sites)?;
@@ -38,11 +40,11 @@ fn build(root: &Path, dist: &Path, sites: bool) -> io::Result<()> {
 fn export_sites(root: &Path, destination: &Path) -> io::Result<()> {
     fs::create_dir(destination)?;
     build(root, &destination.join("dist"), true)?;
-    fs::create_dir(destination.join(".openai"))?;
-    fs::copy(
-        root.join(".openai/hosting.json"),
-        destination.join(".openai/hosting.json"),
-    )?;
+    let hosting = root.join(".openai/hosting.json");
+    if hosting.try_exists()? {
+        fs::create_dir(destination.join(".openai"))?;
+        fs::copy(hosting, destination.join(".openai/hosting.json"))?;
+    }
     Ok(())
 }
 
