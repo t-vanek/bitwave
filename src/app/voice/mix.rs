@@ -60,31 +60,66 @@ fn stage(ui: &mut Ui, rows: &mut [Listener<'_>], selected: usize) -> Response {
 }
 
 impl BitWave {
-    pub(in crate::app) fn member_volume(&mut self, ui: &mut Ui, key: &[u8; 32]) {
-        let temporary = self.find.ephemeral;
-        self.member_fader(ui, key, if temporary {
+    pub(in crate::app) fn member_volume(
+        &mut self,
+        ui: &mut Ui,
+        key: &[u8; 32],
+        menu: bool,
+    ) -> (Response, Option<Response>) {
+        let caption = if self.find.ephemeral {
             "Hlasitost pro tuto návštěvu"
         } else {
             "Hlasitost uživatele"
-        });
+        };
+        self.fader_controls(ui, key, caption, menu)
     }
 
     pub(in crate::app) fn member_fader(&mut self, ui: &mut Ui, key: &[u8; 32], caption: &str) {
+        self.fader_controls(ui, key, caption, false);
+    }
+
+    fn fader_controls(
+        &mut self,
+        ui: &mut Ui,
+        key: &[u8; 32],
+        caption: &str,
+        menu: bool,
+    ) -> (Response, Option<Response>) {
         let temporary = self.find.ephemeral;
         let mixer = self.session.as_ref().map(|session| &session.mixer);
         let mut value = mixer
             .filter(|_| temporary)
             .and_then(|mix| mix.temporary(key))
             .unwrap_or_else(|| self.voice_settings.mix.lock().unwrap().get(key));
-        let title = ui.add(Label::new(RichText::new(caption).color(swatch().sub)).truncate())
+        let enabled = !temporary || mixer.is_some();
+        let title = ui
+            .add(Label::new(RichText::new(caption).color(swatch().sub)).truncate())
             .on_hover_text(caption);
-        ui.spacing_mut().slider_width = ui.available_width() - 78.;
-        let level = ui.add_enabled(
-            !temporary || mixer.is_some(),
-            settings_ui::slider(Slider::new(&mut value.volume, 0..=200).suffix(" %")),
-        );
-        let level = level.labelled_by(title.id);
-        if level.changed() {
+        ui.spacing_mut().slider_width = (ui.available_width() - 78.).max(1.);
+        let level = ui
+            .add_enabled(
+                enabled,
+                settings_ui::slider(Slider::new(&mut value.volume, 0..=200).suffix(" %")),
+            )
+            .labelled_by(title.id);
+        let mute = menu.then(|| {
+            let (glyph, label) = if value.volume == 0 {
+                (Icon::Speaker, "Obnovit zvuk")
+            } else {
+                (Icon::Silent, "Ztlumit u mě")
+            };
+            ui.add_enabled_ui(enabled, |ui| context_menu::row(ui, glyph, label, false))
+                .inner
+        });
+        let toggled = mute.as_ref().is_some_and(|row| {
+            if !row.clicked() {
+                return false;
+            }
+            value.toggle_mute();
+            row.request_focus();
+            true
+        });
+        if level.changed() || toggled {
             if temporary {
                 if let Some(mix) = mixer {
                     mix.set_temporary(key, value);
@@ -94,9 +129,10 @@ impl BitWave {
             }
         }
         // Apply continuously to the audio mix, but save only once per drag.
-        if !temporary && (level.drag_stopped() || level.changed() && !level.dragged()) {
+        if !temporary && (toggled || level.drag_stopped() || level.changed() && !level.dragged()) {
             self.save_panel_layout();
         }
+        (level, mute)
     }
 
     pub(super) fn voice_mix(&mut self, ui: &mut Ui) {
@@ -337,7 +373,7 @@ mod tests {
             Placement {
                 pan: -100,
                 distance: 100,
-                volume: 100
+                ..Default::default()
             }
         );
     }

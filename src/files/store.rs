@@ -1,6 +1,8 @@
 //! Encrypted sender and receiver manifests. File data stays at the selected path.
 //! Neither that path nor its parent directories are part of the chat message.
-use super::{CHUNK, LIMIT, Lifetime, Meta, Validity, validate_name};
+#[cfg(test)]
+use super::CHUNK;
+use super::{Lifetime, Meta, Validity, validate_name, validate_size};
 use crate::{net::durable, vault};
 use anyhow::{Context, Result, ensure};
 use ring::digest::{self, SHA256};
@@ -31,7 +33,14 @@ pub(crate) mod queue_store;
 type Scope = [u8; 32];
 const DOMAIN: &[u8] = b"BitWave/file-manifest/1\0";
 const MAX_PATH_BYTES: usize = 64 * 1024;
-const MAX_BLOB: usize = LIMIT.div_ceil(CHUNK as u64) as usize * 32 + MAX_PATH_BYTES + 10 * 1024;
+// Leave room for the path, file identity, DPAPI and vault envelopes.
+const MANIFEST_OVERHEAD: usize = MAX_PATH_BYTES + 10 * 1024 + vault::OVERHEAD;
+// Part of the transfer format. Keep this fixed across vault format changes.
+pub(super) const MAX_HASHES: usize = 4092 * 1024;
+const _: () = assert!(MAX_HASHES * 32 + MANIFEST_OVERHEAD <= vault::MAX_BLOB_BYTES);
+fn manifest_bound(meta: &Meta) -> usize {
+    meta.blocks() as usize * 32 + MANIFEST_OVERHEAD
+}
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -287,11 +296,7 @@ fn import_with_at(
         .context("Neplatný název souboru.")?;
     validate_name(name)?;
     let (mut input, size) = original(source)?;
-    ensure!(
-        size <= LIMIT,
-        "Soubor přesahuje limit {} GiB.",
-        LIMIT / (1024 * 1024 * 1024)
-    );
+    validate_size(size)?;
     let mut meta = Meta {
         name: name.to_owned(),
         size,
@@ -303,8 +308,9 @@ fn import_with_at(
     let mut hash = digest::Context::new(&SHA256);
     let mut written = 0u64;
     let blocks = meta.blocks();
-    let mut hashes = Vec::<[u8; 32]>::with_capacity(blocks as usize);
-    let mut buffer = Zeroizing::new(vec![0u8; CHUNK]);
+    let mut hashes = Vec::<[u8; 32]>::new();
+    hashes.try_reserve_exact(blocks as usize)?;
+    let mut buffer = Zeroizing::new(vec![0u8; meta.block_size()]);
     for index in 0..blocks {
         check(cancel)?;
         let len = meta.chunk_len(index).context("Chybná velikost bloku.")?;
@@ -372,7 +378,7 @@ impl<'a> Record<'a> {
         if self.receiver {
             validate_name(&self.meta.name)?;
             ensure!(
-                self.meta.size <= LIMIT
+                self.meta.chunk_len(0).is_some()
                     && hashes.len() == self.meta.blocks() as usize
                     && super::root(hashes) == self.meta.root,
                 "Neplatné otisky bloků."
@@ -399,7 +405,7 @@ impl<'a> Record<'a> {
         plain.extend_from_slice(raw.as_bytes());
         let sealed = vault::protect(&plain, true)?;
         ensure!(
-            sealed.len() <= MAX_BLOB,
+            sealed.len() <= manifest_bound(self.meta),
             "Neplatná velikost záznamu přílohy."
         );
         let _root = open_dir(root, true)?;
@@ -426,7 +432,7 @@ impl<'a> Record<'a> {
             "Soubor může sdílet pouze odesílatel."
         );
         validate_name(&meta.name)?;
-        ensure!(meta.size <= LIMIT);
+        validate_size(meta.size)?;
         let _root = open_dir(root, false)?;
         let base = root.join("attachments");
         let _base = open_dir(&base, false)?;
@@ -436,7 +442,7 @@ impl<'a> Record<'a> {
             &manifest(&room, &self.key),
             FILE_SHARE_READ | FILE_SHARE_DELETE,
         )?;
-        ensure!((1..=MAX_BLOB as u64).contains(&len));
+        ensure!((1..=manifest_bound(meta) as u64).contains(&len));
         let mut sealed = vec![0; len as usize];
         file.read_exact(&mut sealed)?;
         let plain = Zeroizing::new(vault::protect(&sealed, false)?);
@@ -510,7 +516,7 @@ fn blocks_available(meta: &Meta, partial: bool, bytes: u64) -> Result<u32> {
         return Ok(meta.blocks());
     }
     ensure!(partial && bytes < meta.size, "Velikost souboru se změnila.");
-    Ok((bytes / CHUNK as u64) as u32)
+    Ok((bytes / meta.block_size() as u64) as u32)
 }
 
 pub struct Source {
@@ -564,7 +570,9 @@ impl Source {
             index < blocks_available(&self.meta, self.partial, size)?,
             "Blok ještě není dostupný."
         );
-        file.seek(SeekFrom::Start(u64::from(index) * CHUNK as u64))?;
+        file.seek(SeekFrom::Start(
+            u64::from(index) * self.meta.block_size() as u64,
+        ))?;
         let mut block = vec![0u8; expected];
         file.read_exact(&mut block)?;
         if digest::digest(&SHA256, &block).as_ref() != wanted {
@@ -839,6 +847,33 @@ mod tests {
         assert!(!manifest(&room, &replica.key).exists());
         assert_eq!(sender.open(root)?.read(0)?, b"example");
         assert_eq!(fs::read(&downloaded)?, b"small");
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_manifest_above_one_hundred_gib_roundtrips_with_a_partial_replica() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let work = root.join(".bitwave-large.bwpart");
+        let first = vec![8; CHUNK];
+        fs::write(&work, &first)?;
+        let mut meta = Meta {
+            validity: Validity::default(),
+            name: "large.bin".into(),
+            size: (101 << 30) + 1,
+            hash: [1; 32],
+            token: [2; 32],
+            root: [0; 32],
+        };
+        let mut hashes = vec![[3; 32]; meta.blocks() as usize];
+        hashes[0] = digest::digest(&SHA256, &first).as_ref().try_into()?;
+        meta.root = crate::files::root(&hashes);
+        let record = Record::receiver([1; 32], [2; 32], [3; 32], &meta);
+        record.save(root, &hashes, &work, true, None)?;
+        let part = record.open(root)?;
+        assert_eq!(part.available(), 1);
+        assert_eq!(part.read(0)?, first);
+        assert_eq!(part.hashes(), hashes);
         Ok(())
     }
 

@@ -212,14 +212,8 @@ fn snapshot(expected: u32) -> Result<Vec<Content>> {
                 return Ok(vec![Content::Encoded(bytes)]);
             }
         }
-        let plain = block(CF_UNICODETEXT.into(), 16384).and_then(|b| {
-            let units = b
-                .chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .take_while(|&v| v != 0)
-                .collect::<Vec<_>>();
-            String::from_utf16(&units).ok()
-        });
+        let plain = block(CF_UNICODETEXT.into(), 16384)
+            .and_then(|b| crate::app::paste::decode_unicode_text(&b));
         if let Some(gif) = plain.as_deref().and_then(giphy::parse) {
             return Ok(vec![Content::Giphy(gif)]);
         }

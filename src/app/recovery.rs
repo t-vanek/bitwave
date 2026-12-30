@@ -26,9 +26,7 @@ impl BitWave {
         self.close_tabs();
         self.close_pip();
         self.texture = None;
-        let hidden = self.view.hidden;
         self.view = Default::default();
-        self.view.hidden = hidden;
         self.performance = Default::default();
         self.effects.video = None;
         self.hub.sidebar.clear();
@@ -88,12 +86,10 @@ impl BitWave {
                         a.room.sound,
                         a.local.quality(a.quality),
                         session.metrics.clone(),
+                        a.room.recording.clone(),
                     );
                     share.set_absence_timeout(a.endpoint.policy().absence_minutes);
-                    share
-                        .video
-                        .preview_enabled
-                        .store(visible == a.tab_id && !a.view.hidden, Ordering::Relaxed);
+                    // poll_preview re-enables capture of the thumbnail after layout.
                     a.sharing = Some(share);
                 } else {
                     session.cancel_share();
@@ -136,7 +132,7 @@ fn reset_abandons_an_unconfirmed_source_and_keeps_chat_state() {
 #[test]
 fn renderer_reset_keeps_private_preview_and_saved_input_preferences() {
     let mut a = BitWave::default();
-    a.view.hidden = true;
+    a.presenter_preview = false;
     a.view.fullscreen = true;
     a.keys.blocked = true;
     a.keys.config.ptt = true;
@@ -146,7 +142,7 @@ fn renderer_reset_keeps_private_preview_and_saved_input_preferences() {
     let shortcuts = a.keys.config;
     let notices = a.alerts.prefs;
     a.suspend_graphics();
-    assert!(a.alerts.hidden && a.view.hidden && !a.view.fullscreen);
+    assert!(a.alerts.hidden && !a.presenter_preview && !a.view.fullscreen);
     assert!(a.keys.blocked && a.keys.config == shortcuts);
     assert_eq!(a.alerts.prefs, notices);
 }

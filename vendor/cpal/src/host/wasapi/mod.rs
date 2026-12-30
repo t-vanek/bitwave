@@ -13,6 +13,14 @@ mod com;
 mod device;
 mod stream;
 
+/// Endpoint types for which Windows can identify the audio connection.
+pub enum Transport {
+    Display,
+    Spdif,
+    Digital,
+    Network,
+}
+
 /// The WASAPI host, the default windows host type.
 ///
 /// Note: If you use a WASAPI output device as an input device it will

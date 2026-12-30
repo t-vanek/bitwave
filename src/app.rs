@@ -19,6 +19,7 @@ mod attachment_tile;
 mod blocks;
 mod caption;
 mod call_tools;
+mod recording;
 mod chat_render;
 mod composer;
 mod context_menu;
@@ -46,9 +47,13 @@ mod gallery;
 mod history;
 mod home;
 mod identity;
+pub(crate) mod jump_list;
 #[cfg(test)]
 mod interaction;
 mod media;
+mod moderation;
+mod membership;
+mod succession;
 pub(crate) fn benchmark_image() -> Option<std::path::PathBuf> {
     media::choose()
 }
@@ -69,6 +74,7 @@ mod download_center;
 mod fluent;
 mod navigation;
 mod performance;
+mod presenter;
 mod preferences;
 mod recovery;
 pub(crate) mod resolution;
@@ -139,10 +145,12 @@ pub struct BitWave {
     keys: shortcuts::Keys,
     ports: crate::audio::Routing,
     voice: voice::Panel,
+    auto_audio: voice::AutoAudio,
     sharing: Option<Share>,
     // Kept only in this tab, never persisted or resumed by reconnect.
     paused_share: Option<(screen::Target, bool)>,
-    pause_request: Option<std::sync::Weak<screen::VideoControls>>,
+    presenter_preview: bool,
+    share_dialog: Option<call_tools::ShareDialog>,
     gallery: Option<gallery::Gallery>,
     source: screen::Source,
     quality: crate::video::Quality,
@@ -214,6 +222,7 @@ impl BitWave {
             quality: self.quality,
             voice_settings: self.voice_settings.clone(),
             ports: self.ports.clone(),
+            auto_audio: std::mem::take(&mut self.auto_audio),
             invite: std::mem::take(&mut self.invite),
             error: reason,
             ..Self::default()
@@ -321,6 +330,9 @@ impl BitWave {
         if self.pip_here() && (self.room.sharing != next.sharing || next.reconnecting) {
             self.close_pip();
         }
+        if !self.hub.background && self.room.recording_info != next.recording_info {
+            self.view.viewer.reveal_controls();
+        }
         if self.room.sharing != next.sharing || self.room.sound != next.sound {
             if self.room.sharing != next.sharing {
                 Category::Video.record(match (self.room.sharing, next.sharing) {
@@ -332,6 +344,7 @@ impl BitWave {
             if next.sharing.is_some() {
                 self.paused_share = None;
             }
+            self.presenter_preview = false;
             self.playback = None;
             if next.sound
                 && next.sharing != self.me
@@ -349,7 +362,7 @@ impl BitWave {
             if let Some(session) = &self.session {
                 session.metrics.new_stream();
             }
-            if !self.media_locked() && next.sharing == self.me && self.requesting {
+            if self.requesting && self.me.is_some() && next.sharing == self.me && !self.media_locked() {
                 let tx = self.session.as_ref().unwrap().tx.clone();
                 self.sharing = Some(Share::start(
                     tx,
@@ -357,11 +370,14 @@ impl BitWave {
                     next.sound,
                     self.local.quality(self.quality),
                     self.session.as_ref().unwrap().metrics.clone(),
+                    next.recording.clone(),
                 ));
             } else {
                 self.sharing = None;
             }
             self.requesting = false;
+        } else if self.room.recording != next.recording && let Some(share) = &self.sharing {
+            share.video.set_recording(next.recording.clone());
         }
         if let Some(call) = &self.call {
             call.retain(|id| next.members.get(&id).is_some_and(|m| m.mic));
@@ -412,7 +428,7 @@ impl BitWave {
         match Call::listen(
             session.mixer.clone(),
             self.voice_settings.clone(),
-            &self.ports.speaker,
+            self.playback_port(),
         ) {
             Ok(call) => {
                 Category::Audio.record("Připojeno ke zvuku místnosti");
@@ -440,6 +456,7 @@ impl BitWave {
             crate::event_log::performance(counters);
         }
         // One desktop receives alerts for every tab, including background rooms.
+        self.check_quiet_timer(ctx);
         self.alerts.set_display_sharing(self.sharing_display());
         self.poll_rooms(ctx);
         self.poll_room(ctx, None);
@@ -454,6 +471,7 @@ impl BitWave {
             };
             match first.take().map_or_else(|| s.rx.try_recv(), Ok) {
                 Ok(Output::Social(key, signal)) => self.room_signal(key, signal),
+                Ok(Output::Membership(view))=>self.media.membership=Some(view),
                 Ok(Output::Settings(board)) => self.accept_board(board),
                 Ok(Output::Names(names)) => self.media.names = names,
                 Ok(Output::Receipt(e)) => self.media.delivery.event(e),
@@ -463,7 +481,10 @@ impl BitWave {
                         && !self.media.history.newer;
                     self.ledger = *status;
                 }
-                Ok(Output::Page(page)) => self.media.apply(&mut self.chat, page),
+                Ok(Output::Page(page)) => {
+                    self.media.apply(&mut self.chat, page);
+                    self.filter_hidden();
+                }
                 Ok(Output::ChatError(error)) => {
                     Category::Chat.error("Operace chatu nebo přenosu souboru selhala");
                     self.media.delivery.sending = None;
@@ -473,6 +494,7 @@ impl BitWave {
                 }
                 Ok(Output::Evicted(ids)) => self.released_images(ids),
                 Ok(Output::Post(post)) => {
+                    if self.media.board.hidden(post.key,post.details.id){continue;}
                     self.media.delivery.arrived(&post, policy);
                     self.receive_post(post);
                 }
@@ -611,7 +633,9 @@ impl BitWave {
                 }
             }
         }
-        if let Some(call) = &self.call
+        if self.call.is_some() && self.can_recover_audio() {
+            self.recover_call_devices(false);
+        } else if let Some(call) = &self.call
             && let Some(e) = call.error()
         {
             Category::Audio.error("Chyba zvuku hovoru");
@@ -624,8 +648,12 @@ impl BitWave {
             && let Ok(e) = sound.errors.try_recv()
         {
             Category::Audio.error("Chyba přehrávání zvuku přenosu");
-            self.error = format!("Zvuk přenosu: {e}");
-            self.playback = None;
+            if self.can_recover_audio() {
+                self.wait_for_audio();
+            } else {
+                self.error = format!("Zvuk přenosu: {e}");
+                self.playback = None;
+            }
         }
         if let Some(share) = &self.sharing {
             share.set_absence_timeout(self.endpoint.policy().absence_minutes);
@@ -693,8 +721,13 @@ impl BitWave {
                 w,
             );
             p.with_clip_rect(area).galley(area.min, lines, swatch().sub);
-            ui.allocate_rect(area, Sense::hover())
-                .on_hover_text(&self.nodes.status);
+            if self.nodes.status.starts_with("Čekám na schválení vlastníkem.") {
+                if ui.allocate_rect(area, Sense::click()).on_hover_text(format!("{}\nKliknutím zkopíruješ oba otisky.",self.nodes.status)).clicked() {
+                    ui.ctx().copy_text(self.nodes.status.lines().skip(1).collect::<Vec<_>>().join("\n"));
+                }
+            } else {
+                ui.allocate_rect(area, Sense::hover()).on_hover_text(&self.nodes.status);
+            }
         }
         if button(
             ui,
@@ -728,7 +761,7 @@ impl BitWave {
         let session = self.session.as_ref().unwrap();
         match session.track.play(
             session.mixer.app_tap(),
-            &self.ports.speaker,
+            self.playback_port(),
             self.voice_settings.clone(),
         ) {
             Ok(playback) => self.playback = Some(playback),
@@ -1083,7 +1116,7 @@ impl BitWave {
         if edit {
             self.open_tab(Tab::Sharing);
         }
-        if accept && let Some(source) = self.gallery.as_ref().and_then(gallery::Gallery::selected) {
+        if accept && let Some(gallery) = &self.gallery && let Some(source) = gallery.selected() {
             if self.media_locked() || self.remote_media() || !self.role_allows_share()
                 || self.social.call.is_some() || self.room.sharing.is_some()
                 || !source.target.valid() {
@@ -1093,11 +1126,12 @@ impl BitWave {
             }
             self.source = source.clone();
             self.sound &= self.source.target.is_window();
-            self.requesting = self.send(if self.sound {
-                Action::ShareWithSound
-            } else {
-                Action::Share(true)
+            self.requesting = self.session.as_ref().is_some_and(|session| {
+                session.request_share(self.sound, gallery.recording_allowed)
             });
+            if !self.requesting {
+                self.error = "Žádost o sdílení se nepodařilo odeslat.".into();
+            }
             if self.requesting && selected != self.preferences.profile {
                 self.preferences.presets = presets;
                 self.preferences.priority = priority;
@@ -1120,6 +1154,11 @@ impl BitWave {
     }
 
     fn sync_call(&mut self) {
+        use crate::net::custom::moderation as md;
+        if let Some(key)=self.my_room_key(){
+            if self.media.board.blocked(key,md::DROP_CALL){self.call=None;}
+            else if self.media.board.blocked(key,md::MUTE) && let Some(call)=self.call.as_mut(){call.mute();}
+        }
         self.send(Action::Call {
             listening: self.call.is_some(),
             mic: self.call.as_ref().is_some_and(Call::mic),
@@ -1134,6 +1173,7 @@ impl BitWave {
         self.alerts.cue(alerts::Cue::Disconnect);
     }
     fn stop_share(&mut self) {
+        self.presenter_preview = false;
         self.paused_share = None;
         self.sharing = None;
         self.requesting = false;
@@ -1398,7 +1438,7 @@ impl BitWave {
     }
 
     fn room_dialog_open(&self) -> bool {
-        self.pause_request.is_some()
+        self.media.member_prompt.is_some() || self.media.moderation.is_some() || self.share_dialog.is_some()
             || self.find.rooms.blocks_chat()
             || self.downloads_open
             || self.quick.open
@@ -1710,37 +1750,11 @@ impl BitWave {
             self.pause_banner(ui, rect(x, y, w, 38.));
             y += 46.;
         }
-        if let Some(id) = self.room.sharing {
-            let mine = id == me;
+        if self.room.sharing == Some(me) || (self.requesting && self.room.sharing.is_none()) {
+            y = self.presenter_panel(ui, rect(x, y, w, r.bottom() - y));
+        } else if let Some(id) = self.room.sharing {
             let name = self.room.members.get(&id).map_or("Host", |m| &m.name);
-            let label = if mine {
-                let quality = self.local.quality(self.quality);
-                let actual = self
-                    .session
-                    .as_ref()
-                    .and_then(|s| s.metrics.video.applied().flatten())
-                    .map_or(quality, |v| v.apply(quality));
-                let backend = self.session.as_ref().map_or("Auto", |s| {
-                    crate::av1::backend_label(s.metrics.encoder_backend.load(std::sync::atomic::Ordering::Relaxed))
-                });
-                let codec = format!(
-                    "{} · {} · {backend}{}",
-                    actual.codec.label(),
-                    actual.color.label(),
-                    if actual != quality {
-                        " · přizpůsobeno místnosti"
-                    } else {
-                        ""
-                    }
-                );
-                format!(
-                    "{}{codec}{}  ·  {}  ·  {}",
-                    if self.sharing.as_ref().is_some_and(|s|s.video.recording.active()) {"● REC · "}else{""},
-                    if self.room.sound { " + zvuk" } else { "" },
-                    actual.label(),
-                    self.source.title
-                )
-            } else if !crate::av1::available() {
+            let label = if !crate::av1::available() {
                 "Dekódování AV1 není dostupné.".to_owned()
             } else if self
                 .session
@@ -1763,63 +1777,17 @@ impl BitWave {
                     None => format!("{name} sdílí obrazovku"),
                 }
             };
-            let paused = mine
-                && self
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.metrics.video.suspended());
-            let window_pause = self
-                .sharing
-                .as_ref()
-                .and_then(|s| s.video.window_pause(self.source.target));
-            // Report the dimensions of the last transmitted frame, even when
-            // the next size is still being negotiated with the viewers.
-            let window_size = if mine && self.source.target.is_window() {
-                self.session.as_ref().and_then(|session| {
-                    let (w, h) = session.metrics.snapshot().size;
-                    (w > 0 && h > 0).then(|| format!("Sdílíš okno · {w} × {h}"))
-                })
-            } else {
-                None
-            };
-            let summary = if paused {
-                "Čekám na diváky · snímání pokračuje"
-            } else if let Some(reason) = window_pause {
-                reason
-            } else if let Some(size) = &window_size {
-                size
-            } else if mine {
-                "Sdílíš obrazovku"
-            } else {
-                &label
-            };
             let pip_width = if w >= 704. { 153. } else { 42. };
-            let caption = rect(
-                x,
-                y,
-                w - if mine {
-                    398.
-                } else if self.room.sound {
-                    339. + pip_width + 8.
-                } else {
-                    201. + pip_width + 8.
-                },
-                36.,
-            );
-            let tint = if paused || window_pause.is_some() {
-                IRIS
+            let controls = if self.room.sound {
+                339. + pip_width + 8.
             } else {
-                swatch().accent
+                201. + pip_width + 8.
             };
-            icon(&p, pos2(x + 10., y + 18.), Icon::Display, tint);
-            fit_text(&p, caption.with_min_x(x + 29.), summary, 15., tint);
-            ui.allocate_rect(caption, Sense::hover())
-                .on_hover_text(window_pause.unwrap_or(&label));
-            if mine && self.sharing.is_some() {
-                self.live_profiles(ui, rect(x + w - 130., y, 130., 36.));
-            }
-            if !mine
-                && self.room.sound
+            let caption = rect(x, y, w - controls, 36.);
+            icon(&p, pos2(x + 10., y + 18.), Icon::Display, swatch().accent);
+            fit_text(&p, caption.with_min_x(x + 29.), &label, 15., swatch().accent);
+            ui.allocate_rect(caption, Sense::hover()).on_hover_text(&label);
+            if self.room.sound
                 && self.social.audio.is_none()
                 && button(
                     ui,
@@ -1836,132 +1804,98 @@ impl BitWave {
             {
                 self.set_share_sound_muted(self.playback.is_some());
             }
-            if !mine
-                && icon_button(
-                    ui,
-                    rect(x + w - 42., y, 42., 36.),
-                    Icon::Expand,
-                    if self.expanded {
-                        "Zobrazit chat a panely  ·  Esc"
-                    } else {
-                        "Soustředit se na sdílenou obrazovku"
-                    },
-                    swatch().field,
-                    swatch().text,
-                )
+            if icon_button(
+                ui,
+                rect(x + w - 42., y, 42., 36.),
+                Icon::Expand,
+                if self.expanded {
+                    "Zobrazit chat a panely  ·  Esc"
+                } else {
+                    "Soustředit se na sdílenou obrazovku"
+                },
+                swatch().field,
+                swatch().text,
+            )
             {
                 self.expanded = !self.view.viewer.regular && !self.expanded;
                 self.view.viewer.regular = false;
             }
-            if mine {
-                if self.sharing.is_some() && button_response(
-                    ui, rect(x + w - 390., y, 107., 36.), "Pozastavit", None,
-                    swatch().field, swatch().accent,
-                ).on_hover_text(call_tools::PAUSE_HINT).clicked() {
-                    self.request_pause();
-                }
-                if button(
-                    ui,
-                    rect(x + w - 275., y, 137., 36.),
-                    if self.view.hidden {
-                        "Ukázat náhled"
-                    } else {
-                        "Skrýt náhled"
-                    },
-                    None,
-                    swatch().field,
-                    swatch().text,
-                ) {
-                    self.view.hidden = !self.view.hidden;
-                    self.effects.video = None;
-                    if self.view.hidden {
-                        self.texture = None;
-                    }
-                }
-            } else {
-                let end = if self.room.sound { 188. } else { 50. };
-                self.pip_button(
-                    ui,
-                    rect(x + w - end - 152. - pip_width, y, pip_width, 36.),
-                    id,
-                );
-                if button(
-                    ui,
-                    rect(x + w - end - 144., y, 144., 36.),
-                    "Celá obrazovka",
-                    None,
-                    swatch().field,
-                    swatch().text,
-                ) || (ui.is_enabled()
-                    && ui.input(|i| i.key_pressed(Key::F11))
-                    && self.room_shortcuts_enabled(ui.ctx()))
-                {
-                    self.view.fullscreen = self.texture.is_some() && !self.view.fullscreen;
-                }
+            let end = if self.room.sound { 188. } else { 50. };
+            self.pip_button(
+                ui,
+                rect(x + w - end - 152. - pip_width, y, pip_width, 36.),
+                id,
+            );
+            if button(
+                ui,
+                rect(x + w - end - 144., y, 144., 36.),
+                "Celá obrazovka",
+                None,
+                swatch().field,
+                swatch().text,
+            ) || (ui.is_enabled()
+                && ui.input(|i| i.key_pressed(Key::F11))
+                && self.room_shortcuts_enabled(ui.ctx()))
+            {
+                self.view.fullscreen = self.texture.is_some() && !self.view.fullscreen;
             }
             y += 38.;
-            self.telemetry(ui, rect(x, y, w, 24.), mine);
+            if self.recording().is_some() || self.room.recording_info.revision != 0 {
+                y += 4.;
+                self.recording_row(ui, rect(x, y, w, 34.));
+                y += 38.;
+            }
+            self.telemetry(ui, rect(x, y, w, 24.), false);
             y += 30.;
-            if !mine || !self.view.hidden {
-                let reserve = if self.media.has_attachment() {
-                    attachment_tile::HEIGHT + 8.
+            let reserve = if self.media.has_attachment() {
+                attachment_tile::HEIGHT + 8.
+            } else {
+                0.
+            };
+            let h = if self.expanded {
+                r.bottom() - y - 22.
+            } else {
+                (r.bottom() - y - 166. - reserve).min(w * 0.5625)
+            }
+            .max(40.);
+            let area = rect(x, y, w, h);
+            p.rect_filled(area, radius(10), Color32::BLACK);
+            if let Some(t) = &self.texture {
+                let start = *self.effects.video.get_or_insert_with(Instant::now);
+                let f = if self.effects.moving {
+                    motion::progress(start, 240.)
+                } else {
+                    1.
+                };
+                let mut painter = p.clone();
+                painter.multiply_opacity(f);
+                monitor::draw_frame(
+                    &painter,
+                    Rect::from_center_size(area.center(), area.size() * (0.97 + 0.03 * f)),
+                    t,
+                );
+                if ui.allocate_rect(area, Sense::click()).double_clicked() {
+                    self.view.fullscreen = true;
+                }
+            } else {
+                panel(&p, area, 12, swatch().input, swatch().border);
+                let offset = if h > 112. {
+                    let at = area.center() - vec2(0., 18.);
+                    p.circle_filled(at, 22., swatch().selected);
+                    icon(&p, at, Icon::Display, swatch().accent);
+                    22.
                 } else {
                     0.
                 };
-                let h = if self.expanded {
-                    r.bottom() - y - 22.
-                } else if mine {
-                    (r.height() * 0.32)
-                        .min(310.)
-                        .min(r.bottom() - y - 170. - reserve)
-                } else {
-                    (r.bottom() - y - 166. - reserve).min(w * 0.5625)
-                }
-                .max(40.);
-                let area = rect(x, y, w, h);
-                p.rect_filled(area, radius(10), Color32::BLACK);
-                if let Some(t) = &self.texture {
-                    let start = *self.effects.video.get_or_insert_with(Instant::now);
-                    let f = if self.effects.moving {
-                        motion::progress(start, 240.)
-                    } else {
-                        1.
-                    };
-                    let mut painter = p.clone();
-                    painter.multiply_opacity(f);
-                    monitor::draw_frame(
-                        &painter,
-                        Rect::from_center_size(area.center(), area.size() * (0.97 + 0.03 * f)),
-                        t,
-                    );
-                    if !mine && ui.allocate_rect(area, Sense::click()).double_clicked() {
-                        self.view.fullscreen = true;
-                    }
-                } else {
-                    panel(&p, area, 12, swatch().input, swatch().border);
-                    let offset = if h > 112. {
-                        let at = area.center() - vec2(0., 18.);
-                        p.circle_filled(at, 22., swatch().selected);
-                        icon(&p, at, Icon::Display, swatch().accent);
-                        22.
-                    } else {
-                        0.
-                    };
-                    center(
-                        &p,
-                        area.center() + vec2(0., offset),
-                        "Čekám na obraz…",
-                        15.,
-                        swatch().sub,
-                    );
-                }
-                if mine {
-                    let tag = rect(x + 10., y + 10., 119., 26.);
-                    p.rect_filled(tag, radius(7), swatch().field);
-                    center(&p, tag.center(), "Živý náhled", 13., swatch().accent);
-                }
-                y += h + 10.;
+                center(
+                    &p,
+                    area.center() + vec2(0., offset),
+                    "Čekám na obraz…",
+                    15.,
+                    swatch().sub,
+                );
             }
+            y += h + 10.;
         }
         if !self.expanded {
             self.conversation(ui, r.with_min_y(y));
@@ -2074,9 +2008,14 @@ impl eframe::App for BitWave {
         self.alerts.reading = !background && self.reading_chat();
         self.load_social();
         self.poll(ctx);
+        self.recording_notifications(ctx, background);
         self.sync_room_audio();
         self.media_controls();
+        self.update_device_mutes(ctx, background);
         self.update_tick(ctx);
+        if !background {
+            self.poll_jump_list(ctx);
+        }
         if background {
             self.show_call_bar(ctx);
             self.show_pip(ctx);
@@ -2111,7 +2050,7 @@ impl eframe::App for BitWave {
         } else if self.me.is_some()
             && self.preferences.tab.is_none()
             && !self.confirm
-            && self.pause_request.is_none()
+            && self.share_dialog.is_none()
             && !self.social.open
             && !self.downloads_open
             && !self.quick.open
@@ -2166,7 +2105,7 @@ impl eframe::App for BitWave {
             });
         self.notices(ctx);
         self.room_dialogs(ctx);
-        self.confirm_pause(ctx);
+        self.confirm_share_action(ctx);
         self.show_call_bar(ctx);
         self.show_pip(ctx);
         self.detached(ctx);
@@ -2174,6 +2113,8 @@ impl eframe::App for BitWave {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         self.settings_window(ctx);
+        self.moderation_dialog(ctx);
+        self.membership_confirmation(ctx);
         self.downloads_dialog(ctx);
         paste::show_feedback(ctx);
         self.quick_ui(ctx);

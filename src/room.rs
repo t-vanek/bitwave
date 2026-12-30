@@ -1,9 +1,64 @@
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type Id = u32;
-pub const CAPACITY: usize = 10;
+// PQ01 and QOS1 encode at most 127 other peers with a one-byte length.
+pub const CAPACITY: usize = 128;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomCapacity(pub usize);
+impl Default for RoomCapacity {
+    fn default() -> Self {
+        Self(CAPACITY)
+    }
+}
+impl RoomCapacity {
+    pub fn valid(self) -> bool {
+        (2..=CAPACITY).contains(&self.0)
+    }
+}
 pub const CHAT_LIMIT: usize = 16_384;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RecordingInfo {
+    pub stream: u64,
+    pub revision: u64,
+    pub allowed: bool,
+    // A turn is consumed on release. Delayed requests cannot start the next recording.
+    pub turn: u64,
+    pub recorder: Option<Id>,
+    pub waiting: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum RecordingAction {
+    Request,
+    Release,
+    Waiting(bool),
+}
+
+impl RecordingInfo {
+    pub fn apply(&mut self, who: Id, turn: u64, action: RecordingAction) -> bool {
+        if !self.allowed || turn != self.turn {
+            return false;
+        }
+        match action {
+            RecordingAction::Request if self.recorder.is_none() => {
+                self.recorder = Some(who);
+                self.waiting = true;
+            }
+            RecordingAction::Release if self.recorder == Some(who) => {
+                self.recorder = None;
+                self.waiting = false;
+                self.turn += 1;
+            }
+            RecordingAction::Waiting(value) if self.recorder == Some(who) && self.waiting != value => {
+                self.waiting = value;
+            }
+            _ => return false,
+        }
+        true
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Member {
@@ -25,6 +80,9 @@ pub struct Member {
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Room {
+    // Local admission follows the verified owner's settings, never a peer roster.
+    #[serde(skip)]
+    pub capacity: RoomCapacity,
     // Counts only other pairs where both parties independently reported hybrid TLS.
     #[serde(skip)]
     pub reported_pairs: usize,
@@ -34,6 +92,15 @@ pub struct Room {
     pub forwarded_bytes: u64,
     pub sharing: Option<Id>,
     pub sound: bool,
+    // Local handle for exactly one authenticated broadcast. Never serialized.
+    #[serde(skip)]
+    pub recording: Option<crate::av1::recording::Grant>,
+    #[serde(skip)]
+    pub recording_info: RecordingInfo,
+    // Local to the presenter. Block new media until all recipients have
+    // detached their writers for the revoked stream/revision.
+    #[serde(skip)]
+    pub recording_pending: BTreeSet<Id>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,7 +136,7 @@ impl Room {
         (peers.clone().filter(|m| m.hybrid).count(), peers.count())
     }
     pub fn join(&mut self, id: Id, name: String) -> Result<(), &'static str> {
-        if self.members.len() >= CAPACITY {
+        if self.members.len() >= self.capacity.0 {
             return Err("Místnost je plná.");
         }
         let name = self.checked_name(id, &name)?;
@@ -106,7 +173,23 @@ impl Room {
         Ok(name)
     }
 
+    pub fn update_recording(&mut self, info: RecordingInfo, sound: bool) {
+        // A new permission revision never restarts a previously stopped writer.
+        if self.recording_info.stream != info.stream
+            || self.recording_info.revision != info.revision
+            || self.recording.is_some() != info.allowed
+        {
+            self.recording_pending.clear();
+            if let Some(grant) = self.recording.take() {
+                grant.0.revoke();
+            }
+            self.recording = info.allowed.then(|| crate::av1::recording::Grant::new(sound));
+        }
+        self.recording_info = info;
+    }
+
     pub fn leave_share(&mut self) {
+        self.update_recording(RecordingInfo::default(), false);
         self.sharing = None;
         self.sound = false;
     }
@@ -114,8 +197,7 @@ impl Room {
     pub fn leave(&mut self, id: Id) {
         self.members.remove(&id);
         if self.sharing == Some(id) {
-            self.sharing = None;
-            self.sound = false;
+            self.leave_share();
         }
     }
 
@@ -143,8 +225,7 @@ impl Room {
                 self.sound = matches!(action, Action::ShareWithSound);
             }
             Action::Share(false) if self.sharing == Some(id) => {
-                self.sharing = None;
-                self.sound = false;
+                self.leave_share();
             }
             Action::Share(false) => return Err("Sdílení může ukončit jen vysílající."),
         }
@@ -155,6 +236,21 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lowering_capacity_keeps_current_members_and_blocks_new_joins() {
+        let mut r = Room::default();
+        for n in 1..=CAPACITY as Id {
+            r.join(n, format!("Člen {n}")).unwrap();
+        }
+        assert!(r.join(0, "Nový".into()).is_err());
+        r.capacity = RoomCapacity(2);
+        assert_eq!(r.members.len(), CAPACITY);
+        for n in 2..=CAPACITY as Id {
+            assert!(r.join(0, "Nový".into()).is_err());
+            r.leave(n);
+        }
+        r.join(0, "Nový".into()).unwrap();
+    }
     #[test]
     fn exclusive_share_and_disconnect() {
         let mut r = Room::default();

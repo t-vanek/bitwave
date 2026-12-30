@@ -224,6 +224,10 @@ pub struct Background {
     failed: Option<(Port, String)>,
 }
 impl Background {
+    pub(crate) fn output(&self) -> Option<&super::Output> {
+        self.device.as_ref().map(|d| &d.speaker.output)
+    }
+
     pub fn running_on(&self, port: &Port) -> bool {
         self.device.as_ref().is_some_and(|d| d.port == *port)
     }

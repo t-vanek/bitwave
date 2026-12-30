@@ -39,7 +39,9 @@ fn roundtrip_both_rates_and_stereo_separation() {
             energy += pcm.iter().map(|x| x * x).sum::<f32>();
             if kind == SOUND {
                 diff += pcm
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|p| (p[0] - p[1]).powi(2))
                     .sum::<f32>();
             }
@@ -148,7 +150,7 @@ fn live_jitter_grows_then_releases_buffer() {
         }
     }
     println!("peak {peak}, buffered {buffered}, final {:?}", rx.stats());
-    assert!(peak >= 80 && peak <= 100 && buffered >= 60);
+    assert!((80..=100).contains(&peak) && buffered >= 60);
     assert_eq!(rx.stats().target_ms, 40);
     assert!(rx.stats().buffered_ms <= 45);
     assert_eq!(rx.stats.plc, 0);

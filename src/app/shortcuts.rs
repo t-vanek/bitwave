@@ -272,16 +272,20 @@ impl BitWave {
         if let Some(tx) = self.social.audio_target().map(|session| session.tx.clone())
             && let Some(audio) = &mut self.social.audio
         {
-            if let Err(e) = audio.enable(tx, &self.ports.mic, hold) {
+            if let Err(e) = audio.enable(tx, self.auto_audio.input(&self.ports.mic), hold) {
                 self.social.error = format!("Mikrofon se nepodařilo zapnout. {e}");
             }
             self.social.sync_audio();
             return;
         }
+        if self.my_room_key().is_some_and(|k|self.media.board.blocked(k,crate::net::custom::moderation::MUTE)){
+            self.error="Mikrofon je v místnosti ztlumený moderátorem.".into();
+            return;
+        }
         let (Some(call), Some(session)) = (&mut self.call, &self.session) else {
             return;
         };
-        if let Err(e) = call.enable(session.tx.clone(), &self.ports.mic, hold) {
+        if let Err(e) = call.enable(session.tx.clone(), self.auto_audio.input(&self.ports.mic), hold) {
             self.error = format!("Mikrofon: {e}");
         }
         self.sync_call();

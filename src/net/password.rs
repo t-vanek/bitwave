@@ -182,6 +182,7 @@ mod tests {
     const TEST: &str = "Náhodná fráze pouze pro test 53";
     fn with_password(p: &str) -> RoomOptions {
         RoomOptions::Password {
+            capacity: Default::default(),
             password: Zeroizing::new(p.into()),
             live_only: false,
         }

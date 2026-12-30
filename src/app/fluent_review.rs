@@ -94,9 +94,7 @@ impl Scene {
                 if self.app.find.rooms.adding {
                     self.app.add_room_dialog(ctx);
                 }
-                if self.app.confirm && self.app.preferences.tab.is_none() {
-                    self.app.picker(ctx);
-                }
+                self.app.confirm_share_action(ctx);
                 if let Some((recording, mic)) = self.pause {
                     self.pause_answer = BitWave::pause_dialog(ctx, recording, mic);
                     if self.pause_answer.is_some() {
@@ -170,8 +168,8 @@ impl Scene {
             let Some(tex) = self.tex.get(&m.texture_id) else {
                 continue;
             };
-            for tri in m.indices.chunks_exact(3) {
-                let [a, b, c] = [0, 1, 2].map(|i| m.vertices[tri[i] as usize]);
+            for tri in m.indices.as_chunks::<3>().0 {
+                let [a, b, c] = tri.map(|index| m.vertices[index as usize]);
                 let cross = |v: Vec2, u: Vec2| v.x * u.y - v.y * u.x;
                 let area = cross(b.pos - a.pos, c.pos - a.pos);
                 if area.abs() < 0.0001 {
@@ -640,6 +638,111 @@ fn room_phone_joins_muted_and_reveals_controls_at_minimum_width() {
 }
 
 #[test]
+fn member_card_and_actions_overlay_the_narrow_drawer_without_moving_rows() {
+    let mut scene = Scene::new(860., 538.);
+    scene.app.find.title = "Herní večery".into();
+    scene.app.chat.clear();
+    scene.app.room.join(2, "Eliška".into()).unwrap();
+    scene.app.room.members.get_mut(&1).unwrap().profile = Some([1; 32]);
+    scene.app.room.members.get_mut(&2).unwrap().profile = Some([2; 32]);
+    scene.app.refresh_contacts();
+    scene.app.room_signal([2; 32], crate::net::social::Signal::Offer([3; 24]));
+    scene.app.accept_friendship([2; 32]);
+    scene.app.members_drawer = true;
+    scene.settle();
+    let row = scene.label("Eliška").unwrap();
+    for (button, action, image) in [
+        (PointerButton::Primary, "Napsat", "member-card"),
+        (PointerButton::Secondary, "Odebrat z přátel", "member-menu"),
+    ] {
+        scene.click(row.center(), button);
+        assert!(scene.app.members_drawer);
+        let item = scene.label(action).unwrap();
+        assert!(item.right() < row.left() && item.bottom() < scene.size.y);
+        assert!(scene.shapes.iter().any(|e| matches!(&e.shape, Shape::Text(t)
+            if t.galley.text() == "Eliška" && Rect::from_min_size(t.pos, t.galley.size()).contains(row.center()))));
+        scene.save(image);
+    }
+}
+
+#[test]
+fn profile_menu_fits_the_sidebar_and_changes_availability() {
+    let mut scene = Scene::new(1200., 650.);
+    scene.app.find.title = "Herní večery".into();
+    scene.app.room.members.get_mut(&1).unwrap().profile = Some([1; 32]);
+    scene.app.refresh_contacts();
+    scene.app.draft = "Rozepsaná zpráva".into();
+    let button = scene.label("Online").unwrap().center();
+    scene.click(button, PointerButton::Primary);
+    let last = scene.label("Informace o připojení").unwrap();
+    assert!(last.bottom() < button.y);
+    scene.save("profile-menu");
+    scene.click(
+        scene.label("Nerušit").unwrap().center(),
+        PointerButton::Primary,
+    );
+    for label in [
+        "15 minut",
+        "1 hodina",
+        "4 hodiny",
+        "Do zítřka",
+        "Dokud stav nezměním",
+    ] {
+        assert!(scene.label(label).is_some(), "{label}");
+    }
+    scene.save("profile-duration");
+    scene.click(
+        scene.label("15 minut").unwrap().center(),
+        PointerButton::Primary,
+    );
+    assert!(scene.app.alerts.quiet);
+    assert!(!Popup::is_any_open(&scene.ctx));
+    scene.click(button, PointerButton::Primary);
+    assert!(scene.label("Nerušit do").is_some());
+    scene.click(
+        scene.label("Nastavit vlastní zprávu").unwrap().center(),
+        PointerButton::Primary,
+    );
+    scene.frame(vec![E::Text("Na schůzce".into())]);
+    scene.save("profile-note");
+    scene.click(
+        scene.label("Uložit").unwrap().center(),
+        PointerButton::Primary,
+    );
+    scene.click(button, PointerButton::Primary);
+    assert!(scene.label("Na schůzce").is_some());
+    assert!(scene.label("Nerušit do").is_some());
+    scene.click(
+        scene.label("Pryč").unwrap().center(),
+        PointerButton::Primary,
+    );
+    assert!(!scene.app.alerts.quiet);
+    assert!(scene.label("Pryč").is_some());
+    assert_eq!(scene.app.draft, "Rozepsaná zpráva");
+    scene.app.hub.sidebar.collapsed = true;
+    scene.settle();
+    let rail = scene
+        .app
+        .room_layout(Rect::from_min_size(Pos2::ZERO, scene.size))
+        .rail;
+    scene.click(
+        pos2(rail.center().x, rail.bottom() + 21.),
+        PointerButton::Primary,
+    );
+    assert!(scene.label("Upravit profil").is_some());
+    scene.frame(vec![suggest_key(Key::Escape, Modifiers::NONE)]);
+    scene.settle();
+    assert!(!Popup::is_any_open(&scene.ctx));
+    scene.click(
+        pos2(rail.center().x, rail.bottom() + 21.),
+        PointerButton::Primary,
+    );
+    assert!(scene.label("Upravit profil").is_some());
+    scene.click(pos2(610., 450.), PointerButton::Primary);
+    assert!(!Popup::is_any_open(&scene.ctx));
+}
+
+#[test]
 fn room_header_menu_aligns_actions_and_dismisses_without_leaving() {
     for width in [860., 1200.] {
         let mut scene = Scene::new(width, 760.);
@@ -725,11 +828,13 @@ fn room_context_menu_toggles_favorite_for_the_connected_room_without_switching()
     ] {
         // The row moves above the connected group once it is a favorite.
         let target = scene
-            .label("1 / 10 členů")
+            .label("1 / 128 členů")
             .expect("connected room row")
             .center();
         scene.click(target, PointerButton::Secondary);
         assert!(scene.label("Spravovat složky…").is_some());
+        assert!(scene.label("Opustit místnost").is_some());
+        assert!(scene.label("Smazat z tohoto zařízení…").is_some());
         assert!(scene.label("Přesunout do složky").is_none());
         let hit = scene.label(name).unwrap();
         scene.point(hit.center());
@@ -745,11 +850,13 @@ fn room_context_menu_toggles_favorite_for_the_connected_room_without_switching()
 }
 
 #[test]
-fn room_context_menu_limits_temporary_rooms_to_settings() {
+fn room_context_menu_allows_leaving_but_not_deleting_temporary_rooms() {
     let mut scene = Scene::new(1040., 716.);
     let row = scene.label("PŘIPOJENÉ").unwrap();
     scene.click(row.center() + vec2(0., 40.), PointerButton::Secondary);
     assert!(scene.label("Nastavení místnosti").is_some());
+    assert!(scene.label("Opustit místnost").is_some());
+    assert!(scene.label("Smazat z tohoto zařízení…").is_none());
     assert!(scene.label("Přidat k oblíbeným").is_none());
     assert!(scene.label("Spravovat složky").is_none());
     scene.click(pos2(630., 530.), PointerButton::Primary);
@@ -945,6 +1052,14 @@ fn quick_profiles_fit_small_picker_and_cancel_without_changing_defaults() {
     scene.app.confirm = true;
     scene.settle();
     scene.save("call-tools-picker");
+    assert!(!scene.app.gallery.as_ref().unwrap().recording_allowed);
+    for allowed in [true, false, true] {
+        let toggle = scene.label("Povolit nahrávání všem").unwrap();
+        scene.click(toggle.center(), PointerButton::Primary);
+        assert_eq!(scene.app.gallery.as_ref().unwrap().recording_allowed, allowed);
+        assert!(scene.app.room.recording.is_none());
+    }
+    scene.save("call-tools-picker-recording");
     let play = scene.label("Hry").unwrap();
     for label in ["Auto", "Práce", "Filmy", "Úsporný", "Spustit sdílení"] {
         let r = scene.label(label).unwrap();
@@ -958,10 +1073,388 @@ fn quick_profiles_fit_small_picker_and_cancel_without_changing_defaults() {
     let cancel = scene.label("Zrušit").unwrap();
     scene.click(cancel.center(), PointerButton::Primary);
     assert!(scene.app.gallery.is_none());
+    assert!(scene.app.room.recording.is_none());
     assert_eq!(scene.app.quality, before);
     assert_eq!(scene.app.preferences.presets, presets);
     assert_eq!(scene.app.preferences.profile, crate::metrics::Profile::Auto);
     assert!(scene.app.sharing.is_none() && !scene.app.requesting);
+}
+
+fn presenter_scene(width: f32, height: f32) -> Scene {
+    let mut scene = Scene::new(width, height);
+    scene.ctx.enable_accesskit();
+    scene.app.find.title = "Šikulové".into();
+    scene.app.chat.clear();
+    scene.app.add(
+        Some((2, "Pavel".into())),
+        "Projdeme si společně návrh?".into(),
+    );
+    scene.app.add(
+        Some((1, "Tomáš".into())),
+        "Jasně, nasdílím obrazovku.".into(),
+    );
+    scene.app.chat[0].time = "10:31".into();
+    scene.app.chat[1].time = "10:32".into();
+    scene.app.room.sharing = scene.app.me;
+    scene.app.source.title = "Hlavní monitor · 2560 × 1440".into();
+    let (tx, _rx) = tokio::sync::mpsc::channel(2);
+    scene.app.sharing = Some(Share::start(
+        tx,
+        screen::Source::default(),
+        false,
+        Default::default(),
+        Default::default(),
+        None,
+    ));
+    scene.settle();
+    scene
+}
+
+#[test]
+fn presenter_layout_and_local_preview() {
+    for (w, h) in [(860., 590.), (1000., 590.), (1200., 680.), (1700., 940.)] {
+        let mut scene = presenter_scene(w, h);
+        assert!(scene.label("Celá obrazovka · Hlavní monitor").is_some());
+        assert!(scene.label("Jsi tu sám").is_some());
+        assert!(scene.label("Čekám na video").is_none());
+        let time = scene.label("10:32").expect("own timestamp");
+        assert!(time.width() > 25.);
+        assert!(scene.shapes.iter().any(|entry| matches!(&entry.shape,
+            Shape::Text(t) if t.galley.text() == "Tomáš" && t.pos.x > time.right()
+                && (t.pos.y - time.top()).abs() < 5.
+        )));
+        assert!(scene.label("Bez měření").is_none());
+        assert!(!scene.app.presenter_preview);
+        let preview = scene
+            .label(if w == 1700. {
+                "Zobrazit náhled"
+            } else {
+                "Náhled"
+            })
+            .unwrap();
+        let pause = scene.label("Pozastavit…").unwrap();
+        let stop = scene.label("Ukončit sdílení").unwrap();
+        assert!(preview.right() < pause.left() && pause.right() < stop.left());
+        scene.save(&format!("presenter-{w}"));
+        let video = scene.app.sharing.as_ref().unwrap().video.clone();
+        scene.app.poll_preview();
+        assert!(
+            !video
+                .preview_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        scene.click(preview.center(), PointerButton::Primary);
+        assert!(scene.app.presenter_preview);
+        scene.app.poll_preview();
+        assert_eq!(
+            video
+                .preview_enabled
+                .load(std::sync::atomic::Ordering::Relaxed),
+            scene.app.view.preview_fits
+        );
+        if w == 1700. {
+            assert!(scene.app.view.preview_fits);
+            scene.app.texture = Some(crate::av1::Texture::stub());
+            scene.settle();
+        }
+        scene.click(preview.center(), PointerButton::Primary);
+        assert!(!scene.app.presenter_preview && scene.app.texture.is_none());
+        assert!(std::sync::Arc::ptr_eq(
+            &video,
+            &scene.app.sharing.as_ref().unwrap().video
+        ));
+        scene.app.room.reconnecting = true;
+        scene.settle();
+        assert!(scene.label("Obnovuji spojení").is_some() && scene.label("Jsi tu sám").is_none());
+        if w == 1000. {
+            scene.save("presenter-reconnecting");
+        }
+        scene.app.room.recording_pending.insert(2);
+        scene.settle();
+        assert!(scene.label("Zbývá potvrdit 1").is_some());
+        assert!(scene.label("do 8 s").is_some() && scene.label("Nahrávání zakázáno").is_none());
+        if w == 1000. {
+            scene.save("presenter-revoking");
+        }
+        scene.click(stop.center(), PointerButton::Primary);
+        assert!(scene.app.sharing.is_none());
+    }
+}
+
+#[test]
+fn presenter_stats_are_optional_but_video_errors_are_visible() {
+    let mut scene = presenter_scene(1200., 720.);
+    scene.app.room.join(2, "Pavel".into()).unwrap();
+    scene.app.session = Some(Session::start("Tomáš".into(), None));
+    let metrics = scene.app.session.as_ref().unwrap().metrics.clone();
+    metrics.frame((1920, 1080), 8000, 1000, "test");
+    scene.settle();
+    assert!(scene.label("V místnosti je další účastník").is_some());
+    assert!(scene.label("Mb/s").is_none());
+    scene.app.preferences.appearance.presenter_stats = true;
+    scene.settle();
+    assert!(scene.label("Mb/s").is_some());
+    assert!(scene.label("Bez měření").is_none());
+    scene.app.preferences.appearance.presenter_stats = false;
+    metrics.video_error();
+    scene.settle();
+    assert!(scene.label("Chyba videa").is_some());
+    assert!(scene.label("Mb/s").is_none());
+}
+
+#[test]
+fn presenter_dialog_does_not_follow_a_changed_recording_revision() {
+    let mut scene = presenter_scene(1000., 590.);
+    scene.click(
+        scene.label("Nahrávání zakázáno").unwrap().center(),
+        PointerButton::Primary,
+    );
+    assert!(scene.app.share_dialog.is_some());
+    scene.app.room.recording_info.revision += 1;
+    scene.settle();
+    assert!(scene.app.share_dialog.is_none());
+    assert!(!scene.app.room.recording_info.allowed);
+    scene.click(
+        scene.label("Pozastavit…").unwrap().center(),
+        PointerButton::Primary,
+    );
+    assert!(scene.label("Pozastavit sdílení?").is_some());
+    scene.click(
+        scene.label("Zrušit").unwrap().center(),
+        PointerButton::Primary,
+    );
+    assert!(scene.app.share_dialog.is_none() && scene.app.sharing.is_some());
+}
+
+#[test]
+fn recording_presenter_can_change_permission_without_restarting_capture() {
+    fn confirm(scene: &mut Scene, label: &str) {
+        let action = scene
+            .shapes
+            .iter()
+            .find_map(|e| match &e.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .expect("confirmation dialog");
+        scene.click(action, PointerButton::Primary);
+    }
+    let mut scene = Scene::new(860., 626.);
+    scene.ctx.enable_accesskit();
+    scene.app.find.title = "Šikulové".into();
+    let session = Session::start("Tomáš".into(), None);
+    let read = |s: &Session, revision: u64| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let event =
+                s.rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+            if let Output::Report(Event::State(r)) = event
+                && r.sharing.is_some()
+                && r.recording_info.revision == revision
+            {
+                return r.recording_info;
+            }
+        }
+    };
+    assert!(session.request_share(false, false));
+    scene.app.room.recording_info = read(&session, 0);
+    scene.app.session = Some(session);
+    scene.app.room.join(2, "Pavel".into()).unwrap();
+    scene.app.room.join(3, "Eva".into()).unwrap();
+    scene.app.room.sharing = scene.app.me;
+    // An unavailable target cannot start a real desktop capture.
+    let (tx, _rx) = tokio::sync::mpsc::channel(2);
+    scene.app.sharing = Some(Share::start(
+        tx,
+        screen::Source::default(),
+        false,
+        Default::default(),
+        Default::default(),
+        None,
+    ));
+    let video = scene.app.sharing.as_ref().unwrap().video.clone();
+    scene.settle();
+    assert!(scene.label("Nahrávání zakázáno").is_some());
+    assert!(scene.label("Nahrávat").is_none());
+    assert!(
+        scene
+            .accessible
+            .iter()
+            .any(|label| label.contains("Povolit nahrávání všem"))
+    );
+    assert!(
+        scene
+            .accessible
+            .iter()
+            .any(|label| label == "Pozastavit sdílení")
+    );
+    scene.save("recording-presenter-disabled");
+    scene.click(
+        scene.label("Nahrávání zakázáno").unwrap().center(),
+        PointerButton::Primary,
+    );
+    confirm(&mut scene, "Povolit nahrávání všem");
+    let mut info = read(scene.app.session.as_ref().unwrap(), 1);
+    assert!(info.allowed);
+    info.recorder = Some(2);
+    let mut room = scene.app.room.clone();
+    room.update_recording(info, false);
+    scene.app.state(room);
+    let grant = video.recording().unwrap();
+    grant.0.synchronize(0, Some(false));
+    scene.settle();
+    assert!(scene.label("Nahrávání povoleno všem").is_some());
+    assert!(scene.label("Nahrává Pavel").is_some());
+    assert!(scene.label("Nahrávat").is_none());
+    assert!(scene.label("Obsazeno").is_none());
+    assert!(
+        scene
+            .accessible
+            .iter()
+            .any(|label| label.contains("Zakázat nahrávání všem"))
+    );
+    assert!(recording::active(&scene.app.room, scene.app.me));
+    scene.save("recording-presenter");
+    scene.app.room.recording_info.recorder = None;
+    grant.0.synchronize(1, None);
+    scene.settle();
+    scene.click(
+        scene.label("Nahrávat").unwrap().center(),
+        PointerButton::Primary,
+    );
+    assert!(grant.0.requesting() && !grant.0.active());
+    grant.0.synchronize(1, None);
+    grant.0.synchronize(1, Some(true));
+    assert!(grant.0.active());
+    scene.click(
+        scene.label("Nahrávání povoleno všem").unwrap().center(),
+        PointerButton::Primary,
+    );
+    assert!(scene.label("do 8 sekund").is_some());
+    scene.save("presenter-confirm-revocation");
+    confirm(&mut scene, "Zakázat nahrávání všem");
+    let info = read(scene.app.session.as_ref().unwrap(), 2);
+    assert!(!info.allowed && info.recorder.is_none());
+    let mut room = scene.app.room.clone();
+    room.update_recording(info, false);
+    scene.app.state(room);
+    scene.settle();
+    assert!(video.recording().is_none() && !grant.0.active());
+    assert!(std::sync::Arc::ptr_eq(
+        &video,
+        &scene.app.sharing.as_ref().unwrap().video
+    ));
+    assert!(scene.label("Nahrávání zakázáno").is_some());
+}
+
+#[test]
+fn recording_controls_follow_the_current_broadcast() {
+    let mut scene = Scene::new(860., 626.);
+    scene.app.room.join(2, "Pavel".into()).unwrap();
+    scene.app.room.sharing = Some(2);
+    scene.settle();
+    assert!(scene.label("Nahrávat").is_none());
+    let grant = crate::av1::recording::Grant::new(false);
+    scene.app.room.recording = Some(grant.clone());
+    scene.app.room.recording_info.recorder = Some(2);
+    scene.app.room.recording.as_ref().unwrap().0.synchronize(0, Some(false));
+    scene.settle();
+    assert!(scene.label("Nahrává Pavel").is_some());
+    assert!(scene.label("Nahrávání povoleno všem").is_none());
+    assert!(scene.label("Obsazeno").is_none() && scene.label("Nahrávat").is_none());
+    scene.save("recording-room");
+    assert!(!grant.0.requesting() && !grant.0.active());
+    scene.app.room.recording_info.recorder = None;
+    grant.0.synchronize(1, None);
+    scene.settle();
+    let start = scene.label("Nahrávat").unwrap();
+    scene.click(start.center(), PointerButton::Primary);
+    assert!(grant.0.requesting() && !grant.0.active());
+    assert!(scene.label("Zrušit žádost").is_some());
+    grant.0.synchronize(1, None);
+    grant.0.synchronize(1, Some(true));
+    assert!(grant.0.active());
+    scene.settle();
+    assert!(scene.label("Čekám na první snímek").is_some());
+    scene.save("recording-room-active");
+    let stop = scene.label("Zastavit záznam").unwrap();
+    scene.click(stop.center(), PointerButton::Primary);
+    assert!(!grant.0.active());
+    grant.0.finish();
+    grant.0.synchronize(2, Some(false));
+    scene.app.room.recording_info.recorder = Some(2);
+    scene.app.texture = Some(crate::av1::Texture::stub());
+    scene.settle();
+    scene.save("recording-viewer");
+    assert!(scene.label("Nahrává Pavel").is_some());
+    assert!(scene.label("Obsazeno").is_none() && scene.label("Nahrávat").is_none());
+    scene.app.room.leave_share();
+    scene.settle();
+    assert!(scene.label("Nahrávat").is_none() && !grant.0.allowed());
+}
+
+#[test]
+fn recording_settings_follow_the_selected_room_with_a_parked_owner() {
+    let mut scene = Scene::new(1560., 1280.);
+    scene.app.session = Some(Session::start("Tomáš".into(), None));
+    scene.app.requesting = true;
+    scene.app.find.title = "Původní".into();
+    let other = crate::av1::recording::Grant::new(false);
+    scene.app.room.recording = Some(other.clone());
+    scene.app.room.sharing = Some(2);
+    assert!(scene.app.park_active_room());
+    scene.app.me = Some(1);
+    scene.app.room.join(1, "Tomáš".into()).unwrap();
+    scene.app.room.join(2, "Pavel".into()).unwrap();
+    scene.app.find.title = "Sledovaná".into();
+    scene.app.room.sharing = Some(2);
+    let selected = crate::av1::recording::Grant::new(false);
+    scene.app.room.recording = Some(selected.clone());
+    assert!(scene.app.remote_media());
+    scene.app.open_tab(Tab::Sharing);
+    scene.settle();
+    assert!(scene.label("Místnost · Sledovaná").is_some());
+    let start = scene.label("Nahrávat MP4").unwrap();
+    scene.click(start.center(), PointerButton::Primary);
+    assert!(selected.0.requesting() && !selected.0.active());
+    assert!(!other.0.requesting() && !other.0.active());
+    selected.0.synchronize(0, Some(false));
+    scene.settle();
+    assert!(scene.label("Nahrávání je obsazené").is_none());
+    assert!(scene.label("Nahrávat MKV").is_none());
+    assert!(scene.label("Nahrávat MP4").is_none());
+}
+
+#[test]
+fn recording_viewer_fits_with_telemetry_and_opens_roster() {
+    let mut scene = Scene::new(963., 626.);
+    scene.ctx.enable_accesskit();
+    scene.app.session = Some(Session::start("Tomáš".into(), None));
+    scene.app.room.join(2, "Pavel".into()).unwrap();
+    scene.app.room.sharing = Some(2);
+    scene.app.room.recording = Some(crate::av1::recording::Grant::new(false));
+    scene.app.room.recording_info.recorder = Some(2);
+    scene.app.room.recording.as_ref().unwrap().0.synchronize(0, Some(false));
+    scene.app.texture = Some(crate::av1::Texture::stub());
+    for w in [860., 963., 964., 1040., 1280.] {
+        scene.size.x = w;
+        scene.settle();
+        let name = scene.label("Nahrává Pavel").unwrap();
+        assert!(name.width() > 65. && name.right() < w, "{w}: {name:?}");
+        assert!(scene.label("Obsazeno").is_none());
+        assert!(scene.label("Nahrávat").is_none() && scene.label("REC").is_none());
+        assert!(!scene.accessible.iter().any(|label| label.starts_with("Spustit nahrávání")));
+        assert!(scene.accessible.iter().any(|label| label.contains("Celá obrazovka")));
+        if w == 964. { scene.save("recording-964"); }
+    }
+    scene.size.x = 964.;
+    scene.settle();
+    let roster = scene.label("Nahrává Pavel").unwrap();
+    scene.click(roster.center(), PointerButton::Primary);
+    scene.settle();
+    assert!(scene.label("V místnosti může nahrávat").is_some());
+    scene.save("recording-roster");
 }
 
 #[test]

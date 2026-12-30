@@ -94,6 +94,41 @@ impl Desktop {
 }
 
 #[test]
+fn auto_away_note_edit_preserves_online_but_explicit_away_stays_away() {
+    let mut desktop = Desktop::new(1);
+    desktop.app.update_auto_away(&desktop.ctx, Some(300));
+    desktop.click("Přátelé a zprávy");
+    desktop.label("Pryč · auto");
+    desktop.click("Moje zpráva pro přátele");
+    desktop.frame(vec![E::Text("Pracuji".into())]);
+    desktop.click("Uložit");
+    assert_eq!(desktop.app.social.book.note, "Pracuji");
+    assert_eq!(desktop.app.social.book.status, Presence::Online);
+    desktop.click("Pryč · auto");
+    desktop.click("Pryč");
+    desktop.app.update_auto_away(&desktop.ctx, Some(0));
+    assert_eq!(desktop.app.social.book.status, Presence::Away);
+    assert!(!desktop.app.social.auto_away);
+}
+
+#[test]
+fn editing_in_people_preserves_the_timer_until_a_different_status_is_chosen() {
+    let mut desktop = Desktop::new(1);
+    let until = chrono::Utc::now().timestamp() + 900;
+    assert!(desktop.app.start_quiet(Some(until)));
+    desktop.click("Přátelé a zprávy");
+    desktop.click("Moje zpráva pro přátele");
+    desktop.frame(vec![E::Text("Pracuji".into())]);
+    desktop.click("Uložit");
+    assert_eq!(desktop.app.social.book.quiet_timer.unwrap().until, until);
+    desktop.click("Nerušit");
+    desktop.click("Pryč");
+    assert_eq!(desktop.app.social.book.quiet_timer, None);
+    assert_eq!(desktop.app.social.book.status, Presence::Away);
+    assert!(!desktop.app.alerts.quiet);
+}
+
+#[test]
 fn minimum_window_edits_status_and_changes_do_not_disturb() {
     let mut desktop = Desktop::new(1);
     desktop.click("Přátelé a zprávy");
@@ -764,13 +799,17 @@ fn private_attachment_needs_confirmation_and_keeps_drafts_separate() {
     desktop.label("Odeslat soubor");
     desktop.click("Popisek (nepovinný)…");
     desktop.frame(vec![E::Text("Jen pro Boba".into())]);
-    desktop.frame(vec![E::Key {
-        key: Key::Enter,
-        physical_key: None,
-        pressed: true,
-        repeat: false,
-        modifiers: Modifiers::NONE,
-    }]);
+    // Ctrl+Enter inserts a newline. Plain Enter confirms the attachment.
+    let enter = |modifiers| {
+        [true, false].map(|pressed| E::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers,
+        }).to_vec()
+    };
+    desktop.frame(enter(Modifiers::CTRL));
     let send = desktop.label("Odeslat soubor");
     let file = desktop.label("Rozpočet.pdf");
     desktop.click_at(pos2(send.x + 63., file.y + 4.));
@@ -781,7 +820,8 @@ fn private_attachment_needs_confirmation_and_keeps_drafts_separate() {
     chat.stage_file(path.clone());
     desktop.label("24 hodin");
     std::fs::write(path, b"changed size").unwrap();
-    desktop.click("Odeslat soubor");
+    desktop.click("Jen pro Boba\n");
+    desktop.frame(enter(Modifiers::NONE));
     let chat = &desktop.app.social.links[&BOB];
     assert!(chat.problem.contains("Soubor se změnil"));
     assert!(matches!(chat.attachment, attachments::Attachment::None));

@@ -5,7 +5,7 @@ use context_menu::item;
 
 pub(super) enum Location<'a> {
     Sidebar(Option<Tag>),
-    Home { more: &'a Response, online: bool },
+    Home { more: &'a Response },
 }
 
 pub(super) enum Choice {
@@ -15,6 +15,7 @@ pub(super) enum Choice {
     Move(Option<String>),
     Manage(FolderEditor),
     Backup,
+    Exit(Exit),
 }
 
 pub(in crate::app) fn favorite_label(pinned: bool) -> &'static str {
@@ -42,6 +43,7 @@ pub(super) fn show(
     ui: &Ui,
     tile: Rect,
     saved: Option<(&Saved, &History)>,
+    live: Option<&tabs::Online<'_>>,
     location: Location<'_>,
 ) -> Option<Choice> {
     let popup = ui.id().with("room-actions");
@@ -57,7 +59,10 @@ pub(super) fn show(
             ui.close();
             return;
         }
-        let Some((room, history)) = saved else { return };
+        let Some((room, history)) = saved else {
+            choice = exit_rows(ui, live, None).map(Choice::Exit);
+            return;
+        };
         if item(ui, Icon::Star, favorite_label(room.pinned)) {
             choice = Some(Choice::Favorite);
         }
@@ -105,10 +110,10 @@ pub(super) fn show(
         if item(ui, Icon::Edit, "Spravovat složky…") {
             choice = Some(Choice::Manage(FolderEditor::select(current)));
         }
-        if let Location::Home { online, .. } = location {
+        if let Location::Home { .. } = location {
             ui.separator();
             let backup = ui
-                .add_enabled_ui(!online, |ui| {
+                .add_enabled_ui(live.is_none(), |ui| {
                     context_menu::row(ui, Icon::Storage, "Zálohovat místnost", false)
                 })
                 .inner;
@@ -119,7 +124,9 @@ pub(super) fn show(
                 choice = Some(Choice::Backup);
             }
         }
-        if choice.is_some() {
+        if let Some(exit) = exit_rows(ui, live, room.tag()) {
+            choice = Some(Choice::Exit(exit));
+        } else if choice.is_some() {
             ui.close();
         }
     });

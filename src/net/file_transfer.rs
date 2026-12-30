@@ -91,6 +91,10 @@ impl Mesh {
                 size,
                 lifetime,
             } => {
+                if self.custom.view.blocked(self.archive.public(),md::FILES|md::CHAT){
+                    work.complete(Err(anyhow::anyhow!("Odesílání souborů je v místnosti omezené.")));
+                    return;
+                }
                 let bus = self.net.bus.clone();
                 tokio::task::spawn_blocking(move || {
                     let meta = match store::import_with(
@@ -200,6 +204,7 @@ impl Mesh {
     }
     pub(super) fn file_peers(&self, id: Hash, expected: &Meta) -> Result<Vec<Remote>> {
         let (author, _, _, meta) = self.archive.offered_file(id)?;
+        ensure!(!self.custom.view.hidden(author,id) && !self.custom.view.blocked(author,md::FILES),"Sdílení souboru je omezené.");
         ensure!(meta == *expected, "Nabídka se změnila. Vyber soubor znovu.");
         meta.ensure_active()?;
         let multi = self.allow_swarm() && !meta.original_only();
@@ -234,6 +239,8 @@ impl Mesh {
     ) {
         let [_, id, token, word] = ids else { return };
         let (id, token) = (*id, *token);
+        if self.custom.view.active(archive::now()).any(|o|o.action.flag() & (md::FILES|md::BAN|md::HIDE)!=0)
+            && self.archive.offered_file(id).is_ok_and(|(author,..)|self.custom.view.hidden(author,id)||self.custom.view.blocked(author,md::FILES)){return;}
         if word[4..].iter().any(|b| *b != 0) {
             return;
         }

@@ -2,7 +2,7 @@ use super::*;
 use crate::metrics::Counters;
 use std::sync::atomic::Ordering;
 
-fn video_signal(m: Counters, reconnecting: bool) -> (usize, &'static str, &'static str) {
+pub(super) fn video_signal(m: Counters, reconnecting: bool) -> (usize, &'static str, &'static str) {
     if reconnecting {
         return (0, "Obnovuji spojení", "Počkej na obnovení spojení.");
     }
@@ -47,7 +47,7 @@ fn video_signal_distinguishes_unknown_network_gpu_and_reconnect() {
 #[derive(Default)]
 pub(super) struct View {
     pub(super) viewer: viewer::Viewer,
-    pub hidden: bool,
+    pub preview_fits: bool,
     pub fullscreen: bool,
     pub(super) hdr: Option<crate::av1::HdrWindow>,
     tried_hdr: bool,
@@ -78,15 +78,10 @@ impl HdrDemand {
 impl BitWave {
     pub(super) fn poll_preview(&mut self) {
         if let Some(share) = &self.sharing {
-            share
-                .video
-                .preview_enabled
-                .store(!self.view.hidden && !self.social.open, Ordering::Relaxed);
+            let enabled = self.presenter_preview && self.view.preview_fits && !self.social.open;
+            share.video.preview_enabled.store(enabled, Ordering::Relaxed);
             let image = share.video.preview.lock().unwrap().take();
-            if let Some(image) = image
-                && !self.view.hidden
-                && !self.social.open
-            {
+            if enabled && let Some(image) = image {
                 crate::av1::Texture::show(&mut self.texture, &image);
             }
         }
@@ -188,13 +183,15 @@ impl BitWave {
             fit_text(&p, content, &quality, 13., Color32::WHITE);
         } else {
             fit_text(&p, content.with_max_x(r.right() - 150.), &summary, 13., c.sub);
-            p.text(
-                r.right_center(),
-                Align2::RIGHT_CENTER,
-                state,
-                FontId::proportional(13.),
-                tint,
-            );
+            if !mine || level > 2 {
+                p.text(
+                    r.right_center(),
+                    Align2::RIGHT_CENTER,
+                    state,
+                    FontId::proportional(13.),
+                    tint,
+                );
+            }
         }
         let [pack, read, upload, display, preview, present, _, _, busy] = crate::av1::timings();
         let gpu = if mine {
@@ -283,6 +280,26 @@ impl BitWave {
             self.view.tried_hdr = true;
         }
         if let Some(window) = &self.view.hdr {
+            // The native HDR swap chain bypasses the egui theater. Keep its
+            // controls in a separate non-activating topmost viewport.
+            if self.recording().is_some() && !self.alerts.private && !self.alerts.hidden {
+                ctx.show_viewport_immediate(
+                    ViewportId::from_hash_of("hdr-recording"),
+                    ViewportBuilder::default().with_title("BitWave · Záznam HDR")
+                        .with_always_on_top().with_active(false).with_taskbar(false)
+                        .with_resizable(false).with_decorations(false).with_inner_size([398., 44.]),
+                    |child, _| {
+                        CentralPanel::default().frame(Frame::NONE.fill(swatch().panel)).show(child, |ui| {
+                            let drag = rect(0., 0., 32., 44.);
+                            icon(ui.painter(), drag.center(), Icon::Wave, swatch().accent);
+                            if ui.allocate_rect(drag, Sense::drag()).drag_started() {
+                                child.send_viewport_cmd(ViewportCommand::StartDrag);
+                            }
+                            self.recording_row(ui, rect(34., 5., 356., 34.));
+                        });
+                    },
+                );
+            }
             match window.present(texture) {
                 2 => {
                     // A nonblocking Present can miss a vblank. Retry even if
@@ -329,7 +346,19 @@ impl BitWave {
                     .show(child, |ui| {
                         draw_frame(ui.painter(), ui.max_rect(), texture);
                         let top = ui.max_rect().top();
-                        if child.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y < top + 76.)) {
+                        let show = child.input(|i| i.pointer.hover_pos().is_some_and(|p| p.y < top + 112.)
+                            || i.key_pressed(Key::Tab)) || child.memory(|m| m.focused().is_some()) || Popup::is_any_open(child);
+                        if self.recording().is_some() {
+                            if show {
+                                let area = ui.max_rect().shrink2(vec2(8., 0.));
+                                let row = rect(area.left(), top + 60., area.width().min(468.), 42.);
+                                ui.painter().rect_filled(row, 6, swatch().panel);
+                                self.recording_row(ui, row.shrink(4.));
+                            } else {
+                                self.recording_badge(ui, ui.max_rect());
+                            }
+                        }
+                        if show {
                             let mapped = texture.color == crate::video::Color::Hdr10;
                             if swatch().fluent {
                                 close |= theater_controls(ui, mapped);

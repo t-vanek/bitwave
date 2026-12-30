@@ -29,8 +29,15 @@ const LINKS: &[(Tab, usize, &str, &str, &str)] = &[
         Tab::Voice,
         0,
         "Mikrofon a sluchátka",
-        "zařízení vstup výstup hlasitost citlivost zvuk",
+        "zařízení vstup výstup hlasitost citlivost zvuk ikona reproduktory baterie Bluetooth USB",
         "",
+    ),
+    (
+        Tab::Voice,
+        0,
+        "Automaticky přepínat na sluchátka",
+        "připojení odpojení zařízení automatické přepínání mikrofon poslech",
+        "Automaticky přepínat na sluchátka",
     ),
     (
         Tab::Voice,
@@ -197,6 +204,13 @@ const LINKS: &[(Tab, usize, &str, &str, &str)] = &[
         "",
     ),
     (
+        Tab::General,
+        0,
+        "Automatický stav",
+        "přítomnost online pryč nečinnost windows afk dostupnost",
+        "Automatický stav",
+    ),
+    (
         Tab::Network,
         0,
         "Síť a připojení",
@@ -263,7 +277,7 @@ const LINKS: &[(Tab, usize, &str, &str, &str)] = &[
         Tab::Look,
         1,
         "Navigace a seznam členů",
-        "okno navrchu titulková lišta panely",
+        "okno navrchu titulková lišta panely statistiky přenosu sdílení fps",
         "",
     ),
     (

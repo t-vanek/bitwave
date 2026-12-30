@@ -1,6 +1,8 @@
 //! Local room preferences, quick switching, and portable encrypted snapshots.
 use super::*;
+mod exit;
 mod menu;
+pub(super) use exit::{Exit, exit_rows};
 pub(super) use menu::favorite_label;
 mod sidebar;
 use crate::net::{
@@ -24,6 +26,7 @@ pub(super) struct Panel {
     auto: bool,
     icon: String,
     pub(super) next: Option<Saved>,
+    pub(super) exit: Option<Exit>,
     transfer: Option<Transfer>,
     filter: RoomFilter,
     folders: Option<FolderEditor>,
@@ -32,7 +35,11 @@ pub(super) struct Panel {
 
 impl Panel {
     pub(super) fn blocks_chat(&self) -> bool {
-        self.adding || self.next.is_some() || self.folders.is_some() || self.transfer.is_some()
+        self.adding
+            || self.next.is_some()
+            || self.exit.is_some()
+            || self.folders.is_some()
+            || self.transfer.is_some()
     }
 }
 
@@ -740,6 +747,7 @@ impl BitWave {
             let mut open = None;
             let mut settings = None;
             let mut transfer = None;
+            let mut exit = None;
             let mut pin = None;
             let mut assign = None;
             let mut edit = None;
@@ -969,13 +977,12 @@ impl BitWave {
                                 ui,
                                 row,
                                 Some((e, saved)),
-                                menu::Location::Home {
-                                    more: &menu,
-                                    online,
-                                },
+                                parked.as_ref(),
+                                menu::Location::Home { more: &menu },
                             ) {
                                 match choice {
                                     menu::Choice::Settings => settings = Some(e.clone()),
+                                    menu::Choice::Exit(action) => exit = Some(action),
                                     menu::Choice::Favorite => pin = Some(e.clone()),
                                     menu::Choice::Move(name) => {
                                         assign = Some((e.code.clone(), name))
@@ -996,6 +1003,9 @@ impl BitWave {
                 && let Err(e) = saved.assign_folder(&code, folder.as_deref())
             {
                 self.error = e.to_string();
+            }
+            if let Some(exit) = exit {
+                self.find.rooms.exit = Some(exit);
             }
             if let Some(e) = settings {
                 self.edit_saved(&e);
@@ -1080,6 +1090,10 @@ impl BitWave {
         }
     }
     pub(super) fn room_dialogs(&mut self, ctx: &Context) {
+        if let Some(exit) = self.find.rooms.exit.take() {
+            self.room_exit_dialog(ctx, exit);
+            return;
+        }
         self.add_room_dialog(ctx);
         self.custom_dialog(ctx);
         if let Some(mut editor) = self.find.rooms.folders.take() {

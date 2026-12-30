@@ -531,9 +531,9 @@ mod tests {
             c.rate.floor = 16_000;
             c.link.paced_ticks = ticks;
             let mut actual = base;
-            for step in 0..=8 {
-                c.network_tick = if fresh { (step + 1) / 2 } else { step.min(1) };
-                if step % 2 == 0 {
+            for step in 0_u64..=8 {
+                c.network_tick = if fresh { step.div_ceil(2) } else { step.min(1) };
+                if step.is_multiple_of(2) {
                     c.frames += 1;
                 }
                 actual = a.update(

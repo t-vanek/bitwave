@@ -45,6 +45,11 @@ impl Survey {
 
 #[derive(Default)]
 pub(super) struct VideoControl {
+    pub(super) reported_recording: Option<(u64, RecordingAction)>,
+    pub(super) recording_deadline: Option<Instant>,
+    #[cfg(test)]
+    pub(super) held_recording_info: Option<Option<RecordingInfo>>,
+    pub(super) received_fps: Option<u32>,
     survey: Option<Survey>,
     last_request: Option<Instant>,
     last_force: Option<Instant>,
@@ -132,6 +137,7 @@ impl Mesh {
             return;
         }
         self.video_control.last_probe = Some(Instant::now());
+        self.video_control.received_fps = Some(offer.fps);
         let reply = self.peers[&who].link.ctrl.clone();
         tokio::task::spawn_blocking(move || {
             let epoch = crate::av1::adapter_epoch();
@@ -199,13 +205,20 @@ impl Mesh {
         let Some(owner) = self.room.sharing else {
             return;
         };
+        if periodic {
+            self.poll_recording(owner);
+            if self.room.sharing != Some(owner) {
+                return;
+            }
+        }
         let stream = self.distribution.stream;
         if owner == self.me {
             self.pace_video(periodic);
         }
         let shared = &self.ui.metrics.video;
         if owner != self.me {
-            let wants = shared.take_repair() == Some(owner);
+            let wants = shared.take_repair() == Some(owner)
+                || self.room.recording.as_ref().is_some_and(|grant| grant.0.take_key());
             let stalled = self.distribution.stalled();
             if (wants || stalled)
                 && due(self.video_control.last_request, 250)

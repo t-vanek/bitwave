@@ -71,6 +71,9 @@ impl Mesh {
             return;
         }
         match self.archive.retry_post(r) {
+            Ok((_,image)) if self.custom.view.hidden(self.archive.public(),r.id)
+                || self.custom.view.blocked(self.archive.public(),md::CHAT | if image{md::FILES}else{0}) =>
+                    self.chat_error("Přenos zprávy je v místnosti omezený."),
             Ok((raw, image)) => self.dispatch_document(r, &raw, image),
             Err(_) => self.chat_error("Tuto verzi zprávy už nelze znovu odeslat."),
         }

@@ -102,7 +102,7 @@ pub fn sharing() -> Markup {
         section.content.sharing #soubory aria-labelledby="prenos" {
             div {
                 p.eyebrow { (icon("clock")) "Sdílení s nastavitelnou platností" }
-                h2 #prenos { "Až " span { "100 GiB" } " v jednom souboru." }
+                h2 #prenos { "Sdílej " span { "velké soubory" } " vcelku." }
                 p { "Přetáhni do chatu celý záznam ze hry a nastav, jak dlouho půjde stáhnout. V každé místnosti můžeš stahovat až tři soubory najednou a po výpadku pokračovat." }
                 p { "Chceš přenos zastavit dřív? Potvrď " b { "Ukončit sdílení" } ". Jakmile ostatní dostanou zprávu o ukončení, přenos se zastaví. Stažené kopie jim zůstanou." }
             }

@@ -138,6 +138,7 @@ pub enum Icon {
     Close,
     Shield,
     Speaker,
+    Headphones,
     Silent,
     Keyboard,
     Bell,
@@ -337,6 +338,20 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
                 (0., -8.),
             ]);
             path(&[(-3., 0.), (-1., 2.), (3., -2.)]);
+        }
+        Icon::Headphones => {
+            p.add(Shape::line(
+                (0..=18)
+                    .map(|i| {
+                        let a = i as f32 * std::f32::consts::PI / 18.;
+                        at + vec2(a.cos() * 8.5, -a.sin() * 8.5)
+                    })
+                    .collect(),
+                stroke,
+            ));
+            for offset in [-6.6, 6.6] {
+                outline(offset - 2., 0., 4., 8., 1);
+            }
         }
         Icon::Speaker | Icon::Silent => {
             path(&[
@@ -644,6 +659,14 @@ pub fn icon_button(
     let response = button_response(ui, r, "", Some(glyph), bg, fg);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
     response.on_hover_text(hint).clicked()
+}
+
+pub fn labeled_button_response(
+    ui: &mut Ui, r: Rect, label: &str, glyph: Option<Icon>, bg: Color32, fg: Color32, name: &str,
+) -> Response {
+    let hit = button_response(ui, r, label, glyph, bg, fg);
+    hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name));
+    hit
 }
 
 pub fn button_response(

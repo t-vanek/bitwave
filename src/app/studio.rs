@@ -1,6 +1,6 @@
 //! Drafts belong to the editor. Only the mesh may replace the displayed board.
 use super::*;
-use crate::net::custom::Style;
+use crate::net::custom::{Style,moderation as md};
 use crate::{
     audio::Soundscape,
     net::{archive::Hash, custom::*},
@@ -82,6 +82,7 @@ pub(super) struct Studio {
 }
 fn empty(k: Slot) -> Value {
     match k {
+        Slot::Capacity => Value::Capacity(Default::default()),
         Slot::Policy => Value::Policy(Default::default()),
         Slot::Style => Value::Style(Default::default()),
         Slot::Welcome => Value::Welcome(Default::default()),
@@ -99,10 +100,11 @@ fn validation_hint(value: &Value) -> &'static str {
             "Název v záhlaví může mít až 24 znaků. Odstraň mezery na okrajích a řídicí znaky."
         }
         Value::Style(_) => "Zkontroluj ikonu, banner a nastavení motivu místnosti.",
-        Value::Policy(p) if p.members.len() > 128 => {
+        Value::Capacity(_) => "Zvol platný počet členů.",
+        Value::Policy(p) | Value::Managed(p,_) if p.members.len() > 128 => {
             "Vlastní roli můžeš přiřadit nejvýše 128 členům. U ostatních zvol výchozí roli."
         }
-        Value::Policy(_) => {
+        Value::Policy(_) | Value::Managed(_,_) => {
             "Každá role potřebuje jedinečný název o 1 až 24 znacích bez mezer na okrajích. Názvy Zakladatel a Vlastník jsou vyhrazené."
         }
         Value::Welcome(_) => "Odstraň řídicí znaky z uvítací karty a zkontroluj pozadí pozvánky.",
@@ -171,7 +173,17 @@ impl BitWave {
             editor.studio.done = true;
             editor.error = None;
         }
+        if board.active(crate::net::archive::now()).any(|o|
+            matches!(o.action,md::Action::Hide(id) if !self.media.board.hidden(o.target,id))){
+            // Old asynchronous searches and file scans must not repopulate hidden rows.
+            self.media.search=Default::default();
+            self.media.pause_visuals();
+        }
         self.media.board = board;
+        self.filter_hidden();
+        if self.call.is_some() && self.my_room_key().is_some_and(|k|self.media.board.blocked(k,md::MUTE|md::DROP_CALL)){
+            self.sync_call();
+        }
     }
     pub(super) fn board_failed(&mut self, err: &str) {
         let editor = &mut self.preferences.editor;
@@ -372,6 +384,7 @@ impl BitWave {
                 Some(Value::Policy(p)) => p.clone(),
                 _ => Policy::default(),
             };
+            super::moderation::impact(ui,b);
             let mut changes = Vec::new();
             for (i, role) in policy.roles.iter().enumerate() {
                 let old = original.roles.get(i).map_or(0, |r| r.rights);
@@ -379,8 +392,8 @@ impl BitWave {
                     (DESIGN, "vzhled"),
                     (WELCOME, "uvítání"),
                     (PACK, "emoji a zvuky"),
-                    (SHARE, "sdílení"),
-                ] {
+                    (SHARE, "sdílení"), (md::NO_CHAT,"zakázat chat"),(md::NO_MIC,"zakázat mikrofon"),
+                ].into_iter().chain(md::FLAGS.iter().copied()) {
                     if (old ^ role.rights) & flag != 0 {
                         changes.push(format!(
                             "{} {} {label}",
@@ -427,7 +440,7 @@ impl BitWave {
                                 &mut s.loader,
                                 &mut s.selected,
                                 &self.room,
-                                b.owner(),
+                                &b,
                                 &self.media.art,
                             );
 
@@ -493,7 +506,7 @@ fn edit_card(
     loader: &mut art::Loader,
     selected: &mut usize,
     room: &Room,
-    owner: Option<Hash>,
+    board: &Board,
     cache: &Cache,
 ) {
     match v {
@@ -517,7 +530,20 @@ fn edit_card(
                 "Obrázek překrývá jemný tmavý filtr pro čitelnost textu.",
             );
         }
-        Value::Policy(p) => roles(ui, p, selected, room, owner),
+        Value::Capacity(n) => {
+            heading(ui, "Kapacita místnosti");
+            settings_ui::slider_row(
+                ui,
+                "Max. členů",
+                Slider::new(&mut n.0, 2..=crate::room::CAPACITY),
+            );
+            ui.label(format!("Připojeno včetně tebe: {}", room.members.len()));
+            hint(
+                ui,
+                "Snížení kapacity nikoho neodpojí. Další člen se může připojit, až se uvolní místo.",
+            );
+        }
+        Value::Policy(p) | Value::Managed(p,_) => roles(ui, p, selected, room, board),
         Value::Profile(profile) => {
             heading(ui, "Profil v této místnosti");
             input(ui, "O mně", &mut profile.about, 240, 4);
@@ -640,7 +666,8 @@ fn style_editor(ui: &mut Ui, s: &mut Style, l: &mut art::Loader) {
     );
 }
 
-fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, owner: Option<Hash>) {
+fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, board: &Board) {
+    let owner = board.owner();
     ui.spacing_mut().item_spacing.y = 5.;
     heading(ui, "Role a oprávnění");
     hint(
@@ -674,6 +701,8 @@ fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, owner: Option<
         (WELCOME, "Spravovat uvítání a pravidla"),
         (PACK, "Spravovat samolepky a zvuky"),
         (SHARE, "Sdílet obrazovku"),
+        (md::NO_CHAT,"Zakázat členům role psaní"),
+        (md::NO_MIC,"Zakázat členům role mikrofon"),
     ];
     for (flag, name) in rights {
         let mut yes = r.rights & flag != 0;
@@ -685,7 +714,21 @@ fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, owner: Option<
             }
         }
     }
-    settings_ui::choose(ui, &mut p.default, *i as u8, "Výchozí pro nové členy");
+    if *i as u8 != p.default {
+        ui.collapsing("Moderování a důvěra",|ui|{
+            hint(ui,"Člen může zasáhnout jen proti nižší roli. Pořadí rolí určuje jejich sílu.");
+            for &(flag,label) in md::FLAGS{
+                if (flag == md::RECOMMEND && !board.guarded) || (flag == md::PERMANENT && board.guarded) { continue; }
+                let mut yes=r.rights&flag!=0;
+                if switch(ui,&mut yes,label).changed(){r.rights^=flag;}
+            }
+        });
+    }
+    if r.rights&md::PRIVILEGES==0 {
+        settings_ui::choose(ui, &mut p.default, *i as u8, "Výchozí pro nové členy");
+    }else{
+        hint(ui,"Role s moderátorskými právy nemůže být výchozí.");
+    }
     if p.roles[p.default as usize].rights & (DESIGN | WELCOME | PACK) != 0 {
         ui.colored_label(ROSE, "Výchozí role dává správu i novým členům.");
     }
@@ -1019,7 +1062,11 @@ fn preview(
             personal::Look::default().preview_messages(ui, r);
         }
         Value::Profile(p) => profile(ui, cache, p, name, moving),
-        Value::Policy(p) => {
+        Value::Capacity(n) => {
+            heading(ui, "Kapacita místnosti");
+            ui.label(format!("Maximální počet členů: {}", n.0));
+        }
+        Value::Policy(p) | Value::Managed(p,_) => {
             ui.colored_label(swatch().accent, "Vlastník · všechna oprávnění");
             for (i, r) in p.roles.iter().enumerate() {
                 let (area, _) =

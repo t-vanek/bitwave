@@ -140,7 +140,7 @@ impl Mesh {
         peer.chat.enabled = true;
         peer.chat.paged = true;
         peer.chat.sync.ranges = true;
-        let ids = self.archive.ids();
+        let ids = self.archive.select_visible(archive::Direction::Latest,&self.custom.view).ids();
         if self.ui.persistent && !self.net.ticket.live_only() && !ids.is_empty() {
             peer.chat.catchup = Some(paging::Catchup::new(self.archive.begin_catchup()));
         }
@@ -454,7 +454,7 @@ impl Mesh {
         if self.net.ticket.live_only() {
             return;
         }
-        let ids = self.archive.ids();
+        let ids = self.archive.select_visible(archive::Direction::Latest,&self.custom.view).ids();
         let now = Instant::now();
         for p in self
             .peers
@@ -470,6 +470,7 @@ impl Mesh {
         }
     }
     pub(super) fn show_post(&self, mut post: Post) {
+        if self.custom.view.hidden(post.key,post.details.id){return;}
         if !post.historical {
             post.details.sender = if post.mine {
                 Some(self.me)
@@ -507,6 +508,8 @@ impl Mesh {
             !self.archive.repairing(),
             "Dokonči obnovu historie před odesláním zprávy."
         );
+        ensure!(!self.custom.view.blocked(self.archive.public(),md::CHAT),"Psaní je v místnosti omezené.");
+        ensure!(!(file||!image.is_empty()) || !self.custom.view.blocked(self.archive.public(),md::FILES),"Přílohy jsou v místnosti omezené.");
         let raw = if file {
             self.archive.create_post(name, text, image, reply, true)?
         } else {
@@ -552,6 +555,9 @@ impl Mesh {
     }
     pub(super) fn change(&mut self, change: archive::Change) -> Result<()> {
         use archive::Change::*;
+        let me=self.archive.public();
+        ensure!(!matches!(change,React(..))||!self.custom.view.blocked(me,md::REACT),"Reakce jsou v místnosti omezené.");
+        ensure!(!matches!(change,Edit(..))||!self.custom.view.blocked(me,md::CHAT),"Psaní je v místnosti omezené.");
         let (post, wire) = match change {
             Reply(id, text, image) => {
                 self.post(
@@ -642,6 +648,7 @@ impl Mesh {
         Ok(())
     }
     pub(super) fn direct_reaction(&mut self, who: Id, bytes: Vec<u8>) {
+        if self.custom.view.blocked(self.peers[&who].chat.key,md::REACT){return;}
         let chat = &mut self.peers.get_mut(&who).unwrap().chat;
         if chat.allow(false)
             && let Ok(Some(post)) = self.archive.apply_reaction(&bytes, chat.key, false)
@@ -655,7 +662,7 @@ impl Mesh {
             return;
         }
         let origin = Origin::Direct(peer.chat.key, &self.room.members[&who].name, false);
-        if let Ok(Some(post)) = self.archive.insert(Arc::new(raw), origin) {
+        if let Ok(Some(post)) = self.archive.insert_checked(Arc::new(raw), origin,Some(&self.custom.view)) {
             self.show_post(post);
         }
     }
@@ -742,7 +749,7 @@ impl Mesh {
             return;
         }
         chat.requests += ids.len();
-        let Ok(response) = self.archive.response(ids) else {
+        let Ok(response) = self.archive.room_response(ids,&self.custom.view) else {
             return;
         };
         if chat.sent + response.size > 8 * archive::BUDGET {
@@ -861,7 +868,7 @@ impl Mesh {
                         chat.received += raw.len();
                         Origin::History
                     };
-                    if let Ok(Some(post)) = self.archive.insert(raw, origin) {
+                    if let Ok(Some(post)) = self.archive.insert_checked(raw, origin,Some(&self.custom.view)) {
                         posts.push(post);
                     }
                 } else if name.is_some() {

@@ -308,8 +308,12 @@ fn create_join_chat_and_leave_by_clicking() {
     click(&a, &mut host, 672., 311.);
     paint(&a, &mut host, vec![E::Text("Herní večery".into())]);
     assert_eq!(host.find.title, "Herní večery");
+    click_label(&a, &mut host, "128");
+    paint(&a, &mut host, vec![E::Text("21".into())]);
+    assert_eq!(host.find.home.capacity.0, 21);
     click(&a, &mut host, 740., 572.);
     until(&a, &mut host, |h| h.in_room() && !h.ticket.is_empty());
+    assert_eq!(host.room.capacity.0, 21);
     assert_eq!(host.room.hybrid_links(host.me.unwrap()), (0, 0));
     assert_eq!(host.find.title, "Herní večery");
     let out = render(&a, &mut host, vec![]);
@@ -338,7 +342,7 @@ fn create_join_chat_and_leave_by_clicking() {
     paint(&b, &mut guest, vec![E::Paste(copied.to_string())]);
     assert_eq!(guest.invite, *copied);
     click(&b, &mut guest, 740., 470.);
-    until(&b, &mut guest, |g| g.room.members.len() == 2);
+    until(&b, &mut guest, |g| g.room.members.len() == 2 && g.room.capacity.0 == 21);
     assert_eq!(guest.room.hybrid_links(guest.me.unwrap()), (1, 1));
     click(&b, &mut guest, 450., 580.);
     paint(&b, &mut guest, vec![E::Text("Zkouška spojení".into())]);
@@ -461,42 +465,66 @@ fn create_join_chat_and_leave_by_clicking() {
     click_label(&a, &mut host, "Otevřít");
     until(&a, &mut host, |h| h.room.members.len() == 2);
     assert_eq!(host.ticket, guest.ticket);
-    room_action(&a, &mut host, "Opustit místnost");
+    room_action(&a, &mut host, "Smazat z tohoto zařízení…");
     paint(&a, &mut host, vec![]);
-    click_label(&a, &mut host, "Najít místnost");
-    let forget = |app: &mut BitWave| {
-        let out = render(&a, app, vec![]);
-        let row = out
-            .shapes
-            .into_iter()
-            .find_map(|s| {
-                if let Shape::Text(t) = s.shape
-                    && t.galley.text() == "Otevřít"
-                {
-                    return Some(t.pos.y + t.galley.size().y / 2.);
-                }
-                None
-            })
-            .expect("saved room");
-        click(&a, app, 966., row);
-        for _ in 0..3 {
-            paint(&a, app, vec![]);
-        }
-    };
-    forget(&mut host);
-    assert_eq!(host.find.saved().entries.len(), 1);
+    assert!(host.in_room() && host.room_dialog_open());
     click_label(&a, &mut host, "Zrušit");
-    assert!(!has_label(
-        &render(&a, &mut host, vec![]),
-        "Zapomenout místnost?"
-    ));
+    assert!(host.in_room() && !host.room_dialog_open());
     assert_eq!(host.find.saved().entries.len(), 1);
-    forget(&mut host);
+    room_action(&a, &mut host, "Smazat z tohoto zařízení…");
+    paint(&a, &mut host, vec![]);
     click_label(&a, &mut host, "Smazat místní kopii");
+    assert!(host.session.is_none());
     assert!(host.find.saved().entries.is_empty());
+    assert!(guest.in_room() && !guest.find.saved().entries.is_empty());
     room_action(&b, &mut guest, "Opustit místnost");
     assert!(guest.session.is_none());
 }
+#[test]
+fn room_exit_preserves_the_active_tab_when_closing_parked_rooms() {
+    let ctx = Context::default();
+    let mut app = BitWave::default();
+    app.find.history = Some(Default::default());
+    for title in ["První", "Druhá", "Aktivní"] {
+        app.add_room();
+        app.name = "Michal".into();
+        app.find.title = title.into();
+        app.session = Some(Session::start(app.name.clone(), None));
+        until(&ctx, &mut app, |a| a.in_room() && !a.ticket.is_empty());
+    }
+    let current = app.tab_id;
+    let parked: Vec<_> = app.hub.parked().map(|r| (r.id, r.tag.unwrap())).collect();
+    let (first, keep) = parked[0];
+    let (second, remove) = parked[1];
+    app.draft = "Rozepsaná zpráva".into();
+    app.requesting = true;
+    app.find.rooms.exit = Some(rooms::Exit::Leave {
+        tab: first,
+        confirm: false,
+    });
+    paint(&ctx, &mut app, vec![]);
+    assert!(app.hub.by_tag(keep).is_none());
+    assert!(app.find.saved().entries.iter().any(|e| e.tag() == Some(keep)));
+    app.find.rooms.exit = Some(rooms::Exit::Forget(remove, Some(second)));
+    paint(&ctx, &mut app, vec![]);
+    paint(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Smazat místní kopii");
+    assert!(!app.hub.connected());
+    assert_eq!(app.find.saved().entries.len(), 2);
+    assert!(app.find.saved().entries.iter().all(|e| e.tag() != Some(remove)));
+    assert!(app.in_room() && app.requesting);
+    assert_eq!(app.tab_id, current);
+    assert_eq!(app.draft, "Rozepsaná zpráva");
+    room_action(&ctx, &mut app, "Opustit místnost");
+    paint(&ctx, &mut app, vec![]);
+    assert!(app.room_dialog_open());
+    app.requesting = false;
+    paint(&ctx, &mut app, vec![]);
+    assert!(app.room_dialog_open() && app.in_room());
+    click_label(&ctx, &mut app, "Zrušit");
+    assert!(app.in_room() && !app.room_dialog_open());
+}
+
 #[test]
 fn roster_tracks_members_and_keeps_composer_focus() {
     let ctx = Context::default();
@@ -513,7 +541,7 @@ fn roster_tracks_members_and_keeps_composer_focus() {
     click_control(&ctx, &mut app, header().toggle);
     assert!(app.hub.members_shown && !app.hub.members_hidden);
     let out = render(&ctx, &mut app, vec![]);
-    for label in ["Členové", "2 / 10", "Eva  ·  Ty", "Ilona", "Ztlumeno"] {
+    for label in ["Členové", "2 / 128", "Eva  ·  Ty", "Ilona", "Ztlumeno"] {
         assert!(has_label(&out, label), "Missing {label}");
     }
     click(&ctx, &mut app, 350., 580.);
@@ -533,7 +561,7 @@ fn roster_tracks_members_and_keeps_composer_focus() {
     app.room.leave(2);
     click_control(&ctx, &mut app, header().toggle);
     let out = render(&ctx, &mut app, vec![]);
-    assert!(has_label(&out, "1 / 10") && !has_label(&out, "Ilona"));
+    assert!(has_label(&out, "1 / 128") && !has_label(&out, "Ilona"));
     click(&ctx, &mut app, 1012., 36.);
     assert!(app.hub.members_hidden);
     assert_eq!(app.draft, "Rozepsáno!");
@@ -558,6 +586,8 @@ fn roster_contact_click_requires_a_verified_profile() {
     assert!(!app.social.open);
     app.room.members.get_mut(&2).unwrap().profile = Some([2; 32]);
     click_label(&ctx, &mut app, "Ilona");
+    assert!(!app.social.open);
+    click_label(&ctx, &mut app, "Zobrazit profil");
     assert!(app.social.open);
     assert_eq!(app.draft, "Rozepsaná zpráva");
 }
@@ -688,7 +718,7 @@ fn full_roster_fits_beside_shared_video_with_audio() {
             .unwrap_or_else(|| area.with_min_x(area.right() - 264.));
         let header = room_layout::Header::new(layout.main, true);
         assert!(fits("999+", header.unread), "{width} · unread badge");
-        for label in ["Členové", "10 / 10", "Sdílí obrazovku", "Člen číslo 10"] {
+        for label in ["Členové", "10 / 128", "Sdílí obrazovku", "Člen číslo 10"] {
             assert!(fits(label, panel), "{width} · {label}");
         }
         for label in ["Celá obrazovka", "Zapnout zvuk"] {
@@ -833,7 +863,9 @@ fn room_settings_small_window_keeps_navigation_and_role_rights_visible() {
         "Seznam a připojení",
         "Zvukové pozadí",
         "Vzhled místnosti",
+        "Kapacita místnosti",
         "Role a práva",
+        "Moderování",
         "Přístup",
         "Bez zvláštních práv",
         "Zveřejnit",
@@ -880,6 +912,7 @@ fn studio_preview_and_publish_controls_are_visible() {
     let me = a.my_room_key().unwrap();
     for k in [
         Slot::Style,
+        Slot::Capacity,
         Slot::Policy,
         Slot::Welcome,
         Slot::Profile(me),
@@ -953,6 +986,14 @@ fn studio_draft_waits_for_publish_and_signed_confirmation() {
     click_label(&ctx, &mut a, "Zveřejnit");
     until(&ctx, &mut a, |a| a.preferences.editor.studio.done);
     assert_eq!(a.media.board.style().unwrap().title, "Klub");
+
+    click_label(&ctx, &mut a, "Kapacita místnosti");
+    paint(&ctx, &mut a, vec![]);
+    click_label(&ctx, &mut a, "128");
+    paint(&ctx, &mut a, vec![E::Text("23".into())]);
+    assert_eq!(a.room.capacity.0, 128);
+    click_label(&ctx, &mut a, "Zveřejnit");
+    until(&ctx, &mut a, |a| a.room.capacity.0 == 23 && a.preferences.editor.studio.done);
 }
 
 #[test]
@@ -1008,6 +1049,27 @@ fn studio_legacy_migration_keeps_original_connected() {
 }
 
 #[test]
+fn compact_profile_opens_above_the_footer_and_can_edit_the_room_profile() {
+    let ctx = Context::default();
+    let mut app = BitWave {
+        me: Some(1),
+        name: "Eva".into(),
+        ..Default::default()
+    };
+    app.room.join(1, app.name.clone()).unwrap();
+    app.hub.members_hidden = true;
+    paint(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Online");
+    paint(&ctx, &mut app, vec![]);
+    click_label(&ctx, &mut app, "Upravit profil");
+    assert_eq!(app.preferences.tab, Some(Tab::Room));
+    assert!(matches!(
+        app.preferences.editor.section,
+        personal::Section::Badge
+    ));
+}
+
+#[test]
 fn fluent_voice_panel_and_compact_bar_alternate_without_losing_the_draft() {
     let ctx = Context::default();
     let mut a = BitWave {
@@ -1030,13 +1092,19 @@ fn fluent_voice_panel_and_compact_bar_alternate_without_losing_the_draft() {
     assert!(a.room_layout(rect(0., 0., 999., 680.)).members.is_none());
     let out = render(&ctx, &mut a, vec![]);
     assert!(has_label(&out, "Hlasový chat"));
-    assert!(!has_label(&out, "Můj profil"));
+    let profile_x = |out: &FullOutput| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "Online" => Some(t.pos.x),
+            _ => None,
+        }).expect("visible profile status")
+    };
+    let docked_x = profile_x(&out);
     let members = a.room_layout(screen).members.unwrap();
     click(&ctx, &mut a, members.right() - 22., members.top() + 28.);
     assert!(a.hub.members_hidden);
     let out = render(&ctx, &mut a, vec![]);
     assert!(!has_label(&out, "Hlasový chat"));
-    assert!(has_label(&out, "Můj profil"));
+    assert!(profile_x(&out) < docked_x);
     let toggle = room_layout::Header::fluent(a.room_layout(screen).main, false, false).toggle;
     click_control(&ctx, &mut a, toggle);
     assert!(a.hub.members_shown && !a.hub.members_hidden);
@@ -1769,10 +1837,12 @@ fn home_saved_room_context_and_more_share_actions_without_joining() {
             "Přidat k oblíbeným",
             "Spravovat složky…",
             "Zálohovat místnost",
+            "Smazat z tohoto zařízení…",
         ] {
             assert!(has_label(&out, label), "missing {label}");
         }
         assert!(app.session.is_none() && app.preferences.tab.is_none());
+        assert!(!has_label(&out, "Opustit místnost"));
     };
     paint(&ctx, &mut app, vec![E::PointerMoved(point)]);
     for pressed in [true, false] {
@@ -1809,6 +1879,17 @@ fn home_saved_room_context_and_more_share_actions_without_joining() {
     assert_eq!(app.preferences.tab, Some(Tab::Room));
     assert_eq!(app.preferences.editor.detached.as_ref().unwrap().1, "Klub");
     assert!(app.session.is_none() && !app.find.saved().entries[0].pinned);
+    app.close_tabs();
+    paint(&ctx, &mut app, vec![]);
+    click(&ctx, &mut app, split - 14. - 7. - 17., point.y);
+    check_menu(&mut app);
+    click_label(&ctx, &mut app, "Smazat z tohoto zařízení…");
+    paint(&ctx, &mut app, vec![]);
+    let dialog = render(&ctx, &mut app, vec![]);
+    assert!(has_label(&dialog, "Smazat „Klub“ z tohoto zařízení?"));
+    assert!(!has_label(&dialog, "Místnost se odpojí."));
+    click_label(&ctx, &mut app, "Smazat místní kopii");
+    assert!(app.session.is_none() && app.find.saved().entries.is_empty());
     activate(Appearance {
         scheme: Scheme::Emerald,
         ..Default::default()
@@ -1999,7 +2080,7 @@ fn password_room_create_and_unlock_using_dialog() {
     paint(&a, &mut host, vec![]);
     click_label(&a, &mut host, "Vytvořit místnost");
     paint(&a, &mut host, vec![]);
-    click(&a, &mut host, 921., 432.);
+    click_label(&a, &mut host, "Vyžadovat heslo");
     assert!(host.access.enabled);
     click(&a, &mut host, 850., 362.);
     assert!(host.find.public && !host.access.enabled);

@@ -4,6 +4,39 @@ use ring::hmac;
 use std::net::Ipv4Addr;
 use tokio::{net::UdpSocket, time::sleep};
 
+// Discovery probes the first ranks. Each reply contains the whole roster.
+pub(super) const DISCOVERY_SLOTS: usize = 10;
+// Keep the address vector first for older clients. The capacity here is
+// advisory for browsing. Admission uses only the signed room settings.
+#[derive(Clone, Serialize)]
+pub(super) struct Roster {
+    pub addresses: Vec<EndpointAddr>,
+    pub capacity: RoomCapacity,
+}
+
+impl Roster {
+    pub fn rank(&self) -> usize {
+        self.addresses
+            .iter()
+            .filter(|a| a.id < self.addresses[0].id)
+            .count()
+    }
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let (addresses, tail) = postcard::take_from_bytes::<Vec<EndpointAddr>>(bytes)?;
+        ensure!((1..=CAPACITY).contains(&addresses.len()));
+        let capacity = if tail.is_empty() {
+            RoomCapacity(10) // Legacy responder.
+        } else {
+            let (n, rest) = postcard::take_from_bytes::<RoomCapacity>(tail)?;
+            ensure!(rest.is_empty() && n.valid());
+            n
+        };
+        Ok(Self {
+            addresses,
+            capacity,
+        })
+    }
+}
 const LOOKUP: &[u8] = b"ozvena/discovery/4";
 
 pub(super) fn tag(key: &Key, data: &[u8]) -> [u8; 32] {
@@ -39,7 +72,7 @@ async fn answer_local(
     id: EndpointId,
     port: u16,
     key: Key,
-    roster: watch::Receiver<Vec<EndpointAddr>>,
+    roster: watch::Receiver<Roster>,
 ) -> std::io::Result<()> {
     let mut network = autonet::Monitor::start();
     // Two members can briefly own the same rank while the old roster's
@@ -73,7 +106,7 @@ async fn answer_on_interface(
     id: EndpointId,
     port: u16,
     key: Key,
-    roster: &watch::Receiver<Vec<EndpointAddr>>,
+    roster: &watch::Receiver<Roster>,
 ) -> std::io::Result<()> {
     let s = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, local_port(id))).await?;
     let _ = s.join_multicast_v4(GROUP, Ipv4Addr::UNSPECIFIED);
@@ -86,6 +119,7 @@ async fn answer_on_interface(
             if len == 64
                 && roster
                     .borrow()
+                    .addresses
                     .iter()
                     .any(|a| tag(&key, a.id.as_bytes()) == buf[32..64])
             {
@@ -122,30 +156,29 @@ async fn local_hint(
 
 // A lookup returns contact addresses only. No chat, control votes or
 // media cross this endpoint. Losing it cannot interrupt existing links.
-async fn respond(
-    incoming: iroh::endpoint::Incoming,
-    key: Key,
-    addresses: Vec<EndpointAddr>,
-) -> Result<()> {
-    answer(incoming.await?, key, addresses).await
+async fn respond(incoming: iroh::endpoint::Incoming, key: Key, roster: Roster) -> Result<()> {
+    answer(incoming.await?, key, roster).await
 }
 
-pub(super) async fn answer(conn: Connection, key: Key, addresses: Vec<EndpointAddr>) -> Result<()> {
+pub(super) async fn answer(conn: Connection, key: Key, roster: Roster) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await?;
     let proof: [u8; 32] = read(&mut recv).await?;
     verify(&key, conn.remote_id().as_bytes(), &proof)?;
-    write(&mut send, &addresses).await?;
+    write(&mut send, &roster).await?;
     send.finish()?;
     let _ = send.stopped().await;
     Ok(())
 }
 
-pub(super) async fn advertise(ticket: Arc<Ticket>, mut roster: watch::Receiver<Vec<EndpointAddr>>) {
+pub(super) async fn advertise(ticket: Arc<Ticket>, mut roster: watch::Receiver<Roster>) {
     loop {
-        let rank = {
-            let list = roster.borrow_and_update();
-            list.iter().filter(|a| a.id < list[0].id).count()
-        };
+        let rank = roster.borrow_and_update().rank();
+        if rank >= DISCOVERY_SLOTS {
+            if roster.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
         let mut builder = if ticket.direct() {
             security::endpoint(presets::Minimal)
         } else {
@@ -171,7 +204,7 @@ pub(super) async fn advertise(ticket: Arc<Ticket>, mut roster: watch::Receiver<V
                 update=roster.changed()=>{
                     if update.is_err(){if let Some(t)=local {t.abort();} ep.close().await;return;}
                     let list=roster.borrow();
-                    if list.iter().filter(|a|a.id<list[0].id).count()!=rank {break;}
+                    if list.rank()!=rank {break;}
                 }
                 Some(incoming)=ep.accept()=>{
                     let reply=respond(incoming,ticket.0,roster.borrow().clone());
@@ -193,16 +226,16 @@ pub(super) async fn query(
     ticket: Arc<Ticket>,
     index: usize,
     retry: bool,
-) -> Result<Vec<EndpointAddr>> {
-    lookup(ep, ticket, index, retry, false).await
+) -> Result<Roster> {
+    lookup(ep, ticket, index, retry, None).await
 }
 pub(super) async fn lookup(
     ep: Endpoint,
     ticket: Arc<Ticket>,
     index: usize,
     retry: bool,
-    sweep: bool,
-) -> Result<Vec<EndpointAddr>> {
+    exclude: Option<EndpointId>,
+) -> Result<Roster> {
     let id = slot(&ticket.0, index).public();
     let mut addr = EndpointAddr::new(id);
     if let Route::Relay(url) = &ticket.1 {
@@ -211,7 +244,7 @@ pub(super) async fn lookup(
     if !ep.bound_sockets().is_empty()
         && let Ok(Ok(hint)) = timeout(
             Duration::from_millis(100),
-            local_hint(id, sweep.then(|| tag(&ticket.0, ep.id().as_bytes()))),
+            local_hint(id, exclude.map(|known| tag(&ticket.0, known.as_bytes()))),
         )
         .await
     {
@@ -227,34 +260,49 @@ pub(super) async fn exchange(
     addr: EndpointAddr,
     protocol: &[u8],
     key: &Key,
-) -> Result<Vec<EndpointAddr>> {
+) -> Result<Roster> {
     let conn = ep.connect(addr, protocol).await?;
     let (mut send, mut recv) = conn.open_bi().await?;
     write(&mut send, &tag(key, ep.id().as_bytes())).await?;
-    let addresses: Vec<EndpointAddr> = read(&mut recv).await?;
-    ensure!((1..=CAPACITY).contains(&addresses.len()));
-    Ok(addresses)
+    Roster::decode(&read_bytes(&mut recv).await?)
 }
 
-pub(super) async fn discover(ep: &Endpoint, ticket: Arc<Ticket>) -> Result<Vec<EndpointAddr>> {
+pub(super) async fn discover(ep: &Endpoint, ticket: Arc<Ticket>) -> Result<Roster> {
     for seconds in [1, 3, 6, 9] {
         let mut lookups = tokio::task::JoinSet::new();
-        for index in 0..CAPACITY {
+        for index in 0..DISCOVERY_SLOTS {
             lookups.spawn(timeout(
                 Duration::from_secs(seconds),
                 query(ep.clone(), ticket.clone(), index, seconds > 1),
             ));
         }
         while let Some(answer) = lookups.join_next().await {
-            if let Ok(Ok(Ok(addresses))) = answer
-                && !addresses.iter().any(|a| a.id == ep.id())
+            if let Ok(Ok(Ok(roster))) = answer
+                && !roster.addresses.iter().any(|a| a.id == ep.id())
             {
-                return Ok(addresses);
+                return Ok(roster);
             }
         }
         sleep(Duration::from_millis(160)).await;
     }
     bail!("Místnost není dostupná. Ověř pozvánku a připojení.")
+}
+
+#[test]
+fn discovery_capacity_preserves_legacy_prefix_and_rejects_bad_limits() -> Result<()> {
+    let addr = EndpointAddr::new(SecretKey::from_bytes(&[1; 32]).public());
+    let addresses = vec![addr];
+    let legacy = postcard::to_allocvec(&addresses)?;
+    assert_eq!(Roster::decode(&legacy)?.capacity, RoomCapacity(10));
+    for n in [0, 1, 2, 128, 129] {
+        let data = postcard::to_allocvec(&Roster {
+            addresses: addresses.clone(),
+            capacity: RoomCapacity(n),
+        })?;
+        assert_eq!(postcard::from_bytes::<Vec<EndpointAddr>>(&data)?, addresses);
+        assert_eq!(Roster::decode(&data).is_ok(), (2..=128).contains(&n));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -272,7 +320,10 @@ async fn local_advertiser_recovers_when_previous_room_member_releases_slot() -> 
         }
     }
     let (key, id, guard) = slot_owner.context("Cannot reserve a local test slot")?;
-    let (_tx, rx) = watch::channel(Vec::new());
+    let (_tx, rx) = watch::channel(Roster {
+        addresses: Vec::new(),
+        capacity: RoomCapacity::default(),
+    });
     let mut replacement = Box::pin(answer_local(id, 49152, key, rx));
     tokio::select! {
         biased;
@@ -319,7 +370,10 @@ async fn saved_over_relay_only() -> Result<()> {
         .cloned()
         .context("No relay for the test room")?;
     let ticket = Arc::new(Ticket(rand::random(), Route::Relay(relay)));
-    let (_tx, rx) = watch::channel(vec![source.addr()]);
+    let (_tx, rx) = watch::channel(Roster {
+        addresses: vec![source.addr()],
+        capacity: RoomCapacity(20),
+    });
     let task = tokio::spawn(advertise(ticket.clone(), rx));
     let visitor = security::endpoint(presets::N0)
         .clear_ip_transports()
@@ -335,8 +389,8 @@ async fn saved_over_relay_only() -> Result<()> {
         query(visitor.clone(), ticket, 0, true),
     )
     .await??;
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].id, source.id());
+    assert_eq!(found.addresses.len(), 1);
+    assert_eq!(found.addresses[0].id, source.id());
     println!("Remembered room verified via public relay, direct transports disabled");
     task.abort();
     visitor.close().await;

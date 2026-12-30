@@ -191,9 +191,9 @@ impl BitWave {
         let calling = call || direct;
         let reserve = if calling { STEP } else { 0. };
         let (screen, stop) = match space - reserve {
-            w if w >= 244. => (156., 88.),
+            w if w >= 302. => (156., 146.),
             w if w >= 190. => (156., STEP),
-            w if w >= 122. => (STEP, 88.),
+            w if w >= 180. => (STEP, 146.),
             _ => (STEP, STEP),
         };
         if video {
@@ -249,9 +249,9 @@ impl BitWave {
                 (
                     Action::Stop(id),
                     stop,
-                    "Zastavit vlastní sdílení obrazovky",
+                    if sharing { "Ukončit sdílení" } else { "Zrušit žádost" },
                     paint.danger,
-                    if stop == STEP { "" } else { "Zastavit" },
+                    if stop == STEP { "" } else if sharing { "Ukončit sdílení" } else { "Zrušit žádost" },
                 ),
             ] {
                 if tool(

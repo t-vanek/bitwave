@@ -50,7 +50,6 @@ impl<'a> Input<'a> {
             ui.data_mut(|d| {
                 d.insert_temp(key, self.scope);
                 d.remove::<Ignored>(id);
-                d.remove::<RetryOpen>(id);
                 d.remove::<Pending>(id);
                 d.remove::<Target>(id);
             });
@@ -66,6 +65,7 @@ impl<'a> Input<'a> {
 
 #[derive(Default, Clone)]
 pub(in crate::app) struct Commands {
+    options: Options,
     open: bool,
     confirm: bool,
     movement: isize,
@@ -83,11 +83,11 @@ impl Commands {
     }
 }
 pub(in crate::app) fn keys(ui: &Ui, id: Id, opt: Options) -> Commands {
-    let mut keys = Commands::default();
-    let waiting = ui.data(|d| {
-        d.get_temp::<Pending>(id).is_some_and(|p| p.waiting)
-            || d.get_temp::<RetryOpen>(id).is_some()
-    });
+    let mut keys = Commands {
+        options: opt,
+        ..Default::default()
+    };
+    let waiting = ui.data(|d| d.get_temp::<Pending>(id).is_some_and(|p| p.waiting));
     let popup = id.with("word-corrections");
     let opened = Popup::is_id_open(ui.ctx(), popup);
     if !opt.enabled
@@ -140,16 +140,14 @@ pub(in crate::app) fn keys(ui: &Ui, id: Id, opt: Options) -> Commands {
     });
     keys
 }
-// A full worker queue can defer the first report by a frame. Keep only the
-// request for this exact editor state, never the text or a pending edit.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct RetryOpen(Id, Option<usize>);
 #[derive(Clone)]
 struct Pending {
     env: Id,
     stamp: Id,
     length: usize,
-    report: Arc<OnceLock<Report>>,
+    // None means the bounded queue was full. Retry with the same word
+    // boundaries, without retaining the actual draft.
+    report: Option<Arc<OnceLock<Report>>>,
     prediction: Option<Arc<OnceLock<Option<suggest::Offer>>>>,
     last: Option<(usize, Arc<OnceLock<Report>>)>,
     cache: Arc<std::sync::Mutex<Cache>>,
@@ -157,6 +155,11 @@ struct Pending {
     caret: Option<usize>,
     waiting: bool,
     ready_at: f64,
+}
+impl Pending {
+    fn result(&self) -> Option<&Report> {
+        self.report.as_ref()?.get()
+    }
 }
 #[derive(Clone)]
 struct Target {
@@ -170,7 +173,6 @@ struct Target {
 struct Ignored(BTreeSet<String>);
 pub(super) fn clear_private(ctx: &Context) {
     ctx.data_mut(|d| {
-        d.remove_by_type::<RetryOpen>();
         d.remove_by_type::<Pending>();
         d.remove_by_type::<Target>();
         d.remove_by_type::<Ignored>();
@@ -290,9 +292,9 @@ fn menu(
     mark: &Mark,
     target: &mut Target,
     input: &mut Input<'_>,
-    opt: Options,
     keys: &Commands,
 ) {
+    let opt = keys.options;
     let Some(raw) = value.get(mark.bytes.clone()) else {
         return;
     };
@@ -439,11 +441,11 @@ pub(in crate::app) fn process(
     out: &mut TextEditOutput,
     value: &mut String,
     mut input: Input<'_>,
-    opt: Options,
     keys: Commands,
     send: bool,
     interaction: strip::Interaction,
 ) {
+    let opt = keys.options;
     let id = out.response.id;
     let popup = id.with("word-corrections");
     let active = opt.enabled && !value.is_empty() && out.response.enabled();
@@ -476,29 +478,24 @@ pub(in crate::app) fn process(
     let mut target = ui
         .data(|d| d.get_temp::<Target>(id))
         .filter(|t| t.stamp == stamp);
-    let request = RetryOpen(stamp, cursor);
-    let retry = ui.data_mut(|d| {
-        let saved = d.get_temp::<RetryOpen>(id);
-        if saved.is_some() {
-            d.remove::<RetryOpen>(id);
-        }
-        saved == Some(request)
+    let retry = pending.as_ref().filter(|p| {
+        p.report.is_none() && p.stamp == stamp && p.caret == cursor && !out.response.changed()
     });
-    let mut open = (keys.open || retry)
+    let mut open = (keys.open || retry.is_some_and(|p| p.waiting))
         && active
         && !send
         && !keys.literal
         && !keys.cancel
         && out.response.has_focus()
         && ui.input(|i| i.focused);
-    if !active || pending.as_ref().is_none_or(|p| p.stamp != stamp) {
+    if !active || pending.as_ref().is_none_or(|p| p.stamp != stamp || p.report.is_none()) {
+        let mut auto = retry.map(|p| p.auto.clone()).unwrap_or_default();
         ui.data_mut(|d| {
             d.remove::<Pending>(id);
             d.remove::<Target>(id);
         });
         let previous = pending.take().filter(|p| p.env == env);
         if active {
-            let mut auto = Vec::new();
             if !send
                 && !keys.literal
                 && out.response.changed()
@@ -534,8 +531,8 @@ pub(in crate::app) fn process(
                 {
                     return None;
                 }
-                if prev.report.get().is_some() {
-                    Some((prev.length, prev.report.clone()))
+                if let Some(report) = &prev.report && report.get().is_some() {
+                    Some((prev.length, report.clone()))
                 } else {
                     prev.last.clone()
                 }
@@ -553,7 +550,7 @@ pub(in crate::app) fn process(
             let names = input.names.clone();
             let worker = cache.clone();
             let spaces = auto.clone();
-            if let Some(report) = submit(ui.ctx(), move |cancel| {
+            let report = submit(ui.ctx(), move |cancel| {
                 worker.lock().unwrap_or_else(|e| e.into_inner()).review(
                     Draft {
                         text: &text,
@@ -564,23 +561,20 @@ pub(in crate::app) fn process(
                     },
                     cancel,
                 )
-            }) {
-                pending = Some(Pending {
-                    env,
-                    stamp,
-                    length: value.len(),
-                    report,
-                    prediction: strip::take_continuation(ui, id, stamp, value.len()),
-                    ready_at: ui.input(|i| i.time) + f64::from(opt.delay_ms.min(400)) / 1000.,
-                    last,
-                    auto,
-                    cache,
-                    caret: cursor,
-                    waiting: false,
-                });
-            } else if open {
-                ui.data_mut(|d| d.insert_temp(id, request));
-            }
+            });
+            pending = Some(Pending {
+                env,
+                stamp,
+                length: value.len(),
+                report,
+                prediction: strip::take_continuation(ui, id, stamp, value.len()),
+                ready_at: ui.input(|i| i.time) + f64::from(opt.delay_ms.min(400)) / 1000.,
+                last,
+                auto,
+                cache,
+                caret: cursor,
+                waiting: false,
+            });
         }
     }
     if keys.cancel || send || !active {
@@ -592,7 +586,7 @@ pub(in crate::app) fn process(
             p.auto.clear();
             p.waiting = false;
         }
-        if p.report.get().is_none() {
+        if p.result().is_none() {
             p.waiting |= open;
             if let Some((limit, old)) = &p.last
                 && let Some(result) = old.get()
@@ -607,7 +601,7 @@ pub(in crate::app) fn process(
     }
     let mut corrected = false;
     if let Some(p) = pending.as_mut()
-        && let Some(report) = p.report.get()
+        && let Some(report) = p.report.as_ref().and_then(|r| r.get())
     {
         if !p.auto.is_empty() {
             p.auto.clear();
@@ -670,7 +664,7 @@ pub(in crate::app) fn process(
                     ])
                     .gap(7.);
                 context_menu::surface(ui, corrections, 278., |ui| {
-                    menu(ui, out, value, mark, t, &mut input, opt, &keys)
+                    menu(ui, out, value, mark, t, &mut input, &keys)
                 });
                 // A manual correction can keep the character count unchanged
                 // while invalidating all byte offsets in the previous report.
@@ -712,7 +706,7 @@ pub(in crate::app) fn process(
         let now = ui.input(|i| i.time);
         if let Some(p) = pending.as_mut()
             && p.prediction.is_none()
-            && let Some(report) = p.report.get()
+            && let Some(report) = p.report.as_ref().and_then(|r| r.get())
             && let Some(start) = report.tail
             && out.response.has_focus()
             && cursor == Some(value.chars().count())

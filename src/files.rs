@@ -28,7 +28,21 @@ pub fn set_sharing(on: bool) {
 }
 
 pub const CHUNK: usize = 1024 * 1024;
-pub const LIMIT: u64 = 100 * 1024 * 1024 * 1024;
+// Keep both the protected manifest and each in-flight download bounded.
+// The block size is derived from the signed size, so existing offers retain
+// exactly their original block offsets and checksums.
+pub const WINDOW_BYTES: usize = 8 * CHUNK;
+fn block_size(size: u64) -> usize {
+    let chunks = size.div_ceil(CHUNK as u64);
+    chunks.div_ceil(store::MAX_HASHES as u64).max(1) as usize * CHUNK
+}
+fn validate_size(size: u64) -> Result<()> {
+    ensure!(
+        block_size(size) <= WINDOW_BYTES,
+        "Seznam bloků souboru se nevejde do chráněného úložiště."
+    );
+    Ok(())
+}
 type Hash = [u8; 32];
 
 pub(crate) struct Probe {
@@ -57,14 +71,18 @@ pub struct Meta {
     pub root: Hash,
 }
 impl Meta {
+    pub fn block_size(&self) -> usize {
+        block_size(self.size)
+    }
     pub fn blocks(&self) -> u32 {
-        self.size.div_ceil(CHUNK as u64).max(1) as u32
+        self.size.div_ceil(self.block_size() as u64).max(1) as u32
     }
     pub fn chunk_len(&self, index: u32) -> Option<usize> {
-        if self.size > LIMIT || index >= self.blocks() {
+        if self.block_size() > WINDOW_BYTES || index >= self.blocks() {
             return None;
         }
-        Some((self.size - u64::from(index) * CHUNK as u64).min(CHUNK as u64) as usize)
+        let block = self.block_size() as u64;
+        Some((self.size - u64::from(index) * block).min(block) as usize)
     }
 }
 pub fn root(hashes: &[Hash]) -> Hash {
@@ -104,11 +122,16 @@ pub fn inspect(path: &Path) -> Result<(String, u64)> {
             && info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
         "Vyber běžný soubor bez odkazu."
     );
-    ensure!(info.len() <= LIMIT, "Soubor přesahuje limit 100 GiB.");
+    validate_size(info.len())?;
     Ok((name.into(), info.len()))
 }
 pub fn size(bytes: u64) -> String {
-    for (unit, scale) in [("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1024)] {
+    for (unit, scale) in [
+        ("TiB", 1 << 40),
+        ("GiB", 1 << 30),
+        ("MiB", 1 << 20),
+        ("KiB", 1024),
+    ] {
         if bytes >= scale {
             return format!("{:.1} {unit}", bytes as f64 / scale as f64).replace('.', ",");
         }
@@ -216,7 +239,7 @@ impl Meta {
     pub(crate) fn encode(&self, caption: &str) -> Result<String> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
         validate_name(&self.name)?;
-        ensure!(self.size <= LIMIT);
+        validate_size(self.size)?;
         let version = match self.validity {
             Validity::Legacy => "1".to_string(),
             Validity::Original => "2 original".to_string(),

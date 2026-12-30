@@ -2,7 +2,7 @@ use super::*;
 
 const RECIPIENT_HINT: &str = "Hledat příjemce";
 
-fn state(p: Presence) -> (&'static str, Color32) {
+pub(super) fn state(p: Presence) -> (&'static str, Color32) {
     match p {
         Presence::Online => ("Online", swatch().accent),
         Presence::Away => ("Pryč", Color32::from_rgb(248, 192, 103)),
@@ -109,34 +109,15 @@ fn centered_line(ui: &mut Ui, r: Rect, label: &str, size: f32, color: Color32) {
 }
 
 impl BitWave {
-    fn set_status(&mut self, status: Presence) {
-        let note = self.social.note.trim().to_owned();
-        if !Signal::Presence(Presence::Online, note.clone()).valid() {
-            self.social.error = "Stavová zpráva může mít až 100 znaků bez řídicích znaků.".into();
-            return;
-        }
-        if self.social.store(|b| {
-            b.status = status;
-            b.note = note;
-        }) {
-            self.alerts.quiet = status == Presence::Busy;
-            if matches!(status, Presence::Busy | Presence::Invisible)
-                && self
-                    .social
-                    .call
-                    .as_ref()
-                    .is_some_and(|c| c.phase == Phase::Incoming)
-            {
-                self.finish_direct(true);
-            }
-            for chat in self.social.links.values_mut() {
-                chat.announced = None;
-            }
-        }
-    }
-
     fn status_bar(&mut self, ui: &mut Ui, r: Rect) {
         let mut status = self.social.book.status;
+        let visible = self.social.effective_status();
+        let (label, tint) = state(visible);
+        let label = if self.social.auto_away {
+            "Pryč · auto"
+        } else {
+            label
+        };
         let mut bar = ui.new_child(
             UiBuilder::new()
                 .max_rect(r)
@@ -145,7 +126,7 @@ impl BitWave {
         bar.spacing_mut().interact_size.y = 34.;
         controls::combo("my-status")
             .width(134.)
-            .selected_text(RichText::new(state(status).0).color(state(status).1))
+            .selected_text(RichText::new(label).color(tint))
             .show_ui(&mut bar, |ui| {
                 for p in [
                     Presence::Online,
@@ -153,7 +134,9 @@ impl BitWave {
                     Presence::Busy,
                     Presence::Invisible,
                 ] {
-                    ui.selectable_value(&mut status, p, state(p).0);
+                    if ui.selectable_label(p == visible, state(p).0).clicked() {
+                        status = p;
+                    }
                 }
             });
         let changed = status != self.social.book.status;
@@ -168,7 +151,8 @@ impl BitWave {
             || changed
             || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
         {
-            self.set_status(status);
+            let timer = self.social.book.quiet_timer.filter(|_| !changed);
+            self.save_presence(status, timer, Some(self.social.note.clone()));
         }
     }
 
@@ -746,19 +730,7 @@ impl BitWave {
                     c.accent,
                     c.ink,
                 ) {
-                    let secret = rand::random();
-                    if self.social.store(|book| {
-                        book.people.insert(
-                            key,
-                            Contact {
-                                name,
-                                secret,
-                                relation: Relation::Sent,
-                            },
-                        );
-                    }) {
-                        self.send_to_contact(key, Signal::Offer(secret));
-                    }
+                    self.request_friendship(key, name);
                 }
             }
             Some(person) if person.relation != Relation::Friend => {
@@ -776,11 +748,7 @@ impl BitWave {
                     swatch().ink,
                 ) {
                     if incoming {
-                        if self.social.store(|book| {
-                            book.people.get_mut(&key).unwrap().relation = Relation::Friend;
-                        }) {
-                            self.send_to_contact(key, Signal::Accept(person.secret));
-                        }
+                        self.accept_friendship(key);
                     } else if !self.send_to_contact(key, Signal::Offer(person.secret)) {
                         self.social.error =
                             "Žádost se odešle, až budete ve společné místnosti.".into();
@@ -797,18 +765,8 @@ impl BitWave {
                     None,
                     swatch().field,
                     ROSE,
-                ) && self.social.store(|b| {
-                    b.people.remove(&key);
-                }) {
-                    self.send_to_contact(
-                        key,
-                        if incoming {
-                            Signal::Decline(person.secret)
-                        } else {
-                            Signal::Cancel(person.secret)
-                        },
-                    );
-                    self.social.chosen = None;
+                ) {
+                    self.dismiss_request(key);
                 }
             }
             Some(person) => {
@@ -1628,28 +1586,43 @@ impl BitWave {
             } else {
                 "Zapnout mikrofon"
             };
-            if button(
+            let mic_rect = b(345., 164.);
+            let external = self.device_mic_muted();
+            let hit = button_response(
                 ui,
-                b(345., 164.),
+                mic_rect,
                 text,
-                Some(if mic { Icon::Mic } else { Icon::Mute }),
+                Some(if mic && !external { Icon::Mic } else { Icon::Mute }),
                 swatch().field,
-                if mic { swatch().accent } else { swatch().text },
-            ) {
+                if external {
+                    swatch().danger
+                } else if mic {
+                    swatch().accent
+                } else {
+                    swatch().text
+                },
+            );
+            hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), text));
+            let link = self.mic_link();
+            link.badge(ui.painter(), mic_rect);
+            let hit = if external {
+                fluent::device_badge(ui.painter(), mic_rect);
+                hit.on_hover_text(link.hint(self.device_mic_hint()))
+            } else {
+                hit.on_hover_text(link.hint(text))
+            };
+            if hit.clicked() {
                 if self.keys.config.ptt && self.unavailable() {
                     self.open_tab(Tab::Shortcuts);
                 } else {
                     self.toggle_mic();
                 }
             }
-            let silent = self.voice_settings.silent();
-            if button(
+            if fluent::listening_switch(
                 ui,
                 b(174., 40.),
-                "",
-                Some(if silent { Icon::Silent } else { Icon::Speaker }),
+                self.listening(),
                 swatch().field,
-                if silent { ROSE } else { swatch().text },
             ) {
                 self.toggle_sound();
             }

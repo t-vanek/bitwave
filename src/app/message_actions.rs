@@ -362,7 +362,7 @@ pub(super) fn perform(
         Icon::Stop if line.meta.as_ref().and_then(stoppable_file).is_some() => {
             media.menu = Some(Menu::StopSharing(id))
         }
-        _ => return,
+        _ => {}
     }
 }
 fn edit_text(line: &Line) -> String {
@@ -490,6 +490,7 @@ impl BitWave {
         if details.deleted || self.me.is_none() {
             return;
         }
+        let hide=self.my_room_key().and_then(|me|moderation::Prompt::hide(&self.media.board,me,meta.key,id));
         let editable = meta.mine && details.editable;
         let sharing = stoppable_file(meta);
         let only_reactions = matches!(menu, Menu::React(_));
@@ -522,6 +523,10 @@ impl BitWave {
                                 if ui.action_button(RichText::new("Smazat").color(ROSE)).clicked(){next=Some(Menu::Delete(id));}
                             }
                         });
+                        if hide.is_some() && ui.action_button("Skrýt zprávu v místnosti…").clicked(){
+                            self.media.moderation=hide;
+                            close=true;
+                        }
                         if sharing.is_some() && ui.action_button(RichText::new("Ukončit sdílení souboru").color(ROSE)).clicked() {
                             next = Some(Menu::StopSharing(id));
                         }

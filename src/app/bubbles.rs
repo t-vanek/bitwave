@@ -434,7 +434,7 @@ impl Line {
         } else {
             rect(r.left() + 15., r.top() + 7., size - 30. - clock_space, 22.)
         };
-        let clock_x = if align_right && grouped {
+        let clock_x = if align_right && (grouped || !footer) {
             name_row.left() - 11. - clock.size().x
         } else if fluent {
             name_row.right() + 11.

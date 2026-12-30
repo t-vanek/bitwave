@@ -682,6 +682,7 @@ mod platform_impl {
         SupportedOutputConfigs as AsioSupportedOutputConfigs,
     };
     pub use crate::host::wasapi::{
+        Transport as WasapiTransport,
         Device as WasapiDevice, Devices as WasapiDevices, Host as WasapiHost,
         Stream as WasapiStream, SupportedInputConfigs as WasapiSupportedInputConfigs,
         SupportedOutputConfigs as WasapiSupportedOutputConfigs,

@@ -207,9 +207,10 @@ impl Progress {
     }
 }
 
+pub(crate) const MAX_BLOB_BYTES: usize = 128 << 20;
 fn read_blob(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
-    const MAX: u64 = 128 << 20;
+    const MAX: u64 = MAX_BLOB_BYTES as u64;
     let file = fs::File::open(path)?;
     ensure!(
         file.metadata()?.len() <= MAX,

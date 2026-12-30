@@ -402,6 +402,7 @@ fn room_render_pans_stereo_and_preserves_mono_at_the_same_distance() {
                     volume: 100,
                     pan,
                     distance: 100,
+                    ..Default::default()
                 },
             );
         }

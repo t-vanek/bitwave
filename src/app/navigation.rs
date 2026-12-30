@@ -147,7 +147,7 @@ impl BitWave {
 
     pub(super) fn can_offer_invite(&self) -> bool {
         !self.ticket.is_empty()
-            && self.room.members.len() < crate::room::CAPACITY
+            && self.room.members.len() < self.room.capacity.0
             && !self.media_locked()
             && !self.alerts.private
             && !self.endpoint.updating()
@@ -347,7 +347,7 @@ impl BitWave {
                 ),
             ));
         }
-        let mut leave = false;
+        let mut exit = None;
         context_menu::surface(ui, Popup::menu(&hit), 244., |ui| {
             let (_, status, tint) = self.connection_status();
             ui.colored_label(tint, self.room_status(status));
@@ -371,6 +371,7 @@ impl BitWave {
                     ui.weak("Heslo předej zvlášť.");
                 }
             }
+            let mut saved_tag = None;
             if let Some(tag) = self.ticket_tag
                 && let Some(e) = self.find.history.as_ref().and_then(|h| {
                     h.entries
@@ -378,6 +379,7 @@ impl BitWave {
                         .find(|e| e.code == self.ticket || e.tag() == Some(tag))
                 })
             {
+                saved_tag = Some(tag);
                 if context_menu::item(ui, Icon::Star, rooms::favorite_label(e.pinned)) {
                     ui.close();
                     let e = e.clone();
@@ -403,11 +405,7 @@ impl BitWave {
                 ui.close();
                 self.open_tab(Tab::Network);
             }
-            ui.separator();
-            leave = context_menu::row(ui, Icon::Exit, "Opustit místnost", true).clicked();
-            if leave {
-                ui.close();
-            }
+            exit = rooms::exit_rows(ui, Some(&self.current_online()), saved_tag);
         });
         if self.menu_invite(members_visible)
             && let Some((at, no_tcp)) = self.copied
@@ -421,10 +419,11 @@ impl BitWave {
         } else {
             hit.on_hover_text(hint);
         }
-        if leave {
-            self.leave_room();
+        if let Some(exit) = exit {
+            self.find.rooms.exit = Some(exit);
+            return true;
         }
-        leave
+        false
     }
 }
 

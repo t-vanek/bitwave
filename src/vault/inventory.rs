@@ -3,6 +3,7 @@
 pub(super) enum Item {
     Root,
     Keys,
+    Membership,
     Attachments,
     GifCache,
     FileRoom,
@@ -35,6 +36,7 @@ impl Item {
                 "attachments" => Some(Attachments),
                 "gif-cache" if directory => Some(GifCache),
                 "chat" => Some(Chat),
+                "membership" if directory => Some(Membership),
                 _ => None,
             },
             GifCache
@@ -48,6 +50,9 @@ impl Item {
                 Some(Blob)
             }
             Keys if ext == "dpapi" => Some(Blob),
+            Membership if !directory && matches!(ext,"members"|"authority"|"quorum-pending"|"register-pending") && stem.len()==43
+                && stem.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c,b'-'|b'_')) => Some(Blob),
+            Membership if !directory && ext=="owner-lock" && stem.len()==43 => Some(WriterLock),
             Attachments if attachment_key(&name) => Some(FileRoom),
             FileRoom if ext == "dpapi" && attachment_key(stem) => Some(Blob),
             Dag if matches!(ext, "idx" | "seg" | "ml32") => Some(Blob),
@@ -62,7 +67,7 @@ impl Item {
             Scratch if stem != "next" => None,
             Chat | Scratch | Import => match ext {
                 "dpapi" | "mirror" | "pin" | "pin2" | "resume" | "prune" | "scratch"
-                | "savings" | "custom" => Some(Blob),
+                | "savings" | "custom" | "moderation" => Some(Blob),
                 "dag" => Some(Dag),
                 "posts" => Some(Posts),
                 "dirty" => Some(WriterLock),

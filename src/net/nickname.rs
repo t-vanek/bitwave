@@ -270,6 +270,9 @@ impl Mesh {
         }
     }
     pub(super) fn flush_names(&mut self) {
+        if self.membership.book.is_some() && self.published.is_none() {
+            return;
+        }
         let current = self.archive.names();
         if self
             .sent_names

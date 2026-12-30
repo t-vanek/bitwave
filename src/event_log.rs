@@ -13,7 +13,11 @@ use std::{
 
 enum Command {
     Write(String, bool),
-    Normal(String, bool, Slot),
+    Normal {
+        row: String,
+        detail: bool,
+        _slot: Slot,
+    },
     Task(Box<dyn FnOnce(&Path) + Send>),
     Flush(mpsc::Sender<()>),
 }
@@ -35,14 +39,18 @@ fn queue(
         Command::Write(row, detail)
     } else {
         if used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 (n < 896).then_some(n + 1)
             })
             .is_err()
         {
             return false;
         }
-        Command::Normal(row, detail, Slot(used.clone()))
+        Command::Normal {
+            row,
+            detail,
+            _slot: Slot(used.clone()),
+        }
     };
     tx.try_send(cmd).is_ok()
 }
@@ -241,11 +249,9 @@ fn worker(dir: PathBuf, rx: mpsc::Receiver<Command>) {
                 }
             }
         }
-        if now != date {
-            if maintain(&dir).is_ok() {
-                date = now;
-                REV.fetch_add(1, Ordering::Relaxed);
-            }
+        if now != date && maintain(&dir).is_ok() {
+            date = now;
+            REV.fetch_add(1, Ordering::Relaxed);
         }
         if tick.elapsed() >= Duration::from_secs(5) {
             tick = Instant::now();
@@ -256,26 +262,25 @@ fn worker(dir: PathBuf, rx: mpsc::Receiver<Command>) {
                 record("Výkon", "INFO", "Podrobná diagnostika automaticky ukončena");
             }
         }
-        if last
+        let flush_repeats = last
             .as_ref()
             .is_some_and(|(_, time, _)| time.elapsed() >= Duration::from_secs(5))
             || !matches!(
                 cmd,
-                Ok(Command::Write(..) | Command::Normal(..)) | Err(mpsc::RecvTimeoutError::Timeout)
-            )
+                Ok(Command::Write(..) | Command::Normal { .. }) | Err(mpsc::RecvTimeoutError::Timeout)
+            );
+        if flush_repeats
+            && let Some((key, _, n)) = last.take()
+            && n > 0
         {
-            if let Some((key, _, n)) = last.take()
-                && n > 0
-            {
-                let row = format!(
-                    "{}\t{key} (dalších {n} opakování)\n",
-                    chrono::Local::now().format("%F %T%.3f %:z")
-                );
-                write(&dir, &row, remaining().is_some());
-            }
+            let row = format!(
+                "{}\t{key} (dalších {n} opakování)\n",
+                chrono::Local::now().format("%F %T%.3f %:z")
+            );
+            write(&dir, &row, remaining().is_some());
         }
         match cmd {
-            Ok(Command::Write(row, detail) | Command::Normal(row, detail, _)) => {
+            Ok(Command::Write(row, detail) | Command::Normal { row, detail, .. }) => {
                 let key = row.trim_end().split_once('\t').map_or("", |(_, k)| k);
                 if let Some((prev, _, count)) = &mut last
                     && prev == key
@@ -342,10 +347,9 @@ impl Backlog {
                         .split('\t')
                         .nth(2)
                         .is_some_and(|area| policy.allows(area, "ERROR", false))
+                    && self.hold(row)
                 {
-                    if self.hold(row) {
-                        LOST.fetch_add(1, Ordering::Relaxed);
-                    }
+                    LOST.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Err(_) => {

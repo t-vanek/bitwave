@@ -30,7 +30,7 @@ impl Prefix {
     }
     fn key(self, epoch: i64) -> Key {
         let input = [
-            b"BitWave/public-index/v2".as_slice(),
+            b"BitWave/public-index/v3".as_slice(),
             &epoch.to_be_bytes(),
             &[self.bits],
             &self.value.to_be_bytes(),
@@ -265,6 +265,7 @@ mod tests {
                 live_only: true,
             },
             count: 3,
+            capacity: RoomCapacity(16),
         }
     }
     #[test]

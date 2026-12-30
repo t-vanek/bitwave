@@ -182,10 +182,10 @@ fn measure_pixels(
     );
     for (j, (&[x, y], patch)) in coords
         .iter()
-        .zip(bytes.chunks_exact(4 * PATCH * PATCH))
+        .zip(bytes.as_chunks::<{ 4 * PATCH * PATCH }>().0)
         .enumerate()
     {
-        for (i, pixel) in patch.chunks_exact(4).enumerate() {
+        for (i, pixel) in patch.as_chunks::<4>().0.iter().enumerate() {
             let rgb = source_rgb(
                 id,
                 w,
@@ -430,7 +430,7 @@ fn patch_reference_and_decibel_scale() {
             .psnr_db
             .is_none()
     );
-    for x in patch.chunks_exact_mut(4) {
+    for x in patch.as_chunks_mut::<4>().0 {
         x[0] += 1;
         x[1] += 1;
         x[2] += 1;

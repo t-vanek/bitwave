@@ -50,6 +50,17 @@ pub(super) fn sequence() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+pub(super) fn decode_unicode_text(data: &[u8]) -> Option<String> {
+    let units: Vec<_> = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .take_while(|&unit| unit != 0)
+        .collect();
+    String::from_utf16(&units).ok()
+}
+
 pub(super) fn current(seq: u32) -> Option<String> {
     // SAFETY: read-only access for a user-initiated format selection.
     if seq == 0
@@ -62,13 +73,7 @@ pub(super) fn current(seq: u32) -> Option<String> {
     if sequence() != seq {
         return None;
     }
-    let data = clip.bytes(CF_UNICODETEXT.into())?;
-    let units: Vec<_> = data
-        .chunks_exact(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
-        .take_while(|&x| x != 0)
-        .collect();
-    String::from_utf16(&units).ok()
+    decode_unicode_text(&clip.bytes(CF_UNICODETEXT.into())?)
 }
 
 fn imported(plain: &str, opts: rich::Options) -> Option<String> {
@@ -81,13 +86,8 @@ fn imported(plain: &str, opts: rich::Options) -> Option<String> {
         return None;
     }
     let clip = Clipboard;
-    let data = clip.bytes(CF_UNICODETEXT.into())?;
-    let units: Vec<_> = data
-        .chunks_exact(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
-        .take_while(|&x| x != 0)
-        .collect();
-    if normalize(&String::from_utf16(&units).ok()?, opts.indent) != plain {
+    let text = decode_unicode_text(&clip.bytes(CF_UNICODETEXT.into())?)?;
+    if normalize(&text, opts.indent) != plain {
         return None;
     }
     if let Some(md) = clip.text(windows_sys::w!("BitWave.Markdown.1")) {
@@ -349,6 +349,17 @@ pub(super) fn copy_fragment(ctx: &Context, source: &str, markdown: bool, plain: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_unicode_stops_at_nul_and_rejects_unpaired_surrogates() {
+        let bytes: Vec<_> = "Žluťoučký 🐎\0další data"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_unicode_text(&bytes).as_deref(), Some("Žluťoučký 🐎"));
+        assert_eq!(decode_unicode_text(&[0x00, 0xd8, 0, 0]), None);
+        assert_eq!(decode_unicode_text(&[b'A', 0, 0xff]).as_deref(), Some("A"));
+    }
+
     #[test]
     fn html_clipboard_uses_utf8_offsets_and_inert_html() {
         let src = "**Ahoj č😀**\n\n[bad](javascript:x) ![img](https://a) <script>hi</script>";

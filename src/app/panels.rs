@@ -4,7 +4,7 @@ use crate::net::social::Presence;
 mod member_card;
 
 mod voice_panel;
-pub(super) use voice_panel::{call_clock, signal, signal_bars, voice_control};
+pub(super) use voice_panel::{call_clock, listening_button, signal, signal_bars, voice_control};
 
 impl BitWave {
     pub(super) fn connection_status(&self) -> (&'static str, &'static str, Color32) {
@@ -77,7 +77,7 @@ impl BitWave {
                 &p,
                 r.left() + if fluent { 110. } else { 88. },
                 cy,
-                &format!("{count} / {}", crate::room::CAPACITY),
+                &format!("{count} / {}", self.room.capacity.0),
                 if fluent { 15. } else { 14. },
                 colors.sub,
             );
@@ -114,7 +114,6 @@ impl BitWave {
         };
         let mut list = ui.new_child(UiBuilder::new().max_rect(area));
         list.set_clip_rect(area.intersect(ui.clip_rect()));
-        let mut selected = None;
         let mut card = None;
         ScrollArea::vertical()
             .id_salt(("people", self.tab_id))
@@ -165,62 +164,29 @@ impl BitWave {
                     }
                     let x = rr.left();
                     let cy = rr.center().y;
-                    let hover = ui.rect_contains_pointer(rr);
                     let sharing = self.room.sharing == Some(m.id);
                     let volume = self
                         .session
                         .as_ref()
                         .filter(|_| m.listening && m.mic)
                         .map_or(0., |s| s.mixer.activity(m.id));
-                    let actions = !fluent && hover && info.friend;
-                    let reserved = if actions {
-                        if info.call { 76. } else { 38. }
-                    } else if fluent && sharing {
+                    let content = rr.with_max_x(rr.right() - 34.);
+                    let reserved = 34. + if fluent && sharing {
                         if volume > 0. { 50. } else { 28. }
                     } else if m.listening {
                         28.
                     } else {
                         0.
                     };
-                    let clickable = m.id == me || info.profile;
-                    let hit = if actions {
-                        rr.with_max_x(rr.right() - reserved)
-                    } else {
-                        rr
-                    };
-                    let member = ui.interact(
-                        hit,
-                        ui.id().with(("peer", self.tab_id, m.id, m.profile)),
-                        if clickable {
-                            Sense::click()
-                        } else {
-                            Sense::hover()
-                        },
-                    );
-                    let open = fluent
-                        && info.profile
-                        && Popup::is_id_open(ui.ctx(), Popup::default_response_id(&member));
-                    if fluent && clickable {
-                        member_card::highlight(ui, &member, self.effects.moving, open);
-                    } else if clickable {
-                        let (fill, edge) = controls::interaction(
-                            &member,
-                            Color32::TRANSPARENT,
-                            Color32::TRANSPARENT,
-                        );
-                        panel(ui.painter(), rr.shrink(1.), 9, fill, edge);
-                        controls::reveal(ui.painter(), &member, hit.shrink(1.));
-                    }
-                    let member = if clickable {
-                        member.on_hover_cursor(CursorIcon::PointingHand)
-                    } else {
-                        member
-                    };
-                    if fluent && info.profile && (member.clicked() || open && card.is_none()) {
-                        card = Some((m.id, member.clone()));
-                    } else if member.clicked() {
-                        selected = Some((m.id, false));
-                    }
+                    // A remote request can change while a key or button is down.
+                    // Never let its release activate the replacement command.
+                    let relation = info.relation.as_ref().map(std::mem::discriminant);
+                    let id = ui.id().with(("peer", self.tab_id, m.id, m.profile, info.profile, relation));
+                    let member = ui
+                        .interact(content, id, Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let popup = member_card::trigger(ui, &member, rr, &m.name, self.effects.moving);
+                    let open = popup.is_some();
                     let at = pos2(x + if fluent { 27. } else { 20. }, cy);
                     let size = if fluent {
                         colors.avatar_size.min(height - 8.)
@@ -233,7 +199,7 @@ impl BitWave {
                             ui,
                             at,
                             size,
-                            rr.right(),
+                            content.right(),
                             volume,
                             self.effects.moving,
                         );
@@ -301,15 +267,7 @@ impl BitWave {
                     } else {
                         "Mikrofon ztlumený"
                     };
-                    let hint = if m.id == me {
-                        "\nOtevřít můj profil"
-                    } else if info.friend && !fluent {
-                        "\nOtevřít soukromé zprávy"
-                    } else if info.profile {
-                        "\nZobrazit profil"
-                    } else {
-                        ""
-                    };
+                    let hint = "\nKliknutí: profil · Pravé tlačítko: akce";
                     let indent = if fluent { 59. } else { 46. };
                     let name = rect(x + indent, cy - 20., w - indent - 2. - reserved, 20.);
                     let name_size = if fluent { 16. } else { 15. };
@@ -383,14 +341,15 @@ impl BitWave {
                     } else {
                         format!("{role} · {role_name}")
                     };
-                    if clickable {
-                        member.widget_info(|| {
-                            WidgetInfo::labeled(
-                                WidgetType::Button,
-                                ui.is_enabled(),
-                                format!("{title} · {role}{hint}"),
-                            )
-                        });
+                    member.widget_info(|| {
+                        WidgetInfo::labeled(
+                            WidgetType::Button,
+                            ui.is_enabled(),
+                            format!("{title} · {role}{hint}"),
+                        )
+                    });
+                    if let Some(popup) = popup {
+                        card = Some((m.id, member.clone(), popup, microphone));
                     }
                     if !open {
                         member.on_hover_text(format!(
@@ -409,36 +368,7 @@ impl BitWave {
                             swatch().sub
                         },
                     );
-                    if actions {
-                        let mut tools = ui.new_child(
-                            UiBuilder::new()
-                                .id_salt(("quick-actions", self.tab_id, m.id))
-                                .max_rect(rr),
-                        );
-                        let action = |x| rect(x, cy - 17., 34., 34.);
-                        if icon_button(
-                            &mut tools,
-                            action(hit.right() + 2.),
-                            Icon::Chat,
-                            "Soukromá zpráva",
-                            swatch().action,
-                            swatch().text,
-                        ) {
-                            selected = Some((m.id, false));
-                        }
-                        if info.call
-                            && icon_button(
-                                &mut tools,
-                                action(rr.right() - 36.),
-                                Icon::Phone,
-                                "Zavolat",
-                                swatch().selected,
-                                swatch().accent,
-                            )
-                        {
-                            selected = Some((m.id, true));
-                        }
-                    } else if fluent && sharing {
+                    if fluent && sharing {
                         icon(
                             ui.painter(),
                             pos2(rr.right() - reserved + 13., cy),
@@ -448,7 +378,7 @@ impl BitWave {
                     } else if m.listening && (!fluent || volume == 0.) {
                         icon(
                             ui.painter(),
-                            pos2(rr.right() - 13., cy),
+                            pos2(content.right() - 13., cy),
                             if m.mic { Icon::Mic } else { Icon::Mute },
                             if m.mic { swatch().accent } else { swatch().sub },
                         );
@@ -461,16 +391,8 @@ impl BitWave {
                     self.fluent_invite(ui, w);
                 }
             });
-        if let Some((id, hit)) = card {
-            self.member_card(ui, &hit, id);
-        }
-        if let Some((id, call)) = selected {
-            if id == me {
-                self.open_tab(Tab::Room);
-                self.preferences.editor.section = personal::Section::Badge;
-            } else {
-                self.open_roster_peer(id, call);
-            }
+        if let Some((id, hit, popup, microphone)) = card {
+            self.member_card(ui, &hit, id, me, popup, microphone);
         }
         close
     }
@@ -538,7 +460,10 @@ impl BitWave {
 
     pub(super) fn role_allows_share(&self) -> bool {
         self.my_room_key()
-            .is_none_or(|key| self.media.board.rights(&key) & crate::net::custom::SHARE != 0)
+            .is_none_or(|key| {
+                use crate::net::custom::moderation as md;
+                self.media.board.rights(&key) & crate::net::custom::SHARE != 0 && !self.media.board.blocked(key,md::BLOCK_SHARE|md::STOP)
+            })
     }
 
     fn return_from_people(&mut self, ui: &Ui, r: Rect, in_call: bool) {
@@ -590,36 +515,7 @@ impl BitWave {
         let y = r.center().y;
         let x = r.left() + 12.;
         let profile = rect(x, y - 20., 144., 40.);
-        let (_, status, tint) = self.connection_status();
-        let hit = ui
-            .interact(profile, ui.id().with("room-profile"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(format!("{} · Profil v místnosti\n{status}", self.name));
-        let (fill, edge) = controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
-        panel(&p, profile, 9, fill, edge);
-        controls::reveal(&p, &hit, profile);
-        let at = pos2(x + 19., y);
-        let picture = self.room.members[&me]
-            .profile
-            .and_then(|key| self.media.names.avatar(&key));
-        if !self.media.portraits.draw(ui, at, 34., picture) {
-            avatar(&p, at, &self.name, me);
-        }
-        let dot = at + vec2(12., 12.);
-        p.circle_filled(dot, 6., swatch().panel);
-        p.circle_filled(dot, 4., tint);
-        fit_text(
-            &p,
-            rect(x + 44., y - 19., 98., 20.),
-            &self.name,
-            14.,
-            swatch().text,
-        );
-        text(&p, x + 44., y + 10., "Můj profil", 13., swatch().sub);
-        if hit.clicked() {
-            self.open_tab(Tab::Room);
-            self.preferences.editor.section = personal::Section::Badge;
-        }
+        self.profile_button(ui, profile, me);
         // The People page already has its own global settings entry.
         if !self.social.open
             && icon_button(
@@ -635,22 +531,11 @@ impl BitWave {
         }
         let mut start = profile.right() + if self.social.open { 12. } else { 58. };
         if !remote || !self.hub.owner_has_call() {
-            let muted = self.voice_settings.silent();
-            if icon_button(
+            if fluent::listening_switch(
                 ui,
                 rect(start, y - 18., 40., 36.),
-                if muted { Icon::Silent } else { Icon::Speaker },
-                if muted {
-                    "Zapnout poslech"
-                } else {
-                    "Vypnout poslech hovoru, sdílení a pozadí"
-                },
+                self.listening(),
                 swatch().field,
-                if muted {
-                    swatch().danger
-                } else {
-                    swatch().text
-                },
             ) {
                 self.toggle_sound();
             }
@@ -683,23 +568,12 @@ impl BitWave {
                 } else {
                     (Icon::Mute, "Zapnout mikrofon")
                 };
-                if icon_button(
+                if self.microphone_button(
                     ui,
                     rect(start, y - 18., 40., 36.),
                     glyph,
                     &format!("{name} · {}", self.mic_hint()),
-                    if live {
-                        swatch().selected
-                    } else {
-                        swatch().field
-                    },
-                    if live {
-                        swatch().accent
-                    } else if ptt && !self.keys.blocked {
-                        swatch().text
-                    } else {
-                        swatch().danger
-                    },
+                    ui.is_enabled(),
                 ) {
                     if ptt && self.unavailable() {
                         self.open_tab(Tab::Shortcuts);
@@ -908,7 +782,7 @@ mod fluent_tests {
         assert_eq!(app.error, "Tvoje role nepovoluje sdílení obrazovky.");
         app.room.sharing = app.me;
         let live = labels(&mut app);
-        assert!(live.iter().any(|s| s == "Zastavit"));
+        assert!(live.iter().any(|s| s == "Ukončit\nsdílení"));
         assert!(live.iter().any(|s| s == "Ukončit sdílení"));
     }
 

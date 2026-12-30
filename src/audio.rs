@@ -12,6 +12,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 pub use devices::{List, Port, Routing};
+pub(crate) use devices::{Output, OutputKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -240,7 +241,7 @@ impl Mixer {
             .lock()
             .unwrap()
             .temporary
-            .insert(balance::tag(profile), value);
+            .insert(balance::tag(profile), value.valid());
     }
     fn render(
         &self,
@@ -336,6 +337,7 @@ impl Inbox {
 }
 
 struct Mic {
+    endpoint: Option<String>,
     stream: Stream,
     errors: mpsc::Receiver<String>,
     stopped: Arc<AtomicBool>,
@@ -360,6 +362,13 @@ pub struct Call {
     mixer: Mixer,
 }
 impl Call {
+    pub(crate) fn output(&self) -> &Output {
+        &self.speaker.output
+    }
+    pub(crate) fn input_id(&self) -> Option<&str> {
+        self.input.as_ref()?.endpoint.as_deref()
+    }
+
     pub fn listen(mixer: Mixer, controls: Arc<Controls>, port: &Port) -> Result<Self> {
         {
             // Profile bindings arrive during the handshake, before joining a call.
@@ -384,11 +393,13 @@ impl Call {
         Ok(())
     }
     pub fn error(&self) -> Option<String> {
-        self.speaker
-            .errors
-            .try_recv()
-            .ok()
-            .or_else(|| self.input.as_ref()?.errors.try_recv().ok())
+        self.output_error().or_else(|| self.input_error())
+    }
+    pub(crate) fn output_error(&self) -> Option<String> {
+        self.speaker.errors.try_recv().ok()
+    }
+    pub(crate) fn input_error(&self) -> Option<String> {
+        self.input.as_ref()?.errors.try_recv().ok()
     }
     pub fn mic(&self) -> bool {
         self.input.is_some()
@@ -534,7 +545,7 @@ impl Feed {
         if let Some(bus) = bus
             && let Ok(mut ambience) = controls.ambience.try_lock()
         {
-            ambience.mix(&mut bed, bus, controls.silent());
+            ambience.mix(&mut bed, bus, controls.silent() || controls.waiting_for_output());
         }
         let gain = controls.output_gain() * match self {
             Feed::Room(mixer) => mixer.voices.gain(),
@@ -552,6 +563,7 @@ impl Feed {
     }
 }
 struct Speaker {
+    output: Output,
     _stream: Stream,
     errors: mpsc::Receiver<String>,
 }
@@ -569,6 +581,7 @@ impl Speaker {
         }(&device, &config.into(), source, error, controls)?;
         stream.play()?;
         Ok(Self {
+            output: Output::new(&device),
             _stream: stream,
             errors,
         })
@@ -762,6 +775,7 @@ where
             }
         })?;
     Ok(Mic {
+        endpoint: devices::endpoint(device),
         stream,
         errors: status,
         stopped,

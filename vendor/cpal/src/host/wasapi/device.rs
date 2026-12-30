@@ -269,6 +269,28 @@ unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
 impl Device {
+    /// Read the endpoint mute flag without starting capture or changing volume.
+    /// Keep the returned COM interface on the calling thread.
+    pub fn mute_reader(id: Option<&str>, input: bool) -> Option<(String, impl Fn() -> Option<bool> + 'static)> {
+        com::com_initialized();
+        // SAFETY: the HSTRING lives through GetDevice, and the closure owns
+        // the activated volume interface for as long as it is queried.
+        let (resolved, volume) = unsafe {
+            let enumerator = &get_enumerator().0;
+            let device = match id {
+                Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id)),
+                None => enumerator.GetDefaultAudioEndpoint(
+                    if input { Audio::eCapture } else { Audio::eRender },
+                    Audio::eConsole,
+                ),
+            }.ok()?;
+            let volume: Audio::Endpoints::IAudioEndpointVolume =
+                device.Activate(Com::CLSCTX_ALL, None).ok()?;
+            (Self::from_immdevice(device).endpoint_id()?, volume)
+        };
+        Some((resolved, move || unsafe { volume.GetMute().ok().map(|value| value.as_bool()) }))
+    }
+
     /// WaveRoom addition: expose the same opaque endpoint ID used by PartialEq.
     pub fn endpoint_id(&self) -> Option<String> {
         // SAFETY: IMMDevice returns an owned, NUL-terminated COM string.
@@ -280,13 +302,47 @@ impl Device {
         }
     }
 
+    fn form_factor(&self) -> Option<Audio::EndpointFormFactor> {
+        // SAFETY: The read-only store belongs to this endpoint. GetValue returns
+        // an owned PROPVARIANT, converted through the checked Windows binding.
+        let value = unsafe {
+            self.device
+                .OpenPropertyStore(STGM_READ).ok()?
+                .GetValue(&Audio::PKEY_AudioEndpoint_FormFactor).ok()?
+        };
+        Some(Audio::EndpointFormFactor(u32::try_from(&value).ok()? as i32))
+    }
+
+    /// Resolve connections hidden behind a generic high definition audio adapter.
+    pub fn endpoint_transport(id: &str) -> Option<super::Transport> {
+        com::com_initialized();
+        // SAFETY: GetDevice only borrows the endpoint string during the call.
+        let device = unsafe { get_enumerator().0.GetDevice(&windows::core::HSTRING::from(id)).ok()? };
+        match Self::from_immdevice(device).form_factor()? {
+            Audio::DigitalAudioDisplayDevice => Some(super::Transport::Display),
+            Audio::SPDIF => Some(super::Transport::Spdif),
+            Audio::UnknownDigitalPassthrough => Some(super::Transport::Digital),
+            Audio::RemoteNetworkDevice => Some(super::Transport::Network),
+            _ => None,
+        }
+    }
+
+    /// Interpret only unambiguous render endpoint types. A line out can feed either.
+    pub fn is_headphones(&self) -> Option<bool> {
+        match self.form_factor()? {
+            Audio::Headphones | Audio::Headset => Some(true),
+            Audio::Speakers | Audio::DigitalAudioDisplayDevice => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn name(&self) -> Result<String, DeviceNameError> {
         unsafe {
             // Open the device's property store.
             let property_store = self
                 .device
                 .OpenPropertyStore(STGM_READ)
-                .expect("could not open property store");
+                .map_err(|err| BackendSpecificError { description: err.to_string() })?;
 
             // Get the endpoint's friendly-name property.
             let mut property_value = property_store

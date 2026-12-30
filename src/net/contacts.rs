@@ -7,6 +7,13 @@ use super::{
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 const FORMAT: &[u8] = b"BitWave/contacts/store/1\0";
+const TIMED_FORMAT: &[u8] = b"BitWave/contacts/store/2\0";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuietTimer {
+    pub until: i64,
+    pub resume: Presence,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Relation {
@@ -34,6 +41,9 @@ pub struct Book {
     pub status: Presence,
     pub note: String,
     pub people: BTreeMap<Profile, Contact>,
+    // Keep the original postcard layout for untimed profiles.
+    #[serde(skip)]
+    pub quiet_timer: Option<QuietTimer>,
 }
 
 impl Book {
@@ -50,6 +60,10 @@ impl Book {
             self.owner == Some(owner)
                 && Signal::Presence(Presence::Online, self.note.clone()).valid()
         );
+        if let Some(timer) = self.quiet_timer {
+            ensure!(self.status == Presence::Busy && timer.resume != Presence::Busy);
+            ensure!(chrono::DateTime::from_timestamp(timer.until, 0).is_some());
+        }
         for (peer, entry) in &self.people {
             ensure!(*peer != owner && entry.secret != [0; 24] && valid_name(&entry.name));
         }
@@ -73,10 +87,16 @@ impl Book {
         }
         ensure!(path.metadata()?.len() <= 4 * 1024 * 1024);
         let bytes = Zeroizing::new(history::protect(&std::fs::read(path)?, false)?);
-        let data = bytes
-            .strip_prefix(FORMAT)
-            .context("Neznámý formát adresáře.")?;
-        let (book, tail) = postcard::take_from_bytes::<Self>(data)?;
+        let (book, tail) = if let Some(data) = bytes.strip_prefix(TIMED_FORMAT) {
+            let ((mut book, timer), tail) = postcard::take_from_bytes::<(Self, QuietTimer)>(data)?;
+            book.quiet_timer = Some(timer);
+            (book, tail)
+        } else {
+            let data = bytes
+                .strip_prefix(FORMAT)
+                .context("Neznámý formát adresáře.")?;
+            postcard::take_from_bytes::<Self>(data)?
+        };
         ensure!(tail.is_empty());
         book.validate(owner)?;
         Ok(book)
@@ -93,8 +113,12 @@ impl Book {
     }
     fn write(&self, path: &Path) -> Result<()> {
         std::fs::create_dir_all(path.parent().unwrap())?;
-        let mut bytes = Zeroizing::new(FORMAT.to_vec());
-        bytes.extend_from_slice(&Zeroizing::new(postcard::to_allocvec(self)?));
+        let (format, data) = match self.quiet_timer {
+            Some(timer) => (TIMED_FORMAT, postcard::to_allocvec(&(self, timer))?),
+            None => (FORMAT, postcard::to_allocvec(self)?),
+        };
+        let mut bytes = Zeroizing::new(format.to_vec());
+        bytes.extend_from_slice(&Zeroizing::new(data));
         let stored = history::protect(&bytes, true)?;
         ensure!(stored.len() <= 4 * 1024 * 1024, "Adresář je příliš velký.");
         durable::atomic(path, &stored)
@@ -173,6 +197,18 @@ mod tests {
         assert!(!disk.windows(24).any(|w| w == [3; 24]));
         let restored = Book::read(&path, [2; 32])?;
         assert_eq!(restored.note, book.note);
+        assert_eq!(restored.quiet_timer, None);
+        book.status = Presence::Busy;
+        book.quiet_timer = Some(QuietTimer {
+            until: 1_900_000_000,
+            resume: Presence::Away,
+        });
+        book.write(&path)?;
+        let timed = Book::read(&path, [2; 32])?;
+        assert_eq!(timed.quiet_timer, book.quiet_timer);
+        assert_eq!(timed.status, Presence::Busy);
+        assert_eq!(timed.note, book.note);
+        assert!(timed.people[&[1; 32]].relation == Relation::Friend);
         assert!(Book::read(&path, [1; 32]).is_err());
         disk.truncate(disk.len() / 2);
         std::fs::write(&path, &disk)?;

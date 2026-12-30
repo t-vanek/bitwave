@@ -177,7 +177,7 @@ mod tests {
         invalid.path = PathBuf::from(r"C:\target.bin:stream");
         assert!(save_at(root, scope, owner, &[invalid]).is_err());
         let mut invalid = item(3, false);
-        invalid.meta.size = crate::files::LIMIT + 1;
+        invalid.meta.size = u64::MAX;
         assert!(save_at(root, scope, owner, &[invalid]).is_err());
         durable::FAIL_RENAME.set(Some("dpapi"));
         assert!(save_at(root, scope, owner, &[]).is_err());

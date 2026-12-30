@@ -24,7 +24,6 @@ pub(super) struct Finder {
     pub(super) history: Option<History>,
     pub(super) rooms: rooms::Panel,
     pub(super) offline: Option<media::Offline>,
-    confirm_forget: Option<nearby::Tag>,
     edit: String,
     disable_forward: bool,
     forward: bool,
@@ -64,7 +63,7 @@ impl Finder {
             .nickname
             .clone()
     }
-    fn restart(&mut self, volunteers: bool) {
+    pub(super) fn restart(&mut self, volunteers: bool) {
         self.requested = 24;
         self.browser = None;
         self.browser = Some(Browser::configured(
@@ -200,7 +199,7 @@ impl BitWave {
                 "{} · {}/{} · {state}",
                 room.source(),
                 room.count,
-                crate::room::CAPACITY
+                room.capacity
             )
         };
         let mut rooms = snapshot.rooms;
@@ -232,11 +231,8 @@ impl BitWave {
                 )
             } else if entry.code.starts_with("oz4-") {
                 ("Starší místnost".into(), swatch().sub)
-            } else if let Some(n) = count {
-                (
-                    format!("Online · {n}/{}", crate::room::CAPACITY),
-                    swatch().accent,
-                )
+            } else if let Some((n, capacity)) = count {
+                (format!("Online · {n}/{capacity}"), swatch().accent)
             } else if snapshot.volunteers.contains(&tag) {
                 ("Uzel bez ověření".into(), swatch().sub)
             } else if snapshot.nat.contains(&tag) {
@@ -254,7 +250,7 @@ impl BitWave {
                 index.reads.count(tag),
                 Some(entry.code.clone()),
                 local,
-                count.is_some_and(|n| n >= crate::room::CAPACITY),
+                count.is_some_and(|(n, capacity)| n >= capacity),
             ));
         }
         for (tag, room) in rooms {
@@ -293,7 +289,7 @@ impl BitWave {
                 && (!self.find.free_only
                     || r.6.as_ref().map_or(
                         !r.7 && snapshot.known.get(&r.0).is_some_and(Option::is_some),
-                        |room| !room.unreachable && room.count < crate::room::CAPACITY,
+                        |room| !room.unreachable && room.count < room.capacity,
                     ))
         });
         choices.sort_by_key(|r| {
@@ -349,7 +345,6 @@ impl BitWave {
             );
         }
         let mut list = ui.new_child(UiBuilder::new().max_rect(area));
-        let mut remove = None;
         ScrollArea::vertical()
             .id_salt("nearby")
             .show(&mut list, |ui| {
@@ -369,7 +364,7 @@ impl BitWave {
                     let painter = ui.painter().clone();
                     panel(&painter, r, 11, swatch().input, swatch().border);
                     painter.circle_filled(pos2(r.left() + 14., r.center().y), 4., color);
-                    let actions = if saved.is_some() { 168. } else { 132. };
+                    let actions = if saved.is_some() { 132. } else { 96. };
                     let offset = actions
                         + rooms::unread_badge(ui, r.right() - actions, r.center().y, unread);
                     let clipped =
@@ -395,8 +390,7 @@ impl BitWave {
                         Sense::hover(),
                     )
                     .on_hover_text(format!("{title} · {desc}"));
-                    let stored = saved.is_some();
-                    let history_rect = rect(r.right() - 74., r.top() + 10., 34., 36.);
+                    let history_rect = rect(r.right() - 38., r.top() + 10., 34., 36.);
                     if let Some(code) = &saved
                         && icon_button(
                             ui,
@@ -481,19 +475,6 @@ impl BitWave {
                             ));
                         }
                     }
-                    if stored
-                        && online.is_none()
-                        && icon_button(
-                            ui,
-                            rect(r.right() - 36., r.top() + 10., 30., 36.),
-                            Icon::Close,
-                            "Zapomenout místnost a smazat místní historii",
-                            Color32::TRANSPARENT,
-                            swatch().sub,
-                        )
-                    {
-                        self.find.confirm_forget = Some(tag);
-                    }
                 }
             });
         self.find.requested = self.find.requested.max(24);
@@ -514,32 +495,6 @@ impl BitWave {
         }
         if let Some(browser) = &self.find.browser {
             browser.visible(visible, self.find.requested);
-        }
-        if let Some(tag) = self.find.confirm_forget {
-            let modal=Self::dialog("forget-room").show(ui.ctx(),|ui|{
-                Self::dialog_style(ui);
-                ui.set_width(390.);
-                ui.heading("Zapomenout místnost?");
-                ui.label("Smažeš uloženou pozvánku a místní historii včetně obrázků. Identita zůstane uložená. Kopie ostatních členů zůstanou zachované.");
-                ui.horizontal(|ui|{
-                    if ui.action_button("Zrušit").clicked(){self.find.confirm_forget=None;}
-                    if ui.action_button(RichText::new("Smazat místní kopii").color(ROSE)).clicked(){self.find.confirm_forget=None;remove=Some(tag);}
-                });
-            });
-            if modal.should_close() {
-                self.find.confirm_forget = None;
-            }
-        }
-        if let Some(tag) = remove {
-            if self.hub.by_tag(tag).is_some() {
-                self.error = "Nejdřív opusť připojenou místnost.".into();
-                return;
-            }
-            if nearby::room_tag(&self.invite) == Some(tag) {
-                self.invite.clear();
-            }
-            self.find.saved().forget(tag);
-            self.find.restart(self.nodes.discover());
         }
         let mut remember = !self.find.ephemeral;
         if settings_ui::switch_at(
@@ -581,6 +536,10 @@ impl BitWave {
         self.find.forward = !self.find.disable_forward;
     }
     pub(super) fn room_access(&mut self, ui: &mut Ui) {
+        if self.media.membership.is_some(){
+            self.membership_options(ui);
+            return;
+        }
         settings_ui::card(ui, |ui| {
             settings_ui::heading(ui, "Kdo může vstoupit");
             if let Some(title) = crate::net::public_title(&self.ticket) {
@@ -733,7 +692,7 @@ impl BitWave {
             personal::Section::Badge if self.preferences.editor.detached.is_none() => {
                 self.commit_public_profile()
             }
-            personal::Section::Shared | personal::Section::Access => return,
+            personal::Section::Moderation | personal::Section::Shared | personal::Section::Access => return,
             _ => {
                 if self.save_local_settings() {
                     self.close_tabs();

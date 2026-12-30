@@ -142,6 +142,7 @@ enum Action {
     Select(u64),
     Join(Saved),
     Settings(u64),
+    Exit(Exit),
     Edit(Saved),
     Pin(Saved),
     Assign(String, Option<String>),
@@ -1214,19 +1215,7 @@ impl Sidebar {
         if adding {
             return Some(Action::Add);
         }
-        let current = Online {
-            id: app.tab_id,
-            title: &app.find.title,
-            tag: app.ticket_tag,
-            room: &app.room,
-            unread: app.alerts.unread,
-            unread_mentions: app.alerts.unread_mentions,
-            notices: app.local.notices,
-            calling: app.call.is_some(),
-            requesting: app.requesting,
-            presenting: app.sharing.is_some()
-                || app.room.sharing.is_some() && app.room.sharing == app.me,
-        };
+        let current = app.current_online();
         let mut rows = self.entries(
             app.hub.parked().chain(std::iter::once(current)),
             history,
@@ -1566,7 +1555,7 @@ impl Entry<'_> {
                     format!(
                         "{} / {} členů",
                         room.room.members.len(),
-                        crate::room::CAPACITY
+                        room.room.capacity.0
                     )
                 } else {
                     subtitle.clone()
@@ -1680,6 +1669,7 @@ impl Entry<'_> {
                 ui,
                 tile,
                 self.saved.zip(history),
+                self.live.as_ref(),
                 menu::Location::Sidebar(self.tag.filter(|_| {
                     mini || matches!(nav.filter, RoomFilter::All | RoomFilter::Favorites)
                 })),
@@ -1687,6 +1677,7 @@ impl Entry<'_> {
         {
             action = Some(match choice {
                 menu::Choice::Settings => settings(),
+                menu::Choice::Exit(exit) => Action::Exit(exit),
                 menu::Choice::Favorite => Action::Pin(self.saved.unwrap().clone()),
                 menu::Choice::Reorder(tag, other) => Action::Reorder(tag, other),
                 menu::Choice::Move(name) => Action::Assign(self.saved.unwrap().code.clone(), name),
@@ -1887,6 +1878,7 @@ impl BitWave {
                 self.find.rooms.next = Some(e);
             }
             Action::Add => self.show_add_room_menu(),
+            Action::Exit(exit) => self.find.rooms.exit = Some(exit),
             Action::Settings(id) => {
                 if self.tab_id == id {
                     self.open_tab(Tab::Room);
@@ -2061,7 +2053,7 @@ mod tests {
             for label in [
                 "Místnosti",
                 "PŘIPOJENÉ",
-                "1 / 10 členů",
+                "1 / 128 členů",
                 "Výpravy",
                 "Přidat místnost",
             ] {
@@ -2308,6 +2300,8 @@ mod tests {
         let room = Room::default();
         let live = |id| Online {
             id,
+            ephemeral: false,
+            owner: false,
             title: "Herní večer",
             tag: Some([id as u8; 16]),
             room: &room,

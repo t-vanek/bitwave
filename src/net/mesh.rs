@@ -11,10 +11,17 @@ mod file_transfer;
 mod nickname;
 #[path = "reconnect.rs"]
 mod reconnect;
+#[path = "recording.rs"]
+mod recording;
 #[path = "relay.rs"]
 mod relay;
 #[path = "room_settings.rs"]
 mod room_settings;
+#[path = "moderation_gate.rs"]
+mod moderation_gate;
+#[path = "member_gate.rs"]
+mod member_gate;
+use custom::moderation as md;
 #[path = "sync_chat.rs"]
 mod sync_chat;
 use super::archive::{Archive, Hash};
@@ -83,8 +90,15 @@ enum Wire {
 #[path = "quality.rs"]
 mod quality;
 struct Peer {
+    channel:Hash,
+    membership_rate:room_settings::Rate,
+    moderated: bool,
+    admitted_version: Hash,
+    moderation_rate: room_settings::Rate,
+    last_repair: Option<Instant>,
     opus: bool,
     timed_media: bool,
+    recording_ready: bool,
     last_clock: Option<Instant>,
     last_seen: Instant,
     quality: quality::LinkQuality,
@@ -106,6 +120,7 @@ struct Peer {
     chat: Exchange,
 }
 struct Arrival {
+    membership: Option<member_gate::Verified>,
     binding: Vec<u8>,
     channel: Hash,
     volunteer: bool,
@@ -116,6 +131,9 @@ struct Arrival {
     preferred: bool,
 }
 enum Incoming {
+    Check(Box<member_gate::Check>),
+    Authority(String),
+    Denied,
     FileReady(Box<file_transfer::Ready>),
     FilePeers(
         Hash,
@@ -145,9 +163,12 @@ enum Packet {
 }
 #[derive(Clone)]
 struct Network {
+    council: Option<witnesses::Guard>,
     media: watch::Receiver<MediaIntent>,
     fence: Option<epoch::Fence>,
     chat_key: archive::Credentials,
+    issuer: Option<iroh::SecretKey>,
+    member_key: watch::Sender<Option<Key>>,
     ep: Endpoint,
     ticket: Arc<Ticket>,
     name: watch::Sender<String>,
@@ -170,6 +191,9 @@ fn binding(from: EndpointId, to: EndpointId, live_only: bool) -> Vec<u8> {
 }
 impl Network {
     async fn handshake(&self, conn: Connection, outgoing: bool, relayed: bool) -> Result<()> {
+        if let Some(q) = &self.council {
+            q.check()?;
+        }
         let local = self.ep.id();
         let remote = conn.remote_id();
         let who = id(remote);
@@ -179,7 +203,9 @@ impl Network {
         } else {
             conn.accept_bi().await?
         };
-        let (mut send, mut receive_keys) = content::session(&conn, &self.ticket, outgoing)?;
+        let (mut send, mut receive_keys) = content::session_with_key(
+            &conn, &self.ticket, outgoing, &self.ticket.0, self.council.as_ref(),
+        )?;
         let local_profile = Profile {
             address: self.directory.address(&self.ep),
             name: self.name.borrow().clone(),
@@ -196,6 +222,21 @@ impl Network {
             &archive::scope(&self.ticket),
         )
         .map_err(|_| anyhow::anyhow!("Chyba vazby identity."))?;
+        let membership = if self.ticket.anchor().is_some() {
+            let (verified, grant) = self.membership_handshake(
+                &conn, outgoing, channel, &mut reader, &mut writer,
+                &mut send.control, &mut receive_keys.control,
+            ).await?;
+            if let Some(q) = &self.council {
+                q.check()?;
+            }
+            (send, receive_keys) = content::session_with_key(
+                &conn, &self.ticket, outgoing, &grant.key, self.council.as_ref(),
+            )?;
+            Some(verified)
+        } else {
+            None
+        };
         let hello =
             postcard::to_allocvec(&(local_profile, *b"AV18", self.chat_key.bind(local, channel)?))?;
         send.control.write(&mut writer, hello, CONTROL_MAX).await?;
@@ -221,6 +262,7 @@ impl Network {
         }
         let serial = rand::random();
         let arrival = Arrival {
+            membership,
             binding: identity,
             channel,
             volunteer: conn.alpn() == volunteer::TUNNEL,
@@ -290,7 +332,7 @@ impl Network {
         tokio::spawn(async move {
             let target = addr.clone();
             net.directory.punch_peer(&addr);
-            let result = timeout(Duration::from_secs(12), async {
+            let result = timeout(member_gate::deadline(&net.ticket,12), async {
                 let conn = net.ep.connect(addr, ALPN).await?;
                 net.handshake(conn, true, false).await
             })
@@ -304,6 +346,7 @@ impl Network {
 struct Proposal {
     token: u64,
     sound: bool,
+    recording_allowed: bool,
     grants: BTreeSet<Id>,
     deadline: Instant,
 }
@@ -314,15 +357,18 @@ struct Mesh {
     room: Room,
     archive: Archive,
     custom: custom::Store,
+    admission: moderation_gate::Admission,
+    membership:member_gate::Gate,
     transfers: Transfers,
     swarm: file_transfer::Swarm,
     me: Id,
     peers: BTreeMap<Id, Peer>,
     recovery: reconnect::Recovery,
     dialing: BTreeSet<Id>,
+    failed_contacts: BTreeMap<EndpointId, Instant>,
     expected: BTreeMap<Id, EndpointAddr>,
     hints: BTreeMap<Id, (EndpointAddr, Instant)>,
-    published: Option<watch::Sender<Vec<EndpointAddr>>>,
+    published: Option<watch::Sender<continuity::Roster>>,
     advert: Option<nearby::Advert>,
     sent_names: Option<archive::names::Names>,
     state_pending: bool,
@@ -412,6 +458,9 @@ impl Mesh {
         changed
     }
     fn state(&mut self) {
+        if self.membership.book.is_some() && self.published.is_none() {
+            return;
+        }
         self.room.members.get_mut(&self.me).unwrap().links = self.peers.len();
         self.refresh_security();
         // A transport can exist before Joined confirms membership and
@@ -435,11 +484,13 @@ impl Mesh {
     }
     fn publish(&mut self) -> Result<()> {
         let addresses = self.addresses();
+        let roster = self.public_roster(&addresses);
         if let Some(tx) = &self.published {
-            tx.send_replace(addresses.clone());
+            tx.send_replace(roster);
         } else {
-            let (tx, rx) = watch::channel(addresses.clone());
+            let (tx, rx) = watch::channel(roster);
             self.published = Some(tx);
+            self.update_member_key();
             if let Some(room) = self.net.ticket.listing() {
                 self.advert = Some(nearby::Advert::start(
                     room.clone(),
@@ -449,7 +500,8 @@ impl Mesh {
                     self.ui.events.clone(),
                 ));
             }
-            if self.net.ticket.direct() && !self.net.ep.bound_sockets().is_empty() {
+            let publish_contact=self.membership.book.as_ref().is_none_or(|b|b.owner==self.archive.public());
+            if publish_contact && self.net.ticket.direct() && !self.net.ep.bound_sockets().is_empty() {
                 tokio::spawn(self.net.directory.clone().publish(
                     self.net.ep.clone(),
                     self.net.ticket.clone(),
@@ -457,7 +509,7 @@ impl Mesh {
                     self.ui.events.clone(),
                 ));
             }
-            if !self.net.ep.bound_sockets().is_empty() || !self.net.ticket.direct() {
+            if publish_contact && (!self.net.ep.bound_sockets().is_empty() || !self.net.ticket.direct()) {
                 tokio::spawn(continuity::advertise(self.net.ticket.clone(), rx));
             }
             if self.ui.pair.is_none() {
@@ -465,6 +517,7 @@ impl Mesh {
                 let _ = self.ui.events.try_send(Output::Invite(code));
             }
             self.report(Event::Welcome(self.me));
+            self.queue_changed();
             self.open_names();
             self.flush_custom();
             for post in std::mem::take(&mut self.archive.restored) {
@@ -475,11 +528,18 @@ impl Mesh {
         self.roster(addresses);
         Ok(())
     }
+    fn public_roster(&self,addresses:&[EndpointAddr])->continuity::Roster{
+        if self.membership.book.is_some(){
+            continuity::Roster{addresses:addresses.iter().take(1).cloned().collect(),capacity:RoomCapacity::default()}
+        }else{
+            continuity::Roster{addresses:addresses.to_vec(),capacity:self.room.capacity}
+        }
+    }
     fn learn(&mut self, addresses: Vec<EndpointAddr>) {
         for addr in addresses.into_iter().take(CAPACITY) {
             let who = id(addr.id);
             if self.room.members.contains_key(&who)
-                || self.room.members.len() + self.expected.len() >= CAPACITY
+                || self.room.members.len() + self.expected.len() >= self.room.capacity.0
                     && !self.expected.contains_key(&who)
             {
                 continue;
@@ -492,8 +552,26 @@ impl Mesh {
     }
 
     fn attach(&mut self, arrival: Arrival) -> Result<()> {
+        let Ok((author,device)) = self.archive.check_binding(arrival.profile.address.id, arrival.channel, &arrival.binding) else {
+            arrival.link.conn.close(35u32.into(), b"identity required");
+            self.chat_error("Nelze ověřit identitu nebo zařízení člena.");
+            return Ok(());
+        };
+        if !self.current_link(arrival.membership.as_ref(),author,device){
+            arrival.link.conn.close(35u32.into(),b"stale membership");
+            return Ok(());
+        }
+        if self.ui.pair.is_none() {
+            self.check_entry(arrival, author, device);
+            return Ok(());
+        }
+        self.admit(arrival,author,device,false)
+    }
+
+    fn admit(&mut self, arrival: Arrival,author:Hash,device:Hash,moderated:bool) -> Result<()> {
         let Arrival {
-            binding,
+            binding:_,
+            membership:_,
             channel,
             volunteer,
             relayed,
@@ -503,14 +581,6 @@ impl Mesh {
             link,
         } = arrival;
         let who = id(profile.address.id);
-        let Ok((author, device)) =
-            self.archive
-                .check_binding(profile.address.id, channel, &binding)
-        else {
-            link.conn.close(35u32.into(), b"identity required");
-            self.chat_error("Nelze ověřit identitu nebo zařízení člena.");
-            return Ok(());
-        };
         if let Some((_, peer)) = self.ui.pair
             && (author != peer || self.peers.keys().any(|id| *id != who))
         {
@@ -591,8 +661,15 @@ impl Mesh {
         self.peers.insert(
             who,
             Peer {
+                channel,
+                membership_rate:Default::default(),
+                moderated,
+                admitted_version: self.custom.view.moderation_version(),
+                moderation_rate: Default::default(),
+                last_repair: None,
                 opus: false,
                 timed_media: false,
+                recording_ready: false,
                 last_clock: None,
                 last_seen: Instant::now(),
                 quality: Default::default(),
@@ -618,7 +695,12 @@ impl Mesh {
             && !media_blocked()
             && !self.ui.media.borrow().locked)
             .then_some((self.distribution.stream, self.room.sound));
-        self.tell(who, Wire::Joined(live));
+        self.peers[&who].link.control_with(
+            Wire::Joined(live),
+            Some(live.map_or(Extension::RecordingReady, |_| {
+                Extension::RecordingInfo(self.room.recording_info.clone())
+            })),
+        );
         // A public search result may be stale or full. Do not save or advertise
         // a new replica until an existing participant has admitted us.
         if !self.ui.require_member || self.published.is_some() {
@@ -645,6 +727,11 @@ impl Mesh {
         self.dialing.remove(&who);
         self.distribution.reset_weights();
         self.room.leave(who);
+        self.recording_peer_done(who);
+        let info = &self.room.recording_info;
+        if self.room.sharing == Some(self.me) && info.recorder == Some(who) {
+            self.recording_activity(who, info.stream, info.revision, info.turn, RecordingAction::Release);
+        }
         self.pending.remove(&who);
         if self.vote.is_some_and(|(id, _)| id == who) {
             self.vote = None;
@@ -658,7 +745,28 @@ impl Mesh {
     }
 
     fn incoming(&mut self, input: Incoming) -> Result<()> {
+        if let Some(q) = &self.net.council {
+            q.check()?;
+        }
         match input {
+            Incoming::Authority(code) => {
+                if let Ok(other)=parse_ticket(&code)
+                    && let Err(error)=succession::observe(&self.net.ticket,&other) {
+                    for p in self.peers.values() { p.link.conn.close(35u32.into(),b"authority changed"); }
+                    return Err(error);
+                }
+            }
+            Incoming::Check(c)=>{
+                let result=self.check_member(*c).map(|_|true);
+                self.member_result(result)?;
+            }
+            Incoming::Denied if self.membership.book.is_some() && self.published.is_none()=>bail!("Přístup nebyl schválen nebo byl odvolán."),
+            Incoming::Packet(who,s,p) if self.admission.pending.contains_key(&(who,s)) => {
+                self.entry_packet(who,s,p)?;
+            }
+            Incoming::Left(who,s) if self.admission.pending.remove(&(who,s)).is_some() => {
+                self.dialing.remove(&who);
+            }
             Incoming::Browsed(c, posts, more, failed) => self.browsed(c, posts, more, failed),
             Incoming::FileReady(ready) => self.file_ready(*ready),
             Incoming::FilePeers(id, meta, reply) => {
@@ -678,6 +786,11 @@ impl Mesh {
             Incoming::Failed(attempt) => {
                 let who = id(attempt.id);
                 self.dialing.remove(&who);
+                if self.membership.book.is_some() && self.published.is_none()
+                    && self.failed_contacts.len() < CAPACITY
+                {
+                    self.failed_contacts.insert(attempt.id, Instant::now());
+                }
                 // A fresh roster can arrive while a dial on the old path is pending.
                 if let Some(newer) = self.expected.remove(&who)
                     && newer != attempt
@@ -698,6 +811,13 @@ impl Mesh {
                             self.room.members[&who].mic && self.room.members[&self.me].listening;
                         let sound = self.room.sharing == Some(who) && self.room.sound;
                         let seq = voice_sequence(who, tag);
+                        if sound && let Some(grant) = &self.room.recording
+                            && (bytes.len() == crate::app_sound::LEGACY
+                                || ((2..=opus::MAX).contains(&bytes.len())
+                                    && matches!(bytes[0], opus::SOUND | opus::TIMED_SOUND)))
+                        {
+                            grant.0.received_audio(seq, &bytes, crate::metrics::clock::micros());
+                        }
                         match bytes.len() {
                             opus::LEGACY if voice => self.ui.mixer.push_legacy(who, seq, &bytes),
                             crate::app_sound::LEGACY if sound => self.ui.track.push(&bytes),
@@ -735,14 +855,38 @@ impl Mesh {
         if !self.peers[&who].joined {
             match msg {
                 Wire::Joined(live) => {
+                    let peer=&self.peers[&who];
+                    if !self.allowed_entry(peer.chat.key,peer.chat.device)
+                        || (!peer.moderated && self.custom.view.options().strict) {
+                        return self.lost(who);
+                    }
+                    // A change or loss of authority while Joined was in flight
+                    // invalidates both Ready acknowledgements in strict rooms.
+                    if self.custom.view.options().strict &&
+                        (peer.admitted_version != self.custom.view.moderation_version()
+                            || !self.authorized_entry(peer.chat.key)){
+                        let addr=peer.address.clone();
+                        peer.link.conn.close(35u32.into(),b"refresh admission");
+                        self.lost(who)?;
+                        self.learn(vec![addr]);
+                        return Ok(());
+                    }
                     if self.published.is_none() {
                         self.publish()?;
                     }
                     self.recovery.restored(who);
+                    let ready = matches!(extra, Some(Extension::RecordingReady | Extension::RecordingInfo(_)));
+                    self.peers.get_mut(&who).unwrap().recording_ready = ready;
+                    // Legacy clients ignore REC4 and never receive a grant.
+                    if !ready {
+                        self.recording_peer_done(who);
+                    }
+                    self.sync_admission(who);
                     self.start_chat(who);
+                    self.member_joined(who);
                     self.offer_custom(who);
                     if let Some((token, sound)) = live {
-                        self.live(who, token, sound);
+                        self.live(who, token, sound, extra);
                     } else if self.room.sharing == Some(who) {
                         // A replacement transport can supersede an old link
                         // before its final Release reaches us.
@@ -754,7 +898,7 @@ impl Mesh {
                 // other connections. Keep first-time admission errors terminal.
                 Wire::Refused(reason)
                     if self.published.is_some()
-                        && (self.ui.persistent
+                        && (self.ui.reopening
                             || self.recovery.interrupted
                             || self.peers.values().any(|p| p.joined)) =>
                 {
@@ -782,10 +926,21 @@ impl Mesh {
             Wire::NameVote(token, ok) => self.name_vote(who, token, ok),
             Wire::FinishName(token, commit) => self.finish_name(who, token, commit),
             Wire::Roster(list) if list.is_empty() => match extra {
+                Some(Extension::RecordingStopped(stream, revision)) => {
+                    let info = &self.room.recording_info;
+                    if !info.allowed && info.stream == stream && info.revision == revision {
+                        self.recording_peer_done(who);
+                    }
+                }
+                Some(Extension::RecordingActivity(stream, revision, turn, action)) => {
+                    self.recording_activity(who, stream, revision, turn, action);
+                }
                 Some(Extension::Opus) => self.peers.get_mut(&who).unwrap().opus = true,
                 Some(Extension::TimedMedia) => self.peers.get_mut(&who).unwrap().timed_media = true,
                 Some(Extension::Clock(pulse)) => self.media_clock(who, pulse),
                 Some(Extension::Settings(record)) => self.receive_custom(who, record),
+                Some(Extension::Membership(data))=>self.member_message(who,&data)?,
+                Some(Extension::Moderation(data)) => self.receive_moderation(who,&data),
                 Some(Extension::Receipts(items)) => self.receive_receipts(who, items),
                 Some(Extension::Social(signal)) => self.receive_social(who, signal),
                 Some(Extension::Economy(stream))
@@ -912,6 +1067,9 @@ impl Mesh {
             Wire::Signed(raw) => self.direct_text(who, raw),
             Wire::Photo(hash) => self.photo_offer(who, hash),
             Wire::Call(listening, mic) => {
+                let key=self.peers[&who].chat.key;
+                let listening=listening && !self.custom.view.blocked(key,md::DROP_CALL);
+                let mic=mic && listening && !self.custom.view.blocked(key,md::MUTE);
                 if !mic || !listening {
                     self.ui.mixer.stop_speaker(who);
                 }
@@ -933,7 +1091,7 @@ impl Mesh {
             }
             Wire::Live(token, sound) => {
                 if self.vote == Some((who, token)) {
-                    self.live(who, token, sound);
+                    self.live(who, token, sound, extra);
                 }
             }
             Wire::Release(token) => self.release_share(who, token),
@@ -998,7 +1156,7 @@ impl Mesh {
         self.pending.insert(who, token);
         self.grant_next();
     }
-    fn propose(&mut self, sound: bool) {
+    fn propose(&mut self, sound: bool, recording_allowed: bool) {
         if !self.may_present(self.me) {
             self.report(Event::Notice("Role nepovoluje sdílení obrazovky.".into()));
             return;
@@ -1017,6 +1175,7 @@ impl Mesh {
         self.proposal = Some(Proposal {
             token,
             sound,
+            recording_allowed,
             grants: Default::default(),
             deadline: Instant::now() + Duration::from_secs(5),
         });
@@ -1044,7 +1203,11 @@ impl Mesh {
                 self.ui.metrics.video.suspend();
             }
             self.distribution = Distribution::new(p.token);
-            self.all(Wire::Live(p.token, p.sound));
+            self.room.update_recording(RecordingInfo {
+                stream: p.token,
+                allowed: p.recording_allowed,
+                ..Default::default()
+            }, p.sound);
             self.apply(
                 self.me,
                 if p.sound {
@@ -1053,14 +1216,26 @@ impl Mesh {
                     Action::Share(true)
                 },
             );
+            self.announce_live();
         }
     }
-    fn live(&mut self, who: Id, token: u64, sound: bool) {
+    fn live(&mut self, who: Id, token: u64, sound: bool, extra: ControlExtra) {
         if !self.may_present(who) {
             return;
         }
+        let info = match extra {
+            Some(Extension::RecordingInfo(info)) if info.stream == token => info,
+            _ => RecordingInfo { stream: token, ..Default::default() },
+        };
         if let Some(owner) = self.room.sharing {
             if owner == who && self.distribution.stream == token {
+                #[cfg(test)]
+                if let Some(delayed) = &mut self.video_control.held_recording_info {
+                    *delayed = Some(info);
+                    return;
+                }
+                self.receive_recording_info(info);
+                self.confirm_recording_stopped(who);
                 return;
             }
             if owner < who {
@@ -1079,6 +1254,9 @@ impl Mesh {
         self.vote = Some((who, token));
         self.video_control = Default::default();
         self.distribution = Distribution::new(token);
+        self.room.update_recording(info, sound);
+        self.sync_recorder();
+        self.confirm_recording_stopped(who);
         self.apply(
             who,
             if sound {
@@ -1164,6 +1342,7 @@ impl Mesh {
             || media_blocked()
             || self.room.sharing != Some(self.me)
             || !self.peers.values().any(|p| p.joined)
+            || !self.room.recording_pending.is_empty()
             || !(6..=MAX_FRAME).contains(&frame.len())
         {
             return;
@@ -1324,7 +1503,7 @@ impl Mesh {
         self.pace_video(false);
     }
     fn video_in(&mut self, from: Id, source: Id, packet: Frame) {
-        if self.room.sharing != Some(source) || source == self.me {
+        if self.room.sharing != Some(source) || source == self.me || !self.may_present(source) {
             return;
         }
         let sender = self.peers[&source].address.id;
@@ -1358,6 +1537,13 @@ impl Mesh {
         while let Some(frame) = self.distribution.pop() {
             if media_blocked() || self.ui.media.borrow().locked {
                 continue;
+            }
+            if let Some(grant) = &self.room.recording {
+                grant.0.received_video(
+                    &frame,
+                    self.video_control.received_fps.unwrap_or(30),
+                    crate::metrics::clock::micros(),
+                );
             }
             let result = if burst {
                 self.ui.video.enqueue((source, frame), true)
@@ -1467,11 +1653,13 @@ impl Mesh {
             Input::Rename(name) => self.rename(name),
             Input::Avatar(pixels) => self.set_avatar(pixels),
             Input::Settings(edit) => self.edit_custom(*edit),
+            Input::Membership(cmd)=>if let Err(e)=self.member_command(*cmd){self.chat_error(&e.to_string());},
+            Input::Moderate(cmd) => self.moderate(*cmd),
             Input::Browse(dir) => self.browse(dir, None),
-            Input::FileScan(scan) => self.archive.scan_files(scan),
+            Input::FileScan(scan) => self.archive.scan_files(scan,&self.custom.view),
             Input::FileSources(probe) => self.probe_file(probe),
             Input::Scan(scan) => {
-                let selection = self.archive.select(scan.direction());
+                let selection = self.archive.select_visible(scan.direction(),&self.custom.view);
                 tokio::task::spawn_blocking(move || scan.complete(selection.read()));
             }
             Input::Optimize => {
@@ -1510,6 +1698,9 @@ impl Mesh {
                 _ => {}
             },
             Input::Do(Action::Call { listening, mic }) => {
+                let key=self.archive.public();
+                let listening=listening && !self.custom.view.blocked(key,md::DROP_CALL);
+                let mic=mic && listening && !self.custom.view.blocked(key,md::MUTE);
                 if !mic || !listening {
                     self.audio_encoders.reset_voice();
                 }
@@ -1519,8 +1710,8 @@ impl Mesh {
                 self.apply(self.me, Action::Call { listening, mic });
                 self.all(Wire::Call(listening, mic));
             }
-            Input::Do(Action::Share(true)) => self.propose(false),
-            Input::Do(Action::ShareWithSound) => self.propose(true),
+            Input::Do(Action::Share(true)) => self.propose(false, false),
+            Input::Do(Action::ShareWithSound) => self.propose(true, false),
             Input::Do(Action::Share(false)) => {
                 self.audio_encoders.reset_sound();
                 if self.room.sharing == Some(self.me) {
@@ -1555,6 +1746,7 @@ impl Mesh {
             Input::Sound(p, captured)
                 if self.room.sharing == Some(self.me)
                     && self.room.sound
+                    && self.room.recording_pending.is_empty()
                     && p.len() == crate::app_sound::BYTES =>
             {
                 let tag = voice_tag(self.me, self.sound_seq);
@@ -1577,7 +1769,7 @@ impl Mesh {
                         };
                         peer.link.voice(tag, data);
                     } else {
-                        for packet in p.chunks_exact(crate::app_sound::LEGACY) {
+                        for packet in p.as_chunks::<{ crate::app_sound::LEGACY }>().0 {
                             peer.link.voice(self.me, packet);
                         }
                     }
@@ -1587,6 +1779,16 @@ impl Mesh {
             Input::ScreenPair(frame, low) => self.video_out(frame, Some(low)),
             Input::UpdatePeers(reply) => {
                 let _ = reply.send(self.peers.values().map(|p| p.link.conn.clone()).collect());
+            }
+            #[cfg(test)]
+            Input::HoldRecordingInfo(hold, reply) => {
+                if hold {
+                    self.video_control.held_recording_info = Some(None);
+                } else if let Some(Some(info)) = self.video_control.held_recording_info.take() {
+                    self.receive_recording_info(info);
+                    self.confirm_recording_stopped(self.room.sharing.unwrap());
+                }
+                let _ = reply.send(());
             }
             #[cfg(test)]
             Input::VideoBudget(id, kbps, strict) => {
@@ -1603,17 +1805,21 @@ impl Mesh {
 
 pub(super) async fn run(
     name: String,
-    (ticket, joining, opening): (Ticket, bool, Option<Hash>),
+    (ticket, joining, opening, capacity): (Ticket, bool, Option<Hash>, RoomCapacity),
     hint: Option<EndpointAddr>,
-    ui: Ui,
+    mut ui: Ui,
     mut cmd: Commands,
     mut stop: oneshot::Receiver<()>,
-    storage_guard: stdq::Sender<()>,
+    storage_guard: (Option<std::fs::File>, stdq::Sender<()>),
 ) -> Result<()> {
+    let mut ticket = ticket;
+    let seed = membership::take_seed(&mut ticket);
     let ticket = Arc::new(ticket);
     let public_network = ticket.direct() && !matches!(ui.fallback, volunteer::Fallback::Off);
+    // Public relay rendezvous groups would reveal endpoints of waiting applicants.
+    let use_groups=public_network && ticket.anchor().is_none();
     let tcp = match &ui.fallback {
-        volunteer::Fallback::Tcp(raw) if ticket.direct() => Some(raw.clone()),
+        volunteer::Fallback::Tcp(raw) if use_groups => Some(raw.clone()),
         _ => None,
     };
     let fixed = tcp.is_some();
@@ -1666,7 +1872,7 @@ pub(super) async fn run(
                     _=tokio::time::sleep(Duration::from_secs(delay)) => delay = (delay * 2).min(30),
                 }
             }
-            Err(error) if !public_network => return Err(error),
+            Err(error) if !use_groups => return Err(error),
             Err(_) => {
                 let _ = ui.events.try_send(Output::Nat(if fixed || seeded {
                     "UDP není dostupné · zkouším TCP.".into()
@@ -1728,7 +1934,16 @@ pub(super) async fn run(
         );
     }
     room.members.get_mut(&me).unwrap().profile = Some(archive.public());
+    #[cfg(test)]
+    if succession::storage(){ui.remember=true;}
+    let council = witnesses::Guard::start(
+        ticket.clone(), &ep, archive.public(), archive.administrative_device(),
+    )?;
+    let book=membership::Book::open(&ticket,&archive,seed,ui.remember)?;
     let net = Network {
+        council: council.clone(),
+        issuer:book.as_ref().and_then(|b|b.signing_device()),
+        member_key:watch::channel(None).0,
         media: ui.media.clone(),
         fence: archive.graph.fence.clone(),
         chat_key: archive.credentials()?,
@@ -1743,8 +1958,30 @@ pub(super) async fn run(
         tcp_routes: Default::default(),
         bus,
     };
+    let mut custom = custom::Store::open_with_capacity(
+        &ticket,
+        opening,
+        archive.custom_signer(),
+        ui.remember,
+        capacity,
+    )?;
+    custom.issuer=net.issuer.clone();
+    custom.council = council;
+    if let Some(b)=&book && b.owner==archive.public(){
+        custom.reconcile(&ticket,b.current()?)?;
+    }
+    if let Some(b)=&book && b.owner!=archive.public(){
+        ui.require_member=true;
+        let _=ui.events.try_send(Output::Volunteer(format!(
+            "Čekám na schválení vlastníkem.\nProfil · {}\nZařízení · {}",
+            identity::fingerprint(&archive.public()), identity::fingerprint(&archive.device())
+        )));
+    }
+    room.capacity = custom.view.capacity();
     let mut mesh = Mesh {
-        custom: custom::Store::open(&ticket, opening, archive.custom_signer(), ui.remember)?,
+        admission: Default::default(),
+        membership:member_gate::Gate::new(book),
+        custom,
         archive,
         transfers: Default::default(),
         swarm: Default::default(),
@@ -1759,6 +1996,7 @@ pub(super) async fn run(
         peers: Default::default(),
         recovery: Default::default(),
         dialing: Default::default(),
+        failed_contacts: Default::default(),
         expected: Default::default(),
         hints: Default::default(),
         published: None,
@@ -1779,6 +2017,11 @@ pub(super) async fn run(
     // remains the invitation. A public lookup never carries room contents.
     let persistent = mesh.ui.persistent && ticket.direct();
     let reopen_legacy = mesh.ui.reopening && !ticket.direct();
+    if mesh.custom.view.blocked(mesh.archive.public(),md::BAN|md::KICK){
+        // A later signed lift may still arrive over the quarantined link.
+        mesh.ui.require_member=true;
+    }
+    let mut lookup: Option<tokio::task::JoinHandle<()>> = None;
     if persistent && !mesh.ui.require_member {
         mesh.publish()?;
         if udp && let Some(addr) = hint {
@@ -1790,7 +2033,7 @@ pub(super) async fn run(
                 )
                 .await
                 {
-                    let _ = probe.bus.send(Incoming::Found(list)).await;
+                    let _ = probe.bus.send(Incoming::Found(list.addresses)).await;
                 }
             });
         }
@@ -1830,18 +2073,21 @@ pub(super) async fn run(
                 continuity::discover(&ep, ticket).await
             }
         };
-        if public_network {
+        if public_network || mesh.membership.book.is_some() {
             let bus = mesh.net.bus.clone();
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 if let Ok(list) = discover.await {
-                    let _ = bus.send(Incoming::Found(list)).await;
+                    let _ = bus.send(Incoming::Found(list.addresses)).await;
                 }
             });
+            if mesh.membership.book.is_some() {
+                lookup = Some(task);
+            }
         } else {
             let list = tokio::select! {_=&mut stop=>return Ok(()),list=discover=>list?};
-            mesh.learn(list);
+            mesh.learn(list.addresses);
         }
-    } else if !joining {
+    } else if !joining && !mesh.ui.require_member {
         mesh.publish()?;
     }
     let video_events = mesh.ui.metrics.clone();
@@ -1849,11 +2095,10 @@ pub(super) async fn run(
     video_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut lookup: Option<tokio::task::JoinHandle<()>> = None;
     let mut seek = Instant::now() + Duration::from_millis(if cfg!(test) { 600 } else { 0 });
     let mut last_count = 0;
     let mut refresh = Instant::now() + Duration::from_secs(4);
-    let mut deadline = Instant::now() + Duration::from_secs(if public_network { 65 } else { 15 });
+    let mut deadline = Instant::now() + member_gate::deadline(&mesh.net.ticket,if public_network { 65 } else { 15 });
     let mut rescan = false;
     let mut job: Option<tokio::task::JoinHandle<Result<()>>> = None;
     let mut groups: Option<tokio::task::JoinHandle<Result<()>>> = None;
@@ -1875,6 +2120,7 @@ pub(super) async fn run(
     let mut applied = MediaIntent::default();
     let mut stale_inputs = 0usize;
     loop {
+        let lease = mesh.check_member_expiry()?;
         let desired = *mesh.ui.media.borrow_and_update();
         if desired != applied {
             // A lock may have been cleared before this worker ran. Discard
@@ -1890,6 +2136,7 @@ pub(super) async fn run(
         tokio::select! {
             _=&mut stop=>break,
             Ok(())=mesh.ui.media.changed()=>{},
+            _=async { if let Some(t) = lease { tokio::time::sleep_until(t).await; } }, if lease.is_some()=>continue,
             _=monitor.changed()=>{
                 // Preserve authenticated connections, media, room identity and
                 // the archive. Re-evaluate only address-dependent operations.
@@ -1903,15 +2150,15 @@ pub(super) async fn run(
                 next = now + Duration::from_secs(3);
                 group_start = now;
                 if mesh.published.is_none() {
-                    deadline = now + Duration::from_secs(if public_network {65} else {36});
+                    deadline = now + member_gate::deadline(&mesh.net.ticket,if public_network {65} else {36});
                 }
             }
             Some(incoming)=ep.accept(), if udp || !mesh.net.ticket.direct()=>{
                 let net=mesh.net.clone();
-                let roster=mesh.published.as_ref().map(|tx|tx.subscribe());
+                let roster=mesh.published.as_ref().filter(|_|mesh.membership.book.as_ref().is_none_or(|b|b.owner==mesh.archive.public())).map(|tx|tx.subscribe());
                 let server=mesh.advert.as_ref().map(|a|a.server.clone());
                 tokio::spawn(async move{
-                    let _=timeout(Duration::from_secs(10),async {
+                    let _=timeout(member_gate::deadline(&net.ticket,10),async {
                         let conn=incoming.await?;
                         if conn.alpn()==gossip::PROTOCOL {
                             return server.context("Soukromá místnost")?.answer(conn).await;
@@ -1927,7 +2174,7 @@ pub(super) async fn run(
             Some(incoming)=async{match &inner{Some(e)=>e.accept().await,None=>std::future::pending().await}}=>{
                 let net=mesh.net.clone();
                 tokio::spawn(async move{
-                    let _=timeout(Duration::from_secs(8),async{
+                    let _=timeout(member_gate::deadline(&net.ticket,8),async{
                         net.handshake(incoming.await?,false,true).await
                     }).await;
                 });
@@ -1944,6 +2191,10 @@ pub(super) async fn run(
                 }
                 match input {
                     Input::Rotate(request)=>{
+                        if mesh.net.ticket.anchor().is_some() {
+                            mesh.chat_error("Přístup mění vlastník v nabídce Členství a zařízení.");
+                            continue;
+                        }
                         if mesh.custom.unsaved(){
                             mesh.chat_error("Před změnou přístupu dokonči zápis nastavení.");
                             continue;
@@ -1980,21 +2231,32 @@ pub(super) async fn run(
                 mesh.flush_names();
                 mesh.flush_avatars();
                 mesh.flush_custom();
+                mesh.member_tick()?;
+                mesh.moderation_tick()?;
                 if mesh.state_pending || mesh.refresh_security() {mesh.state();}
                 let direct = mesh.net.ticket.direct();
                 mesh.recover_links(Instant::now(), udp || !direct)?;
-                let discover = reopen_legacy || ((persistent || mesh.recovery.interrupted) && mesh.published.is_some());
+                // Old and new administration use the same rendezvous. A stale
+                // announcement must not monopolize discovery before admission.
+                let retry_entry = direct && joining && mesh.membership.book.is_some()
+                    && mesh.published.is_none() && mesh.peers.is_empty()
+                    && mesh.dialing.is_empty() && mesh.admission.pending.is_empty();
+                let discover = retry_entry || reopen_legacy || ((persistent || mesh.recovery.interrupted) && mesh.published.is_some());
                 if mesh.peers.len() < last_count && discover {
                     if let Some(task) = lookup.take() { task.abort(); }
                     seek = Instant::now() + Duration::from_millis(rand::random_range(0..600));
                 }
                 last_count = mesh.peers.len();
-                if (udp || !direct) && (discover || rescan) && (mesh.ui.pair.is_none() || mesh.peers.is_empty()) && mesh.peers.len()+1<CAPACITY {
+                if (udp || !direct) && (discover || rescan) && (mesh.ui.pair.is_none() || mesh.peers.is_empty()) && mesh.peers.len()+1<mesh.room.capacity.0 {
                     let now=Instant::now();
                     if now>=seek && lookup.as_ref().is_none_or(|t|t.is_finished()) {
                         rescan=false;
                         let probe=mesh.net.clone();
-                        let known:Vec<_>=mesh.addresses().into_iter().map(|a|a.id).collect();
+                        let mut known:Vec<_>=mesh.addresses().into_iter().map(|a|a.id).collect();
+                        if retry_entry {
+                            mesh.failed_contacts.retain(|_,when| when.elapsed()<Duration::from_secs(40));
+                            known.extend(mesh.failed_contacts.keys().copied());
+                        }
                         let full=mesh.peers.is_empty() || mesh.recovery.missing();
                         seek=now+Duration::from_secs(if cfg!(test){1}else if full{14+rand::random_range(0..8)}else{60+rand::random_range(0..30)});
                         lookup=Some(tokio::spawn(async move{
@@ -2006,7 +2268,7 @@ pub(super) async fn run(
                                 }
                             };
                             if let Ok(Ok(list))=timeout(Duration::from_secs(if cfg!(test){2}else{36}),find).await{
-                                let _=probe.bus.send(Incoming::Found(list)).await;
+                                let _=probe.bus.send(Incoming::Found(list.addresses)).await;
                             }
                         }));
                     }
@@ -2018,7 +2280,7 @@ pub(super) async fn run(
                     mesh.sample_links(measured.elapsed());
                     measured=Instant::now();
                 }
-                if public_network{
+                if use_groups{
                     connected.send_replace(mesh.peers.iter().filter(|(_,peer)|peer.volunteer || !peer.quality.ready()).map(|(&id,_)|id).collect());
                     if groups.as_ref().is_some_and(|g|g.is_finished()){
                         let _=groups.take().unwrap().await;
@@ -2056,6 +2318,7 @@ pub(super) async fn run(
                 missing.retain(|a|mesh.peers.values().any(|p|p.neighbors.contains(&id(a.id))));
                 mesh.learn(missing);
                 if !reopen_legacy && mesh.published.is_none() && Instant::now()>deadline{
+                    if mesh.net.ticket.anchor().is_some(){bail!("Vstup se nepodařilo potvrdit. Vlastník musí být online a dostupný přes UDP.");}
                     if fixed{bail!("Připojení se nezdařilo. Zkontroluj stejnou adresu TCP uzlu BitWave 0.44.0 nebo novějšího u obou členů a dostupnost portu.");}
                     if public_network{bail!("Člen není dosažitelný. Při blokovaném UDP požádej člena o čerstvou pozvánku s funkčním TCP uzlem.");}
                     bail!("Členy místnosti se nepodařilo kontaktovat. Všichni členové potřebují BitWave 0.40.0 nebo novější se šifrováním obsahu.");
@@ -2066,7 +2329,7 @@ pub(super) async fn run(
                 }
                 if Instant::now()>=refresh && let Some(tx)=&mesh.published{
                     let list=mesh.addresses();
-                    tx.send_replace(list.clone());
+                    tx.send_replace(mesh.public_roster(&list));
                     mesh.roster(list);
                     if mesh.hub.as_ref().is_some_and(|h|h.forwarded!=mesh.room.forwarded_bytes){mesh.state();}
                     refresh=Instant::now()+Duration::from_secs(4);
@@ -2075,9 +2338,11 @@ pub(super) async fn run(
         }
     }
     // A close can race the last input already accepted by the UI.
+    mesh.room.leave_share();
     cmd.close();
     while let Ok(input) = cmd.try_recv() {
         if !rotated
+            && mesh.net.council.is_none()
             && mesh.archive.writable()
             && matches!(
                 input,

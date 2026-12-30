@@ -4,6 +4,8 @@
 use super::{Compressor, Duration, Instant, Pixels, Quality, Rc};
 use crate::metrics::{Metrics, RateMode};
 
+const COOLDOWN: Duration = Duration::from_secs(15);
+
 #[derive(Default)]
 pub(crate) struct Ladder {
     low: Option<Compressor>,
@@ -19,9 +21,17 @@ fn target(main: Quality, requested: u32) -> Option<Quality> {
 }
 impl Ladder {
     fn fail(&mut self) {
-        self.low = None;
-        self.ready = None;
-        self.retry = Some(Instant::now() + Duration::from_secs(15));
+        self.reset();
+        self.retry = Some(Instant::now() + COOLDOWN);
+    }
+    fn timeout(&mut self, now: Instant) {
+        // Drop the late reference chain immediately. Allow one restart
+        // at the next common keyframe, then back off on repeated stalls.
+        self.reset();
+        self.retry = Some(match self.retry {
+            Some(last) if now < last + COOLDOWN => now + COOLDOWN,
+            _ => now,
+        });
     }
     pub fn reset(&mut self) {
         self.low = None;
@@ -85,14 +95,18 @@ impl Ladder {
         }
         match low.poll(&self.metrics) {
             Ok(Some((data, _))) if !data.is_empty() => self.ready = Some(data),
-            Ok(None)
+            Ok(None) => {
                 if low
                     .jobs
                     .front()
-                    .is_some_and(|p| p.start.elapsed() < low.quality.period() * 2)
-                    && low.arm().is_ok() =>
-            {
-                return true;
+                    .is_some_and(|p| p.submitted.elapsed() >= low.quality.period() * 2)
+                {
+                    self.timeout(Instant::now());
+                } else if low.arm().is_ok() {
+                    return true;
+                } else {
+                    self.fail();
+                }
             }
             _ => self.fail(),
         }
@@ -108,6 +122,24 @@ impl Ladder {
         low[..4].copy_from_slice(&main[..4]);
         Some(low)
     }
+}
+#[test]
+fn secondary_timeout_allows_one_keyframe_retry_then_backs_off() {
+    let now = Instant::now();
+    let mut ladder = Ladder {
+        low: Some(Compressor::new(Quality::default()).unwrap()),
+        ready: Some(vec![1]),
+        ..Default::default()
+    };
+    ladder.timeout(now);
+    assert!(!ladder.active() && ladder.ready.is_none());
+    assert_eq!(ladder.retry, Some(now));
+    let next = now + Duration::from_secs(1);
+    ladder.timeout(next);
+    assert_eq!(ladder.retry, Some(next + COOLDOWN));
+    let recovered = next + 2 * COOLDOWN;
+    ladder.timeout(recovered);
+    assert_eq!(ladder.retry, Some(recovered));
 }
 #[test]
 fn missed_conversion_does_not_trigger_a_hardware_cooldown() {

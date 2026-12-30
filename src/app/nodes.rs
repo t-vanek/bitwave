@@ -193,7 +193,7 @@ impl BitWave {
             }
             ui.collapsing("Provoz vlastního TCP uzlu",|ui|{
         ui.label("Uzel musí být dostupný na TCP 42541. Pro soukromé použití předej adresu členům. Zveřejnění v DHT nabídne uzel ostatním i pro skupinové spojení.");
-        ui.label("Sdílený limit je 32 Mb/s. Skupinový uzel propojí až 10 členů místnosti. Starší režim podporuje dvě dvojice. Uzel běží i po opuštění místnosti až do zastavení nebo ukončení aplikace.");
+        ui.label("Sdílený limit je 32 Mb/s. Skupinový uzel propojuje členy místnosti podle dostupné kapacity uzlu. Starší režim podporuje dvě dvojice. Uzel běží i po opuštění místnosti až do zastavení nebo ukončení aplikace.");
         ui.add_space(8.);
         if let Some(service) = &self.nodes.service {
             ui.label(service.status());

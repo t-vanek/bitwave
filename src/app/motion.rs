@@ -256,7 +256,7 @@ impl BitWave {
         if volume == 0
             && self.call.is_none()
             && !self.alerts.hidden
-            && self.effects.output.running_on(&self.ports.speaker)
+            && self.effects.output.running_on(self.playback_port())
         {
             let now = Instant::now();
             let stop = *self
@@ -271,7 +271,7 @@ impl BitWave {
             self.effects.stop_at = None;
         }
         self.effects.output.update(
-            &self.ports.speaker,
+            self.auto_audio.port(&self.ports.speaker),
             standalone.then_some(&bus),
             &self.voice_settings,
         );
@@ -285,6 +285,7 @@ impl BitWave {
     }
     pub(super) fn drift_audible(&self) -> bool {
         !self.voice_settings.silent()
+            && !self.voice_settings.waiting_for_output()
             && self.effects.output.error().is_none()
             && self.drift_bus().audible()
     }

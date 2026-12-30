@@ -357,36 +357,7 @@ impl BitWave {
             };
             rect(x + 69., y - 22., end - x - 69., 44.)
         };
-        let (_, status, tint) = self.connection_status();
-        let hit = ui
-            .interact(profile, ui.id().with("profile"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        hit.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Profil v místnosti")
-        });
-        let (fill, edge) = controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
-        panel(&p, profile, 1, fill, edge);
-        let at = profile.left_center() + vec2(20., 0.);
-        let image = self.room.members[&me]
-            .profile
-            .and_then(|key| self.media.names.avatar(&key));
-        if !self.media.portraits.draw(ui, at, 36., image) {
-            avatar_sized(&p, at, &self.name, me, 36.);
-        }
-        controls::reveal(&p, &hit, profile);
-        let dot = at + vec2(15., 14.);
-        p.circle_filled(dot, 6.5, c.bg);
-        p.circle_filled(dot, 5., tint);
-        if !mini {
-            fit_text(&p, profile.with_min_x(at.x + 29.), &self.name, 15., c.text);
-        }
-        if hit
-            .on_hover_text(format!("{} · Profil v místnosti\n{status}", self.name))
-            .clicked()
-        {
-            self.open_tab(Tab::Room);
-            self.preferences.editor.section = personal::Section::Badge;
-        }
+        self.profile_button(ui, profile, me);
         if in_call {
             return;
         }
@@ -395,49 +366,49 @@ impl BitWave {
         } else {
             button(feet.right() - 24., y)
         };
-        let muted = self.voice_settings.silent();
-        let title = if muted {
-            "Zapnout poslech"
-        } else {
-            "Vypnout poslech hovoru, sdílení a pozadí"
-        };
-        let listening = button_response(ui, audio, "", None, Color32::TRANSPARENT, c.text);
-        listening.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
-        if listening.on_hover_text(title).clicked() {
+        if listening_switch(ui, audio, self.listening(), Color32::TRANSPARENT) {
             self.toggle_sound();
         }
-        headphones(&p, audio.center(), muted);
     }
 }
 
-pub(super) fn headphones(p: &Painter, at: Pos2, muted: bool) {
-    let line = Stroke::new(
-        1.45_f32,
-        if muted {
-            swatch().danger
-        } else {
-            swatch().text
-        },
-    );
-    p.add(Shape::line(
-        (0..=18)
-            .map(|i| {
-                let a = i as f32 * std::f32::consts::PI / 18.;
-                at + vec2(a.cos() * 8.5, -a.sin() * 8.5)
-            })
-            .collect(),
-        line,
-    ));
-    for offset in [-6.6, 6.6] {
-        p.rect_stroke(
-            Rect::from_center_size(at + vec2(offset, 4.), vec2(4., 8.)),
-            1,
-            line,
-            StrokeKind::Middle,
-        );
+pub(super) fn listening_switch(ui: &mut Ui, r: Rect, state: voice::Listening, bg: Color32) -> bool {
+    let hit = button_response(ui, r, "", None, bg, swatch().text);
+    hit.widget_info(|| {
+        WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), !state.muted, "Poslech")
+    });
+    listening_icon(ui.painter(), r, state.icon(), state.silent());
+    state.link.badge(ui.painter(), r);
+    if state.device_muted || state.waiting {
+        device_badge(ui.painter(), r);
     }
+    hit.on_hover_text(state.hint()).clicked()
+}
+
+pub(super) fn device_badge(p: &Painter, r: Rect) {
+    let at = r.right_top() + vec2(-7., 7.);
+    p.circle_filled(at, 5., AMBER);
+    p.line_segment(
+        [at - vec2(0., 2.8), at + vec2(0., 0.3)],
+        Stroke::new(1.6_f32, Color32::BLACK),
+    );
+    p.circle_filled(at + vec2(0., 2.4), 0.9, Color32::BLACK);
+}
+
+pub(super) fn listening_icon(p: &Painter, r: Rect, glyph: Icon, muted: bool) {
+    let c = swatch();
+    let at = r.center() - vec2(0., 2.);
+    icon(p, at, glyph, if muted { c.danger } else { c.text });
+    p.rect_filled(
+        Rect::from_center_size(r.center_bottom() - vec2(0., 4.5), vec2(16., 3.)),
+        2,
+        if muted { c.danger } else { c.accent },
+    );
     if muted {
-        p.line_segment([at - vec2(10., 10.), at + vec2(10., 10.)], line);
+        p.line_segment(
+            [at - vec2(10., 10.), at + vec2(10., 10.)],
+            Stroke::new(1.6_f32, c.danger),
+        );
     }
 }
 

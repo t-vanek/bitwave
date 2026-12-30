@@ -230,7 +230,11 @@ impl Entry {
     }
 }
 impl Archive {
+    #[cfg(test)]
     pub fn response(&self, ids: Vec<Hash>) -> Result<Response> {
+        self.room_response(ids,&custom::Board::default())
+    }
+    pub fn room_response(&self,ids:Vec<Hash>,board:&custom::Board)->Result<Response>{
         ensure!(valid(&ids));
         let mut entries = vec![];
         let mut size = 0;
@@ -238,7 +242,8 @@ impl Archive {
             let entry = self
                 .entries
                 .iter()
-                .find(|e| e.hash == *id || e.document == *id);
+                .find(|e| e.hash == *id || e.document == *id)
+                .filter(|e|!board.hidden(*e.author.as_bytes(),e.id));
             let len = entry.map_or(0, |e| e.size);
             if size + len > PAGE_BYTES {
                 break;

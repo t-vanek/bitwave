@@ -163,12 +163,14 @@ fn choose_button(
     id: Id,
     r: Rect,
     label: &str,
-    selected: bool,
-    number: usize,
+    view: &Visible,
+    index: usize,
     tab: bool,
-    badge: Badge,
-    motion: bool,
 ) -> bool {
+    let id = id.with(("suggest", view.stamp, index));
+    let selected = view.selected == index;
+    let number = index + 1;
+    let badge = badge(view.offer.at(index));
     let theme = swatch();
     let hit = ui
         .interact(r, id, Sense::click())
@@ -190,7 +192,7 @@ fn choose_button(
         )
     });
     let p = ui.painter();
-    let t = if motion && ui.style().animation_time > 0. {
+    let t = if view.motion && ui.style().animation_time > 0. {
         ui.ctx().animate_bool_with_time(
             id.with("select"),
             selected,
@@ -365,8 +367,7 @@ pub(in crate::app) fn begin(ui: &mut Ui, id: Id, row: Rect, value: &str) -> Inte
     );
     let mut x = r.left();
     let y = r.center().y;
-    let choice_badge = |i: usize| badge(view.offer.at(i));
-    let badge = choice_badge(view.selected);
+    let badge = badge(view.offer.at(view.selected));
     if r.width() > 255. && (n == 1 || r.width() >= 285.) {
         let slot = rect(x, r.top(), 28., r.height());
         icon(&p, pos2(x + 13., y), badge.icon, badge.color);
@@ -426,17 +427,7 @@ pub(in crate::app) fn begin(ui: &mut Ui, id: Id, row: Rect, value: &str) -> Inte
             let sel = i == view.selected;
             let width = w + if sel { 43. } else { 0. };
             let slot = rect(x, r.top(), width - 3., r.height());
-            if choose_button(
-                ui,
-                id.with(("suggest", view.stamp, i)),
-                slot,
-                &labels[i],
-                sel,
-                i + 1,
-                sel,
-                choice_badge(i),
-                view.motion,
-            ) {
+            if choose_button(ui, id, slot, &labels[i], &view, i, sel) {
                 view.selected = i;
                 action.accept = true;
                 action.clicked = true
@@ -484,14 +475,12 @@ pub(in crate::app) fn begin(ui: &mut Ui, id: Id, row: Rect, value: &str) -> Inte
         }
         if choose_button(
             ui,
-            id.with(("suggest", view.stamp, view.selected)),
+            id,
             rect(x, r.top(), width, r.height()),
             &labels[view.selected],
-            true,
-            view.selected + 1,
+            &view,
+            view.selected,
             width > 105.,
-            choice_badge(view.selected),
-            view.motion,
         ) {
             action.accept = true;
             action.clicked = true
@@ -524,11 +513,7 @@ fn ghost(out: &TextEditOutput, value: &str, offer: &Offer, selected: usize) {
         .with_clip_rect(out.text_clip_rect);
     // The full proposal is already available in the strip. Never paint a
     // detached ellipsis or a clipped end of the word on the next line.
-    let first = rest
-        .trim_start()
-        .split_whitespace()
-        .next()
-        .unwrap_or_default();
+    let first = rest.split_whitespace().next().unwrap_or_default();
     let first_width = p
         .layout_no_wrap(first.to_owned(), FontId::proportional(16.), swatch().sub)
         .size()

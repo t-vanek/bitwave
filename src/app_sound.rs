@@ -94,10 +94,10 @@ fn mix(packet: &mut [u8], effects: crate::video::ShareEffects) {
         return;
     }
     let level = i32::from(effects.volume.min(200));
-    for frame in packet.chunks_exact_mut(4) {
+    for frame in packet.as_chunks_mut::<4>().0 {
         let l = i16::from_le_bytes([frame[0], frame[1]]) as i32;
         let r = i16::from_le_bytes([frame[2], frame[3]]) as i32;
-        for (out, sample) in frame.chunks_exact_mut(2).zip([l, r]) {
+        for (out, sample) in frame.as_chunks_mut::<2>().0.iter_mut().zip([l, r]) {
             let v = if effects.mono { (l + r) / 2 } else { sample };
             out.copy_from_slice(&((v * level / 100).clamp(-32768, 32767) as i16).to_le_bytes());
         }
@@ -234,11 +234,11 @@ impl Track {
         let now = std::time::Instant::now();
         let mut state = self.0.lock().unwrap();
         if let Some(stream) = &mut state.opus {
-            if !stream.push(seq, data, now) {
+            if !stream.push_timed(seq, data, now, stamp) {
                 return;
             }
         } else if let Some(mut stream) = opus::Stream::new(opus::SOUND)
-            && stream.push(seq, data, now)
+            && stream.push_timed(seq, data, now, stamp)
         {
             state.pcm = VecDeque::with_capacity(960);
             state.opus = Some(stream);
@@ -270,6 +270,27 @@ impl Track {
             ]
         }));
     }
+
+    // A recorder owns a separate track so muting the speakers or changing
+    // the playback volume never alters the recorded application audio.
+    pub(crate) fn record_block(&self, seq: Option<u16>, data: &[u8]) -> Option<([u8; BYTES], Option<u64>)> {
+        if data.len() == LEGACY {
+            self.push(data);
+        } else {
+            self.push_opus(seq?, data.to_vec());
+        }
+        let mut state = self.0.lock().unwrap();
+        if !state.fill(0) || state.pcm.len() < 960 {
+            return None;
+        }
+        let mut pcm = [0; BYTES];
+        let samples = pcm.as_chunks_mut::<2>().0;
+        for (out, sample) in samples.iter_mut().zip(state.pcm.drain(..960).flatten()) {
+            out.copy_from_slice(&((sample * 32768.) as i16).to_le_bytes());
+        }
+        let stamp = state.opus.as_ref().and_then(|stream| stream.rendered_at);
+        Some((pcm, stamp))
+    }
     #[cfg(test)]
     pub fn len(&self) -> usize {
         let state = self.0.lock().unwrap();
@@ -298,12 +319,14 @@ impl Track {
         }(&device, &config.into(), self.clone(), error, tap, controls)?;
         stream.play()?;
         Ok(Playback {
+            output: crate::audio::Output::new(&device),
             _stream: stream,
             errors,
         })
     }
 }
 pub struct Playback {
+    pub(crate) output: crate::audio::Output,
     _stream: Stream,
     pub errors: mpsc::Receiver<String>,
 }
@@ -400,6 +423,26 @@ fn stereo_timing_survives_reordering_and_has_bounded_effect() {
     assert!(opus::with_timestamp(&[opus::VOICE, 2], 1).is_none());
     track.clear();
     assert!(track.0.lock().unwrap().anchor.is_none());
+}
+
+#[test]
+fn recording_block_uses_only_application_audio() {
+    let track = Track::default();
+    for _ in 0..3 {
+        assert!(track.record_block(None, &[7; LEGACY]).is_none());
+    }
+    assert_eq!(track.record_block(None, &[7; LEGACY]).unwrap(), ([7; BYTES], None));
+    let mut tx = opus::Senders::default();
+    let mut decoded = false;
+    for seq in 0..5 {
+        let packet = tx.encode(&[6; BYTES], opus::SOUND).unwrap();
+        let timed = opus::with_timestamp(&packet, 123 + u64::from(seq) * 20_000).unwrap();
+        if let Some((block, captured)) = track.record_block(Some(seq), &timed) {
+            assert_eq!(captured, Some(123 + u64::from(seq - 1) * 20_000));
+            decoded |= block.iter().any(|b| *b != 0);
+        }
+    }
+    assert!(decoded);
 }
 
 #[test]

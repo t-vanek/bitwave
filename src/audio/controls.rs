@@ -68,6 +68,7 @@ pub struct Controls {
     pub(crate) mix: Mutex<super::MixSettings>,
     pub(crate) health: Mutex<super::MicIssue>,
     silent: std::sync::atomic::AtomicBool,
+    waiting_for_output: std::sync::atomic::AtomicBool,
     flags: AtomicU8,
     pub level: AtomicU8,
     pub microphone: AtomicU8,
@@ -84,6 +85,7 @@ impl Default for Controls {
             health: Mutex::default(),
             mix: Mutex::default(),
             silent: Default::default(),
+            waiting_for_output: Default::default(),
             flags: AtomicU8::new(0),
             level: AtomicU8::new(0),
             microphone: AtomicU8::new(100),
@@ -100,6 +102,13 @@ impl Controls {
     }
     pub fn set_silent(&self, mute: bool) {
         self.silent.store(mute, Ordering::Relaxed);
+    }
+    // Keep an unavailable route separate from the user's mute switch.
+    pub(crate) fn wait_for_output(&self, waiting: bool) {
+        self.waiting_for_output.store(waiting, Ordering::Release);
+    }
+    pub(crate) fn waiting_for_output(&self) -> bool {
+        self.waiting_for_output.load(Ordering::Acquire)
     }
     pub(crate) fn apply_room(&self, room: RoomAudio) {
         let store = |value: &AtomicU8, next| {
@@ -151,7 +160,7 @@ impl Controls {
         }
     }
     pub fn output_gain(&self) -> f32 {
-        if self.silent() {
+        if self.silent() || self.waiting_for_output() {
             return 0.;
         }
         f32::from(Self::gain(&self.room_output, &self.volume).min(100)) / 100.

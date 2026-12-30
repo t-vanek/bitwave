@@ -57,6 +57,8 @@ enum Route {
     Public(PublicRoom),
     Protected(password::Envelope),
     Managed(Box<epoch::Access>),
+    Members(Box<membership::Anchor>),
+    Certified(Box<succession::Certificate>),
     // Contacts have no importable or exportable invitation.
     #[serde(skip)]
     Pair,
@@ -71,10 +73,13 @@ impl Ticket {
                 | Route::Public(_)
                 | Route::Protected(_)
                 | Route::Managed(_)
+                | Route::Members(_)
+                | Route::Certified(_)
         )
     }
     fn live_only(&self) -> bool {
         matches!(self.1, Route::Live)
+            || self.anchor().is_some_and(|a| a.live)
             || self.envelope().is_some_and(|e| e.live_only)
             || self.listing().is_some_and(|room| room.live_only)
     }
@@ -98,6 +103,7 @@ impl Ticket {
     }
 }
 pub(crate) mod autonet;
+pub(crate) mod witnesses;
 mod bootstrap;
 pub(crate) mod content;
 mod dht;
@@ -119,6 +125,8 @@ mod gossip;
 pub mod history;
 pub mod identity;
 mod mesh;
+pub(crate) mod membership;
+pub(crate) mod succession;
 pub mod nearby;
 mod password;
 mod public_rooms;
@@ -132,6 +140,8 @@ pub enum Input {
     Confirm(archive::Hash, Vec<receipts::Receipt>, bool),
     RetryPost(receipts::Revision),
     Settings(Box<custom::Edit>),
+    Moderate(Box<custom::moderation::Command>),
+    Membership(Box<membership::Command>),
     File(Box<crate::files::Request>, crate::files::Work),
     Social(Option<social::Profile>, social::Signal),
     Rotate(epoch::Request),
@@ -167,6 +177,8 @@ pub enum Input {
     Stats(stdq::Sender<(usize, u64)>),
     #[cfg(test)]
     VideoBudget(Id, u64, bool),
+    #[cfg(test)]
+    HoldRecordingInfo(bool, stdq::Sender<()>),
     Screen(Frame),
     ScreenPair(Frame, Frame),
     Image(String, Frame),
@@ -201,6 +213,7 @@ impl Input {
     }
 }
 pub enum Output {
+    Membership(Arc<membership::View>),
     Settings(Arc<custom::Board>),
     Social(social::Profile, social::Signal),
     Rotated(String),
@@ -229,7 +242,9 @@ pub enum Output {
 struct MediaIntent {
     listening: bool,
     mic: bool,
-    share_sound: Option<bool>,
+    // Audio and recording permission belong to the same explicit request.
+    share: Option<(bool, bool)>,
+    recording_change: Option<(u64, u64, bool)>,
     share_revision: u64,
     locked: bool,
     lock_epoch: u64,
@@ -239,7 +254,8 @@ impl MediaIntent {
     // Cancel an unconfirmed request even while the old HWND is closing and
     // normal media actions are blocked. Never re-open the capture gate here.
     fn cancel_share(&mut self) -> bool {
-        if self.share_sound.take().is_none() {
+        self.recording_change = None;
+        if self.share.take().is_none() {
             return false;
         }
         self.share_revision = self.share_revision.wrapping_add(1);
@@ -252,7 +268,7 @@ fn cancel_share_preserves_voice_and_never_opens_a_closed_gate() {
     let (intent, rx) = watch::channel(MediaIntent {
         locked: true,
         listening: true,
-        share_sound: Some(true),
+        share: Some((true, true)),
         share_revision: 9,
         ..Default::default()
     });
@@ -260,7 +276,7 @@ fn cancel_share_preserves_voice_and_never_opens_a_closed_gate() {
     assert!(intent.send_if_modified(MediaIntent::cancel_share));
     let now = *rx.borrow();
     assert!(now.locked && now.listening && !now.mic);
-    assert_eq!(now.share_sound, None);
+    assert_eq!(now.share, None);
     assert_eq!(now.share_revision, old.share_revision + 1);
     assert!(!intent.send_if_modified(MediaIntent::cancel_share));
 }
@@ -346,6 +362,25 @@ impl Session {
     }
 
     pub fn action(&self, action: Action) -> bool {
+        self.action_with_recording(action, false)
+    }
+
+    pub fn request_share(&self, sound: bool, recording_allowed: bool) -> bool {
+        let action = if sound { Action::ShareWithSound } else { Action::Share(true) };
+        self.action_with_recording(action, recording_allowed)
+    }
+
+    pub fn set_recording_allowed(&self, info: &RecordingInfo, allowed: bool) {
+        self.media.send_if_modified(|intent| {
+            if intent.locked || intent.share.is_none() {
+                return false;
+            }
+            intent.recording_change = Some((info.stream, info.revision, allowed));
+            true
+        });
+    }
+
+    fn action_with_recording(&self, action: Action, recording_allowed: bool) -> bool {
         if self.tx.is_closed() {
             return false;
         }
@@ -359,10 +394,11 @@ impl Session {
                 m.mic = listening && mic;
             }),
             Action::Share(_) | Action::ShareWithSound => self.media.send_modify(|m| {
+                m.recording_change = None;
                 m.share_revision = m.share_revision.wrapping_add(1);
-                m.share_sound = match action {
-                    Action::Share(true) => Some(false),
-                    Action::ShareWithSound => Some(true),
+                m.share = match action {
+                    Action::Share(true) => Some((false, recording_allowed)),
+                    Action::ShareWithSound => Some((true, recording_allowed)),
                     _ => None,
                 };
             }),
@@ -433,10 +469,12 @@ impl Session {
             RoomOptions::Pair { owner, peer, .. } => Some((*owner, *peer)),
             _ => None,
         };
+        #[cfg(test)]
+        let recovery_root=if remember && succession::storage(){succession::root().ok()}else{None};
         let ui = Ui {
             pair,
             #[cfg(test)]
-            pair_signer: pair.map(|_| identity::profile_key().unwrap()),
+            pair_signer: (pair.is_some()||recovery_root.is_some()).then(|| identity::profile_key().unwrap()),
             media: controls,
             seeds: bootstrap::Seeds {
                 active: relays.clone(),
@@ -456,6 +494,8 @@ impl Session {
         };
         let (cancel, stop) = oneshot::channel();
         std::thread::spawn(move || {
+            #[cfg(test)]
+            succession::test_storage(recovery_root);
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -549,13 +589,15 @@ fn parse_ticket(text: &str) -> Result<Ticket> {
     Ok(parse_invite(text)?.0)
 }
 fn parse_invite(text: &str) -> Result<(Ticket, volunteer::Catalog)> {
-    ensure!(text.len() <= 8192, "Pozvánka je příliš dlouhá.");
+    ensure!(text.len() <= succession::MAX_CODE, "Pozvánka je příliš dlouhá.");
     let text = text.trim();
     let code = text
         .strip_prefix("oz5-")
         .or_else(|| text.strip_prefix("oz4-"))
         .context("Vlož celou pozvánku do místnosti BitWave.")?;
     let (ticket, group) = bootstrap::decode(&B64.decode(code)?)?;
+    if let Some(a) = ticket.anchor() { ensure!(a.key()? == ticket.0, "Neplatná žádost o vstup."); }
+    succession::verify(&ticket)?;
     ensure!(
         ticket.envelope().is_none(),
         "Použij chráněnou pozvánku bw1-."
@@ -585,6 +627,12 @@ async fn run(
     // This runs on the session thread before opening the mesh, DHT or archive.
     let joining = nearby.is_some() || invite.is_some();
     ensure!(ui.pair.is_none() || !joining);
+    let capacity = if joining {
+        RoomCapacity::default()
+    } else {
+        options.capacity()
+    };
+    ensure!(capacity.valid(), "Neplatná kapacita místnosti.");
     let (ticket, hint) = if let Some(target) = nearby {
         target.join()?
     } else if let Some(code) = invite {
@@ -625,14 +673,16 @@ async fn run(
         epoch::resume(&mut ticket)?;
     }
     epoch::admit(&ticket, ui.remember)?;
+    let control_lock = succession::lock(&ticket)?;
+    succession::resume(&mut ticket)?;
     mesh::run(
         name,
-        (ticket, joining, opening),
+        (ticket, joining, opening, capacity),
         hint,
         ui,
         cmd,
         stop,
-        storage_guard,
+        (control_lock,storage_guard),
     )
     .await
 }
@@ -673,7 +723,7 @@ struct Feedback {
 impl Feedback {
     fn decode(tail: &[u8]) -> Option<Self> {
         let data = tail.strip_prefix(b"QOS1")?;
-        if data.len() > 128 || *data.first()? as usize >= CAPACITY {
+        if data.len() > 32 + 8 * (CAPACITY - 1) || *data.first()? as usize >= CAPACITY {
             return None;
         }
         let (report, rest) = postcard::take_from_bytes::<Self>(data).ok()?;
@@ -722,6 +772,10 @@ impl VideoCursor {
     }
 }
 enum Extension {
+    RecordingReady,
+    RecordingStopped(u64, u64),
+    RecordingInfo(RecordingInfo),
+    RecordingActivity(u64, u64, u64, RecordingAction),
     PreferCodec(crate::video::VideoCodec),
     CodecRates(crate::video::VideoCodec, [u8; 8]),
     Opus,
@@ -732,6 +786,8 @@ enum Extension {
     Delivery(Delivery),
     Receipts(Vec<receipts::Receipt>),
     Settings(Arc<custom::Record>),
+    Moderation(Vec<u8>),
+    Membership(Vec<u8>),
     Social(social::Signal),
     Quality(Feedback),
     Hybrid(Vec<iroh::EndpointId>),
@@ -785,6 +841,9 @@ fn pressure_expires_and_screen_pairs_are_guarded() {
         Some(Extension::TimedMedia)
     ));
     assert!(Extension::decode(b"AV93x").is_none());
+    assert!(Extension::decode(b"REC1").is_none());
+    assert!(Extension::decode(b"REC4").is_none());
+    assert!(Extension::decode(b"RCA4").is_none());
 }
 impl<T> Link<T> {
     fn control(&self, msg: T) {
@@ -834,8 +893,25 @@ fn link<T: Serialize + Send + Sync + 'static>(
                 Some(Extension::CodecRates(kind, rates)) => {
                     postcard::to_allocvec(&(msg, *b"VCR1", kind, rates))
                 }
+                Some(Extension::RecordingReady) => postcard::to_allocvec(&(msg, *b"RCR4")),
+                Some(Extension::RecordingStopped(stream, revision)) =>
+                    postcard::to_allocvec(&(msg, *b"RCS4", stream, revision)),
+                Some(Extension::RecordingInfo(info)) => postcard::to_allocvec(&(msg, *b"REC4", info)),
+                Some(Extension::RecordingActivity(stream, revision, turn, action)) => {
+                    postcard::to_allocvec(&(msg, *b"RCA4", stream, revision, turn, action))
+                }
                 Some(Extension::Opus) => postcard::to_allocvec(&(msg, *b"OPU1")),
                 Some(Extension::TimedMedia) => postcard::to_allocvec(&(msg, *b"AV93")),
+                Some(Extension::Membership(payload))=>{
+                    let mut bytes=postcard::to_allocvec(&(msg,*b"MBR1")).unwrap();
+                    bytes.extend(payload);
+                    Ok(bytes)
+                }
+                Some(Extension::Moderation(payload)) => {
+                    let mut bytes=postcard::to_allocvec(&(msg,*b"MOD1")).unwrap();
+                    bytes.extend(payload);
+                    Ok(bytes)
+                }
                 Some(Extension::Clock(pulse)) => postcard::to_allocvec(&(msg, *b"CLK1", pulse)),
                 Some(Extension::Settings(record)) => {
                     postcard::to_allocvec(&(msg, *b"RMS1", record.as_ref()))
@@ -983,10 +1059,26 @@ impl Extension {
                     _ => None,
                 }
             }
+            b"RCR4" if bytes.is_empty() => Some(Self::RecordingReady),
+            b"RCS4" if bytes.len() <= 20 => {
+                let ((stream, revision), rest) = postcard::take_from_bytes::<(u64, u64)>(bytes).ok()?;
+                rest.is_empty().then_some(Self::RecordingStopped(stream, revision))
+            }
+            b"REC4" if bytes.len() <= 38 => {
+                let (info, rest) = postcard::take_from_bytes::<RecordingInfo>(bytes).ok()?;
+                (rest.is_empty() && (info.allowed || info.recorder.is_none()) && (!info.waiting || info.recorder.is_some()))
+                    .then_some(Self::RecordingInfo(info))
+            }
+            b"RCA4" if bytes.len() <= 32 => {
+                let ((stream, revision, turn, action), rest) = postcard::take_from_bytes::<(u64, u64, u64, RecordingAction)>(bytes).ok()?;
+                rest.is_empty().then_some(Self::RecordingActivity(stream, revision, turn, action))
+            }
             b"OPU1" if bytes.is_empty() => Some(Self::Opus),
             b"AV93" if bytes.is_empty() => Some(Self::TimedMedia),
             b"CLK1" => crate::metrics::clock::Pulse::decode(bytes).map(Self::Clock),
             b"RMS1" => custom::Record::decode(bytes).map(|r| Self::Settings(Arc::new(r))),
+            b"MBR1" => Some(Self::Membership(bytes.to_vec())),
+            b"MOD1" => Some(Self::Moderation(bytes.to_vec())),
             b"ACK1" => receipts::Receipt::decode(bytes).map(Self::Receipts),
             b"SOC1" => social::Signal::decode(tail).map(Self::Social),
             b"VRC1" => Delivery::decode(bytes).map(Self::Delivery),

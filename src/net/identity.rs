@@ -342,6 +342,15 @@ fn transaction<T>(change: impl FnOnce(&mut Vault) -> Result<(T, bool)>) -> Resul
         .map_err(|_| anyhow::anyhow!("Chyba kontaktů."))? = v.contacts.keys().copied().collect();
     Ok(value)
 }
+pub(super) fn existing_profile()->Result<hybrid::Signer>{
+    #[cfg(test)]
+    { profile_key() }
+    #[cfg(not(test))]
+    transaction(|v|{
+        let root=v.root.as_ref().context("Nejdřív obnov identitu na kartě Záloha.")?;
+        Ok((v.signer(root)?,false))
+    })
+}
 pub fn view() -> Result<View> {
     transaction(|v| Ok((v.view(), false)))
 }

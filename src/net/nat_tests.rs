@@ -92,7 +92,11 @@ async fn restricted_nat_dht_to_quic() -> Result<()> {
         &EndpointAddr::new(source.id()).with_ip_addr(dead.local_addr()?),
     )
     .await?;
-    let (_live, roster) = watch::channel(vec![route_a.clone()]);
+    let contacts = continuity::Roster {
+        addresses: vec![route_a.clone()],
+        capacity: RoomCapacity::default(),
+    };
+    let (_live, roster) = watch::channel(contacts.clone());
     let (events, progress) = stdq::sync_channel(12);
     let host_ep = source.clone();
     let service =
@@ -125,7 +129,7 @@ async fn restricted_nat_dht_to_quic() -> Result<()> {
     let accept = async {
         let conn = source.accept().await.context("closed")?.await?;
         ensure!(conn.alpn() == PROTOCOL);
-        continuity::answer(conn, key, vec![route_a.clone()]).await?;
+        continuity::answer(conn, key, contacts).await?;
         let conn = source.accept().await.context("closed")?.await?;
         ensure!(conn.alpn() == ALPN);
         let (mut tx, mut rx) = conn.accept_bi().await?;
@@ -139,7 +143,8 @@ async fn restricted_nat_dht_to_quic() -> Result<()> {
     let join = async {
         let list = client
             .find(&visitor, Arc::new(Ticket(key, Route::Dht)), true)
-            .await?;
+            .await?
+            .addresses;
         ensure!(list.as_slice() == std::slice::from_ref(&route_a));
         let conn = visitor.connect(list[0].clone(), ALPN).await?;
         let (mut tx, mut rx) = conn.open_bi().await?;

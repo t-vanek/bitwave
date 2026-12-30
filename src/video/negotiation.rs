@@ -28,6 +28,22 @@ pub struct Caps {
     pub hdr_display: bool,
     pub tone_map: bool,
 }
+
+// Probing the encoder opens a hardware session per size, colour and FPS.
+// Reuse a successful local result for the same offer and adapter binding.
+// A new survey still asks every viewer, including its current HDR state.
+#[derive(Clone, Copy)]
+struct LocalRates {
+    epoch: u64,
+    offer: Offer,
+    caps: Caps,
+}
+
+impl LocalRates {
+    fn matches(self, epoch: u64, offer: Offer) -> bool {
+        self.epoch == epoch && self.offer == offer
+    }
+}
 impl Offer {
     pub fn new(native: (u32, u32), mut q: Quality) -> Self {
         if q.encoder == super::EncoderChoice::Cpu && q.encoder.supports(q.codec) {
@@ -100,14 +116,42 @@ impl Offer {
             })
     }
     pub fn probe(self, encode: bool) -> Caps {
-        let mut caps = Caps::default();
-        if !self.valid() {
-            return caps;
+        if !self.valid() || av1::device_lost() {
+            return Caps::default();
         }
+        if !encode {
+            return Caps {
+                hdr_display: self.color == Color::Hdr10 && av1::hdr_active(),
+                tone_map: true,
+                ..self.probe_rates(false)
+            };
+        }
+        static ENCODER: Mutex<Option<LocalRates>> = Mutex::new(None);
+        let epoch = av1::adapter_epoch();
+        if let Some(hit) = ENCODER
+            .lock()
+            .unwrap()
+            .filter(|entry| entry.matches(epoch, self))
+        {
+            return hit.caps;
+        }
+        let caps = self.probe_rates(true);
+        if self.select(caps, &[]) == Some(self)
+            && epoch == av1::adapter_epoch()
+            && !av1::device_lost()
+        {
+            *ENCODER.lock().unwrap() = Some(LocalRates {
+                epoch,
+                offer: self,
+                caps,
+            });
+        }
+        caps
+    }
+    fn probe_rates(self, encode: bool) -> Caps {
+        let mut caps = Caps::default();
         // Hold the adapter across all the probes on a headless client.
         let _keep = av1::Codec::decoder();
-        caps.hdr_display = !encode && self.color == Color::Hdr10 && av1::hdr_active();
-        caps.tone_map = !encode;
         if self.codec != VideoCodec::Av1 {
             caps.additional = Some((self.codec, [0; 8]));
         }
@@ -167,8 +211,10 @@ impl Offer {
         {
             return None;
         }
-        let mut remapped = Caps::default();
-        remapped.additional = caps.additional.map(|(kind, _)| (kind, [0; 8]));
+        let mut remapped = Caps {
+            additional: caps.additional.map(|(kind, _)| (kind, [0; 8])),
+            ..Default::default()
+        };
         for (i, f) in self.choices() {
             let j = probed
                 .choices()
@@ -434,6 +480,38 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_rates_require_the_same_adapter_and_offer() {
+        let offer = Offer::new((3840, 2160), Quality::default());
+        let rates = LocalRates {
+            epoch: 7,
+            offer,
+            caps: Caps::default(),
+        };
+        assert!(rates.matches(7, offer));
+        assert!(!rates.matches(8, offer));
+        assert!(!rates.matches(
+            7,
+            Offer {
+                native: (3200, 2160),
+                ..offer
+            }
+        ));
+        assert!(!rates.matches(
+            7,
+            Offer {
+                color: Color::Hdr10,
+                ..offer
+            }
+        ));
+        assert!(!rates.matches(
+            7,
+            Offer {
+                codec: VideoCodec::H264,
+                ..offer
+            }
+        ));
+    }
     #[test]
     fn identical_offer_after_device_loss_rejects_the_old_gpu_survey() {
         let shared = Shared::default();

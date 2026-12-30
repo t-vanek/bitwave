@@ -26,8 +26,9 @@ struct FileSelection {
 }
 
 impl Archive {
-    pub fn scan_files(&self, scan: FileScan) {
-        let selection = self.select_files(scan.before);
+    pub fn scan_files(&self, scan: FileScan,board:&custom::Board) {
+        let mut selection = self.select_files(scan.before);
+        selection.rows.retain(|e|!board.hidden(*e.author.as_bytes(),e.id));
         tokio::task::spawn_blocking(move || {
             let result = selection
                 .read()

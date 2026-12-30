@@ -6,7 +6,7 @@ pub(super) struct Rate {
     used: usize,
 }
 impl Rate {
-    fn allow(&mut self) -> bool {
+    pub(super) fn allow(&mut self) -> bool {
         if self
             .window
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(8))
@@ -24,9 +24,10 @@ impl Mesh {
             .members
             .get(&id)
             .and_then(|m| m.profile)
-            .is_some_and(|key| self.custom.view.rights(&key) & custom::SHARE != 0)
+            .is_some_and(|key| self.custom.view.rights(&key) & custom::SHARE != 0 &&
+                !self.custom.view.blocked(key,md::BLOCK_SHARE|md::STOP))
     }
-    fn enforce_roles(&mut self) {
+    pub(super) fn enforce_roles(&mut self) {
         if !self.may_present(self.me) {
             self.cancel("Role nepovoluje sdílení obrazovky.");
         }
@@ -57,6 +58,14 @@ impl Mesh {
     }
     pub(super) fn flush_custom(&mut self) {
         self.custom.retry_write();
+        let capacity = self.custom.view.capacity();
+        if self.room.capacity != capacity {
+            self.room.capacity = capacity;
+            if let Some(tx) = &self.published {
+                tx.send_modify(|roster| roster.capacity = capacity);
+            }
+            self.state();
+        }
         if self.custom.dirty && self.ui.pair.is_none() && self.published.is_some() {
             self.custom.dirty = self
                 .ui
@@ -66,7 +75,7 @@ impl Mesh {
             crate::wake_background();
         }
     }
-    fn send_custom(&self, record: &Arc<Record>, target: Option<Id>, except: Option<Id>) {
+    pub(super) fn send_custom(&self, record: &Arc<Record>, target: Option<Id>, except: Option<Id>) {
         if self.ui.pair.is_some()
             || (self.net.ticket.live_only()
                 && record
@@ -113,7 +122,7 @@ impl Mesh {
                 self.report(Event::Notice("Nová pravidla platí, ale nastavení se neuložilo. Zkontroluj místo na disku. Zápis zopakuji.".into()));
             }
             if r.policy() {
-                self.enforce_roles();
+                self.enforce_moderation();
             }
             self.send_custom(&r, None, Some(who));
             self.flush_custom();
@@ -129,10 +138,10 @@ impl Mesh {
             .edit(&self.net.ticket, self.archive.custom_signer(), edit)
         {
             Ok(changed) => {
-                self.enforce_roles();
                 for record in changed {
                     self.send_custom(&record, None, None);
                 }
+                self.enforce_moderation();
                 self.flush_custom();
             }
             Err(e) => self.chat_error(&format!("Nastavení se nepodařilo uložit. {e}")),

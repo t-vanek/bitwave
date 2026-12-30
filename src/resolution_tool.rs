@@ -12,7 +12,9 @@ mod bue_package;
 mod design;
 mod display;
 mod emoji;
+mod event_log;
 mod files;
+use bitwave::journal;
 mod metrics;
 mod net;
 mod picture;
@@ -186,7 +188,7 @@ impl Reading {
         } else if q.height < self.size.1 {
             lines.push("Limit určuje výšku. Šířka se dopočítá podle poměru stran.".into());
         }
-        if self.size.0 % 2 != 0 || self.size.1 % 2 != 0 {
+        if !self.size.0.is_multiple_of(2) || !self.size.1.is_multiple_of(2) {
             lines.push("Rozměry výstupu musí být sudé.".into());
         }
         if p.limits().apply(q) != q {
@@ -857,7 +859,7 @@ impl eframe::App for Inspector {
                     ui.heading("Diagnostika rozlišení");
                     ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                         if ui.action_button(if self.show_gpus {"Zpět k rozlišení"} else {"Test GPU"}).clicked(){
-                            self.show_gpus=!self.show_gpus;
+                            self.show_gpus = !self.show_gpus;
                             self.copied=None;
                         }
                     });

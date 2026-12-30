@@ -32,6 +32,9 @@ pub(super) fn digest(data: &[u8]) -> Hash {
         .unwrap()
 }
 pub(super) fn scope(ticket: &Ticket) -> Hash {
+    if ticket.anchor().is_some(){
+        return continuity::tag(&ticket.0,b"BitWave/chat/members/1");
+    }
     if matches!(ticket.1, Route::Pair) {
         return continuity::tag(&ticket.0, b"BitWave/chat/contacts/1");
     }
@@ -97,10 +100,14 @@ fn entry_in_graph(graph: &dag::Graph, e: &Entry) -> bool {
     ) && e.meta.votes.iter().all(|id| graph.known(id))
 }
 pub(super) fn forget(code: &str) -> std::io::Result<()> {
+    let mut _guard = None;
     if !cfg!(test)
         && let Ok(t) = parse_ticket(code)
     {
-        custom::forget(&t)?;
+        _guard = succession::lock(&t).map_err(std::io::Error::other)?;
+        if t.anchor().is_none() {
+            custom::forget(&t)?;
+        }
     }
     if !cfg!(test)
         && let Ok(ticket) = parse_ticket(code)
@@ -133,6 +140,9 @@ pub(super) fn forget(code: &str) -> std::io::Result<()> {
         && let Ok(ticket) = parse_ticket(code)
     {
         crate::files::store::forget(scope(&ticket)).map_err(std::io::Error::other)?;
+        if ticket.anchor().is_some() {
+            succession::forget(&ticket).map_err(std::io::Error::other)?;
+        }
     }
     Ok(())
 }
@@ -843,6 +853,7 @@ impl Archive {
         self.checkpoint();
         Ok(())
     }
+    pub(super) fn administrative_device(&self)->SecretKey{self.device.clone()}
     pub fn device(&self) -> Hash {
         *self.device.public().as_bytes()
     }
@@ -1182,6 +1193,7 @@ impl Archive {
         ensure!(b.doc.id == r.id && b.doc.payload == r.payload);
         Ok((Arc::new(b.raw.to_vec()), !b.doc.message.image.is_empty()))
     }
+    #[cfg(test)]
     pub fn ids(&self) -> Vec<Hash> {
         self.select(Direction::Latest).ids()
     }
@@ -1494,6 +1506,9 @@ impl Archive {
         self.entries.drain(..self.entries.len() - keep);
     }
     pub fn insert(&mut self, raw: Frame, origin: Origin<'_>) -> Result<Option<Post>> {
+        self.insert_checked(raw,origin,None)
+    }
+    pub fn insert_checked(&mut self,raw:Frame,origin:Origin<'_>,board:Option<&custom::Board>)->Result<Option<Post>> {
         ensure!(!self.repairing(), "Probíhá obnova historie.");
         let incoming = digest(&raw);
         if self.has(&incoming) && (!matches!(origin, Origin::Page) || self.stored(&incoming)) {
@@ -1525,6 +1540,16 @@ impl Archive {
         let id = bundle.doc.id;
         let old = self.entries.iter().position(|e| e.id == id);
         let info = bundle.doc.revision;
+        if let Some(board)=board {
+            use custom::moderation as md;
+            let author=*bundle.doc.message.author.as_bytes();
+            // The signed document and each vote have independent authors.
+            // A relay is not the author. A deletion remains possible.
+            let attachment=!bundle.doc.message.image.is_empty() || bundle.doc.attachment.is_some() || bundle.doc.file().is_some();
+            if !info.deleted && (board.hidden(author,id) || board.blocked(author,md::CHAT) ||
+                attachment && board.blocked(author,md::FILES)) {return Ok(None);}
+            bundle.votes.retain(|key,_|!board.blocked(*key.as_bytes(),md::REACT));
+        }
         // An older envelope can carry newer signed votes. Merge those into
         // the cached document without replacing its higher revision.
         if !info.deleted
@@ -1707,7 +1732,7 @@ pub(crate) fn migrate() -> Result<()> {
     }
     Ok(())
 }
-pub(crate) struct Reader(Archive);
+pub(crate) struct Reader(Archive,custom::Board);
 impl Reader {
     pub fn names(&self) -> names::Names {
         self.0.names().clone()
@@ -1715,13 +1740,13 @@ impl Reader {
     pub fn first(&mut self) -> Page {
         Page {
             direction: Direction::Latest,
-            older: self.0.select(Direction::Latest).more(),
+            older: self.0.select_visible(Direction::Latest,&self.1).more(),
             newer: false,
             posts: std::mem::take(&mut self.0.restored),
         }
     }
     pub fn page(&self, dir: Direction) -> Result<Page> {
-        self.0.select(dir).read()
+        self.0.select_visible(dir,&self.1).read()
     }
 }
 pub(crate) fn offline(code: &str) -> Result<Reader> {
@@ -1731,7 +1756,11 @@ pub(crate) fn offline(code: &str) -> Result<Reader> {
     let names = std::mem::take(&mut archive.graph.names);
     archive.graph = Default::default();
     archive.graph.names = names;
-    Ok(Reader(archive))
+    let board=custom::offline_board(&ticket)?;
+    if board.active(now()).any(|o|matches!(o.action,custom::moderation::Action::Hide(_))){
+        archive.restored=archive.select_visible(Direction::Latest,&board).read()?.posts;
+    }
+    Ok(Reader(archive,board))
 }
 
 #[cfg(test)]

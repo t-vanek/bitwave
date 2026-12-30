@@ -6,7 +6,7 @@ use iroh::{EndpointId, SecretKey, Signature};
 use std::sync::Mutex;
 use tokio::time::Instant;
 
-pub(super) const PROTOCOL: &[u8] = b"bitwave/public/status/2";
+pub(super) const PROTOCOL: &[u8] = b"bitwave/public/status/3";
 pub(super) const TTL: i64 = 75_000;
 pub(super) type Tag = nearby::Tag;
 const DELTAS: usize = 3;
@@ -23,7 +23,7 @@ pub(super) struct Announcement {
 }
 impl Announcement {
     fn payload(&self) -> Result<Vec<u8>> {
-        let mut bytes = b"BitWave/public/announcement/v2\0".to_vec();
+        let mut bytes = b"BitWave/public/announcement/v3\0".to_vec();
         bytes.extend(postcard::to_allocvec(&(
             &self.listing,
             self.issuer,
@@ -43,7 +43,7 @@ impl Announcement {
     }
     pub(super) fn check(&self, now: i64) -> Result<Tag> {
         ensure!((now - TTL + 1..=now + 5_000).contains(&self.updated));
-        ensure!(self.listing.count as usize <= CAPACITY);
+        ensure!(self.listing.capacity.valid() && self.listing.count as usize <= CAPACITY);
         let tag = nearby::tag(&self.listing.room.ticket()?);
         self.issuer.verify(
             &self.payload()?,
@@ -60,14 +60,14 @@ impl Announcement {
 pub(super) struct Source {
     ep: Endpoint,
     room: PublicRoom,
-    roster: watch::Receiver<Vec<EndpointAddr>>,
+    roster: watch::Receiver<continuity::Roster>,
     clock: Arc<std::sync::atomic::AtomicI64>,
 }
 impl Source {
     pub(super) fn new(
         ep: Endpoint,
         room: PublicRoom,
-        roster: watch::Receiver<Vec<EndpointAddr>>,
+        roster: watch::Receiver<continuity::Roster>,
     ) -> Self {
         Self {
             ep,
@@ -83,16 +83,17 @@ impl Source {
             .clock
             .try_update(Relaxed, Relaxed, |last| Some(now.max(last + 1)))
             .unwrap();
-        let count = if leaving {
-            0
-        } else {
-            self.roster.borrow().len() as u8
-        };
+        let occupancy = self.roster.borrow();
         Announcement::new(
             self.ep.secret_key(),
             Listing {
                 room: self.room.clone(),
-                count,
+                count: if leaving {
+                    0
+                } else {
+                    occupancy.addresses.len() as u8
+                },
+                capacity: occupancy.capacity,
             },
             now.max(old + 1),
         )
@@ -224,7 +225,8 @@ impl Server {
                 _=leaving.changed()=>break,
                 changed=roster.changed()=>{
                     if changed.is_err(){return Ok(());}
-                    if roster.borrow().len()!=reply.current.listing.count as usize{break;}
+                    let latest = roster.borrow();
+                    if latest.addresses.len() != reply.current.listing.count as usize || latest.capacity != reply.current.listing.capacity {break;}
                 }
             }
         }
@@ -302,6 +304,7 @@ mod tests {
                 live_only: true,
             },
             count: 3,
+            capacity: RoomCapacity(16),
         }
     }
     fn secret() -> SecretKey {
@@ -365,7 +368,10 @@ mod tests {
         );
         let room = listing().room;
         let tag = nearby::tag(&room.ticket()?);
-        let (tx, rx) = watch::channel(vec![addr.clone()]);
+        let (tx, rx) = watch::channel(continuity::Roster {
+            addresses: vec![addr.clone()],
+            capacity: RoomCapacity(16),
+        });
         let server = Server::new(Source::new(ep.clone(), room, rx));
         let first = endpoint().await?;
         let second = endpoint().await?;
@@ -383,9 +389,10 @@ mod tests {
             let reply = probe(&first, addr.clone(), tag, pool).await?;
             assert_eq!(reply.current.listing.count, 1);
             assert!(reply.changes.is_empty());
-            tx.send_replace(vec![addr.clone(), first.addr()]);
+            tx.send_modify(|o| o.capacity = RoomCapacity(25));
             let update = change(&reply.conn, tag, reply.current.updated).await?;
-            assert_eq!(update.listing.count, 2);
+            assert_eq!(update.listing.capacity, RoomCapacity(25));
+            tx.send_modify(|o| o.addresses.push(first.addr()));
             Ok::<_, anyhow::Error>(())
         };
         timeout(Duration::from_secs(6), async {

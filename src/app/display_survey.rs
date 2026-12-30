@@ -31,10 +31,12 @@ pub(crate) struct Profile {
     gpu: Option<Arc<Matrix>>,
 }
 
+type RatesByHeight = Vec<(u32, [u8; 3])>;
+
 struct Matrix {
-    preferred: Option<(VideoCodec, Vec<(u32, [u8; 3])>)>,
+    preferred: Option<(VideoCodec, RatesByHeight)>,
     sampled: Instant,
-    rates: Vec<(u32, [u8; 3])>,
+    rates: RatesByHeight,
     cpu: Vec<u32>,
 }
 impl Matrix {

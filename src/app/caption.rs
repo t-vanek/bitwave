@@ -508,7 +508,7 @@ mod tests {
         assert!(
             !viewer
                 .iter()
-                .any(|t| t == "Sdílíš obrazovku" || t == "Zastavit")
+                .any(|t| t == "Sdílíš obrazovku" || t == "Ukončit sdílení")
         );
         a.room.sharing = Some(1);
         assert!(labels(&mut a).iter().any(|t| t == "Sdílíš obrazovku"));
@@ -516,7 +516,7 @@ mod tests {
         assert!(
             !labels(&mut a)
                 .iter()
-                .any(|t| t == "Sdílíš obrazovku" || t == "Zastavit")
+                .any(|t| t == "Sdílíš obrazovku" || t == "Ukončit sdílení")
         );
     }
 

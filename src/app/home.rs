@@ -19,6 +19,7 @@ pub(super) struct State {
     title: String,
     public: bool,
     private_live_only: bool,
+    pub(super) capacity: crate::room::RoomCapacity,
     public_history: Option<bool>,
     require_password: bool,
     nick: [Option<String>; 4],
@@ -125,6 +126,24 @@ fn info(ui: &mut Ui, area: Rect, value: &str, color: Color32) {
 }
 
 impl BitWave {
+    pub(super) fn clear_room_invite(&mut self, tag: Tag, code: &str) {
+        let matches = |s: &str| {
+            net::nearby::room_tag(s.trim()) == Some(tag)
+                || net::matches_locked_invite(code, s.trim())
+        };
+        if matches(&self.invite) {
+            self.invite.clear();
+        }
+        if let Some(draft) = &mut self.hub.lobby_draft
+            && matches(&draft.invite)
+        {
+            draft.invite.clear();
+        }
+        if self.find.home.page == Page::Saved(tag) {
+            self.home_page(Page::Start);
+        }
+    }
+
     pub(super) fn save_lobby_draft(&mut self) {
         let page = self.find.home.page;
         self.home_page(Page::Start);
@@ -212,10 +231,18 @@ impl BitWave {
             self.find.rooms.adding = false;
         }
         if let Some(page) = choice {
-            self.add_room();
-            self.home_page(page);
+            self.open_room_form(page);
             ctx.request_repaint();
         }
+    }
+
+    fn open_room_form(&mut self, page: Page) {
+        self.add_room();
+        self.home_page(page);
+    }
+
+    pub(super) fn jump_room_form(&mut self, create: bool) {
+        self.open_room_form(if create { Page::Create } else { Page::Invite });
     }
 
     pub(super) fn new_managed_room(&mut self, title: String, live_only: bool) {
@@ -714,9 +741,18 @@ impl BitWave {
                 15.,
                 if error { ROSE } else { c.text },
             );
+            let number = input.with_min_x(input.right() - 84.);
+            text(&p, number.left(), y + 201., "Max. členů", 14., c.text);
+            ui.put(
+                number,
+                DragValue::new(&mut self.find.home.capacity.0).range(2..=crate::room::CAPACITY),
+            )
+            .on_hover_text(
+                "Počet členů včetně tebe. Kliknutím zadáš číslo. Kapacitu můžeš změnit i později.",
+            );
             let title = field(
                 ui,
-                input,
+                input.with_max_x(number.left() - 12.),
                 &mut self.find.title,
                 "Například Herní večery",
                 24,
@@ -790,17 +826,20 @@ impl BitWave {
                     .on_hover_text("Volbu nelze po založení změnit. I bez starších zpráv se přenášejí podepsaná metadata historie.").changed() {
                     self.find.live_only = !share;
                 }
-                settings_ui::switch_at(
-                    ui,
-                    rect(x, y + 343., w, 30.),
-                    &mut self.access.enabled,
-                    "Vyžadovat heslo",
-                )
-                .on_hover_text("Heslo nastavíš v dalším kroku. Pošli ho odděleně od pozvánky.");
+                if settings_ui::switch_at(ui,rect(x,y+343.,half,30.),&mut self.access.enabled,"Vyžadovat heslo")
+                    .on_hover_text("Heslo nastavíš v dalším kroku. Pošli ho odděleně od pozvánky.").changed() && self.access.enabled{
+                    self.access.approvals=false;
+                }
+                if settings_ui::switch_at(ui,rect(x+half+8.,y+343.,half,30.),&mut self.access.approvals,"Schvalovat vstup")
+                    .on_hover_text("Vstup s osobním schválením vlastníkem. Pozvánka sama nestačí.").changed() && self.access.approvals{
+                    self.access.enabled=false;
+                    self.find.ephemeral=false;
+                }
             }
             let public = self.find.public;
             let share = !self.find.live_only;
             let message = match (public, share, self.access.enabled) {
+                (false,_,false) if self.access.approvals=>"Vstup a nová zařízení schvaluje vlastník. Místnost bude uložená. V dalším kroku vybereš úroveň ochrany.",
                 (true, _, _) if self.find.home.public_history.is_none() => {
                     "Vstoupit může kdokoli. Rozhodni, zda uvidí i starší zprávy a přílohy. Volbu nelze změnit."
                 }
@@ -872,7 +911,9 @@ impl BitWave {
                     ("Vlož celý kód od někoho z místnosti.".to_owned(), c.sub)
                 }
             } else if let Some(live) = net::invitation_mode(value) {
-                if net::needs_password(value) {
+                if net::membership::required(value){
+                    ("Žádost o vstup · profil i zařízení musí potvrdit vlastník.".to_owned(),c.accent)
+                }else if net::needs_password(value) {
                     let stored = net::remembered(value, &self.find.saved().entries).is_some();
                     (
                         if stored {
@@ -917,19 +958,23 @@ impl BitWave {
             info(ui, rect(x, y + 267., w, 44.), &message, tint);
         }
         if saved.is_none() {
+            let force_saved=page==Page::Create && !self.find.public && self.access.approvals;
+            if force_saved{self.find.ephemeral=false;}
             let mut remember = !self.find.ephemeral;
             let row = if page == Page::Create {
                 y + 375.
             } else {
                 y + 316.
             };
-            if settings_ui::switch_at(ui,rect(x,row,w,30.),&mut remember,"Zapamatovat místnost na tomto zařízení")
+            if !force_saved && settings_ui::switch_at(ui,rect(x,row,w,30.),&mut remember,"Zapamatovat místnost na tomto zařízení")
                 .on_hover_text("Po vypnutí se návštěva neuloží ani neobnoví po restartu. Identita zůstane stejná a ostatní členové mohou mít své kopie.").changed(){
                 self.find.ephemeral = !remember;
             }
         }
         let caption = if self.join {
             "Připojit se"
+        } else if self.access.approvals && !self.find.public {
+            "Nastavit schvalování"
         } else if self.access.enabled && !self.find.public {
             "Pokračovat k heslu"
         } else {
@@ -1006,7 +1051,7 @@ pub(super) fn room_status(room: &Room) -> String {
     if room.members.is_empty() {
         return "Připojování…".into();
     }
-    let mut status = format!("{} / {} členů", room.members.len(), crate::room::CAPACITY);
+    let mut status = format!("{} / {} členů", room.members.len(), room.capacity.0);
     if room.sharing.is_some() {
         status.push_str(" · Sdílení");
     }

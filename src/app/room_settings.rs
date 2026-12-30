@@ -227,7 +227,9 @@ impl BitWave {
         if self.room_waiting() {
             nav.disable();
         }
-        let step = ((side.height() - 55.) / 14.).floor().clamp(24., 40.);
+        let can_moderate = managed && key.is_some_and(|me| self.media.board.privileges(me) != 0);
+        let rows = if can_moderate { 15. } else { 14. };
+        let step = ((side.height() - 55.) / rows).floor().clamp(22., 40.);
         let mut pick = None;
         let mut hits = Vec::new();
         ScrollArea::vertical()
@@ -264,6 +266,7 @@ impl BitWave {
                             "Video" => {
                                 "sdílení obrazovky fps snímky rozlišení monitor datový tok bitrate hdr av1 enkodér encoder kodek gpu cpu d3d12va nvenc amf qsv barvy obraz v obraze pip plovoucí okno"
                             }
+                            "Moderování" => "moderátor správce omezení zákaz vstupu varování historie zásahů mikrofon",
                             "Přístup" => {
                                 "soukromí heslo pozvánka šifrování bezpečnost zabezpečení historie vstup veřejná soukromá"
                             }
@@ -273,6 +276,7 @@ impl BitWave {
                             "Uvítání" => "pravidla popis pozadí pozvánky",
                             "Pozadí chatu" => "obrázek tapeta konverzace",
                             "Emoji a zvuky" => "samolepky smajlíky obrázek vlastní wav",
+                            "Kapacita místnosti" => "maximum limit počet členů lidí účastníků",
                             "Role a práva" => "oprávnění přiřazení členů správa sdílení obrazovky výchozí",
                             _ => "",
                         };
@@ -359,12 +363,16 @@ impl BitWave {
                             item("Uvítání", Some((Card(Slot::Welcome), Icon::Chat)));
                             item("Pozadí chatu", Some((Card(Slot::Wall), Icon::Image)));
                             item("Emoji a zvuky", Some((Card(Slot::Pack), Icon::Smile)));
+                            item("Kapacita místnosti", Some((Card(Slot::Capacity), Icon::Person)));
                             item("Role a práva", Some((Card(Slot::Policy), Icon::Shield)));
+                            if can_moderate {
+                                item("Moderování", Some((Page(Section::Moderation), Icon::Shield)));
+                            }
                         }
                     } else {
                         item("Jméno a avatar", Some((Page(Section::Badge), Icon::Edit)));
                     }
-                    item("Přístup", Some((Page(Section::Access), Icon::Network)));
+                    item(if self.media.membership.is_some(){"Členství a zařízení"}else{"Přístup"}, Some((Page(Section::Access), Icon::Network)));
                 }
                 if !searching {
                     return;
@@ -480,7 +488,7 @@ impl BitWave {
             .on_hover_text(status);
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if self.preferences.editor.section == Section::Access {
+            if matches!(self.preferences.editor.section, Section::Access | Section::Moderation) {
                 if ui
                     .add_enabled(!waiting, controls::secondary("Zavřít"))
                     .clicked()

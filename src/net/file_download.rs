@@ -6,7 +6,6 @@ use std::collections::{HashSet, VecDeque};
 use tokio::task::JoinSet;
 
 const ORIGIN: &str = "Autor musí být online a původní soubor musí zůstat na stejném místě.";
-const WINDOW: usize = 8;
 const PER_PEER: usize = 4;
 const REFRESH: Duration = Duration::from_secs(3);
 
@@ -147,9 +146,10 @@ impl Transfer {
         let mut peers = sources.iter().rev();
         let mut rejected = None;
         let len = self.meta.blocks() as usize * 32;
-        // Limit redundant list downloads even for a 100 GiB offer.
+        // Avoid duplicate large hash lists when the first source is slow.
+        let parallel = if len > files::WINDOW_BYTES { 1 } else { 2 };
         loop {
-            while requests.len() < 2
+            while requests.len() < parallel
                 && let Some(provider) = peers.next()
             {
                 let peer = provider.remote.clone();
@@ -294,7 +294,9 @@ impl Transfer {
                 continue;
             }
             result?;
-            work.downloaded((u64::from(part.next()) * files::CHUNK as u64).min(self.meta.size));
+            work.downloaded(
+                (u64::from(part.next()) * self.meta.block_size() as u64).min(self.meta.size),
+            );
         }
         check()?;
         // Recheck the latest verified revision, including deletions that arrived
@@ -391,7 +393,8 @@ impl Pool {
     }
 
     fn schedule(&mut self, start: u32, meta: &Meta, work: &Work) {
-        let end = meta.blocks().min(start + WINDOW as u32);
+        let window = files::WINDOW_BYTES / meta.block_size();
+        let end = meta.blocks().min(start + window as u32);
         for index in start..end {
             if self.pending.iter().any(|f| f.index == index) {
                 continue;

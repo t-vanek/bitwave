@@ -120,6 +120,7 @@ pub(crate) struct Stats {
     pub restarts: u64,
 }
 struct Packet {
+    captured: Option<u64>,
     seq: u16,
     data: Vec<u8>,
 }
@@ -129,6 +130,7 @@ pub(crate) struct Stream {
     kind: u8,
     queue: VecDeque<Packet>,
     next: Option<u16>,
+    pub(crate) rendered_at: Option<u64>,
     arrival: Option<(u16, Instant)>,
     playing: bool,
     target: usize,
@@ -154,6 +156,7 @@ impl Stream {
             kind,
             queue: VecDeque::with_capacity(LIMIT + 1),
             next: None,
+            rendered_at: None,
             arrival: None,
             playing: false,
             target: 2,
@@ -185,6 +188,10 @@ impl Stream {
     }
 
     pub fn push(&mut self, seq: u16, data: Vec<u8>, now: Instant) -> bool {
+        self.push_timed(seq, data, now, None)
+    }
+
+    pub(crate) fn push_timed(&mut self, seq: u16, data: Vec<u8>, now: Instant, captured: Option<u64>) -> bool {
         if !(2..=MAX).contains(&data.len())
             || data[0] != self.kind
             || self.decoder.get_nb_samples(&data[1..]).ok() != Some(PACKET)
@@ -254,7 +261,7 @@ impl Stream {
         } else {
             self.stats.kbps + (kbps - self.stats.kbps) / 50.
         };
-        self.queue.insert(pos, Packet { seq, data });
+        self.queue.insert(pos, Packet { seq, data, captured });
         if self.queue.len() > LIMIT {
             self.stats.dropped += (self.queue.len() - self.target) as u64;
             self.queue.drain(..self.queue.len() - self.target);
@@ -336,8 +343,11 @@ impl Stream {
         }
         let ready = self.queue.front().is_some_and(|p| p.seq == seq);
         let mut decoded = false;
+        // Preserve the timestamp of the block actually rendered, after reordering.
+        self.rendered_at = None;
         if ready {
             let p = self.queue.pop_front().unwrap();
+            self.rendered_at = p.captured;
             decoded = self
                 .decoder
                 .decode_float_to_slice(&p.data[1..], out, false)

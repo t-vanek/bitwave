@@ -73,6 +73,7 @@ impl Tile {
 pub(super) struct Gallery {
     // Discard the proposed preset with the picker, including on Escape or a tab change.
     pub profile: Option<crate::metrics::Profile>,
+    pub recording_allowed: bool,
     sources: Vec<Source>,
     windows: bool,
     page: usize,
@@ -87,6 +88,7 @@ impl Gallery {
         let windows = sources.iter().all(|s| s.target.is_window());
         let mut gallery = Self {
             profile: None,
+            recording_allowed: false,
             sources,
             windows,
             page: 0,
@@ -108,7 +110,24 @@ impl Gallery {
         index.is_some()
     }
 
+    fn refresh_sources(&mut self, sources: Vec<Source>, sound: &mut bool) {
+        let target = self.visible.get(self.selected).map(|t| t.source.target);
+        let allowed = self.recording_allowed;
+        self.sources = sources;
+        if let Some(target) = target {
+            if self.restore_target(target) {
+                self.recording_allowed = allowed;
+                return;
+            }
+        } else {
+            self.load(0);
+            self.selected = usize::MAX;
+        }
+        *sound = false;
+    }
+
     fn load(&mut self, page: usize) {
+        self.recording_allowed = false;
         self.visible.clear();
         self.page = page;
         self.selected = 0;
@@ -139,8 +158,10 @@ impl Gallery {
         fresh.extend(self.sources.drain(..).filter(|s| s.target.is_window()));
         self.sources = fresh;
         if !self.windows {
+            let recording_allowed = self.recording_allowed;
             self.load(index.unwrap_or_default() / PER_PAGE);
             self.selected = index.map_or(usize::MAX, |i| i % PER_PAGE);
+            self.recording_allowed = index.is_some() && recording_allowed;
         }
     }
 
@@ -237,6 +258,7 @@ impl Gallery {
                 .on_hover_text(&tile.source.title);
             if res.clicked() && self.selected != i {
                 self.selected = i;
+                self.recording_allowed = false;
                 *sound = false;
             }
             let active = self.selected == i;
@@ -315,13 +337,11 @@ impl Gallery {
         {
             self.scanning = None;
             self.checked = Instant::now();
-            self.sources = screen::sources();
-            self.load(0);
-            *sound = false;
+            self.refresh_sources(screen::sources(), sound);
         }
     }
 
-    pub fn detail(&self, ui: &mut Ui, sound: &mut bool) {
+    pub fn detail(&mut self, ui: &mut Ui, sound: &mut bool) {
         ui.horizontal(|ui| {
             let title = self
                 .visible
@@ -341,7 +361,7 @@ impl Gallery {
         let (area, _) = ui.allocate_exact_size(
             vec2(
                 516.,
-                (ui.ctx().content_rect().height() - 384.).clamp(160., 278.),
+                (ui.ctx().content_rect().height() - 424.).clamp(130., 278.),
             ),
             Sense::hover(),
         );
@@ -384,6 +404,11 @@ impl Gallery {
             );
             ui.add_space(45.);
         }
+        ui.horizontal(|ui| {
+            settings_ui::inline_switch(ui, &mut self.recording_allowed, "Povolit nahrávání všem")
+                .on_hover_text("Platí pro tebe i pro později připojené diváky. Nahrávat může vždy jen jeden účastník, včetně tebe. Ukládá se obraz a sdílený zvuk aplikace. Mikrofon a hovor se neukládají.");
+            settings_ui::hint(ui, "Ručně na liště, vždy jen jeden účastník.");
+        });
     }
 }
 
@@ -398,12 +423,26 @@ fn disconnected_monitor_does_not_authorize_its_replacement() {
     };
     let mut gallery = Gallery::new(vec![monitor(1), monitor(2)]);
     gallery.selected = 1;
+    gallery.recording_allowed = true;
+    let mut sound = false;
+    gallery.refresh_sources(vec![monitor(2), monitor(1)], &mut sound);
+    assert_eq!(gallery.visible[gallery.selected].source.target, monitor(2).target);
+    assert!(gallery.recording_allowed);
+    gallery.refresh_sources(vec![monitor(1)], &mut sound);
+    assert!(gallery.visible.get(gallery.selected).is_none());
+    assert!(!gallery.recording_allowed);
+    gallery.refresh_sources(vec![monitor(1), monitor(2)], &mut sound);
+    assert!(gallery.visible.get(gallery.selected).is_none());
+    assert!(gallery.restore_target(monitor(2).target));
+    gallery.recording_allowed = true;
     gallery.apply_monitors(vec![monitor(2), monitor(1)]);
+    assert!(gallery.recording_allowed);
     assert_eq!(
         gallery.visible[gallery.selected].source.target,
         monitor(2).target
     );
     gallery.apply_monitors(vec![monitor(3), monitor(1)]);
+    assert!(!gallery.recording_allowed);
     assert!(gallery.visible.get(gallery.selected).is_none());
     assert!(gallery.native().is_none());
     assert!(gallery.selected().is_none());
@@ -423,6 +462,7 @@ fn fluent_source_tabs_switch_without_starting_capture_or_carrying_over_audio() {
     let mut gallery = Gallery::new(vec![Source::default()]);
     let mut sound = true;
     for (x, windows) in [(165., true), (53., false)] {
+        gallery.recording_allowed = true;
         let at = pos2(x, 17.);
         for pressed in [None, Some(true), Some(false)] {
             let mut input = RawInput::default();
@@ -443,6 +483,7 @@ fn fluent_source_tabs_switch_without_starting_capture_or_carrying_over_audio() {
             });
         }
         assert_eq!(gallery.windows, windows);
+        assert!(!gallery.recording_allowed);
         assert!(!sound);
         assert!(gallery.selected().is_none());
         sound = true;

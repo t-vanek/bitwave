@@ -145,6 +145,7 @@ pub(super) enum Section {
     General,
     Badge,
     Access,
+    Moderation,
     Look,
     Alerts,
     Audio,
@@ -286,6 +287,10 @@ impl BitWave {
     pub(super) fn personal_options(&mut self, ui: &mut Ui) {
         self.preferences.editor.image.poll(ui.ctx());
         let section = self.preferences.editor.section;
+        if section == Section::Moderation {
+            self.moderation_options(ui);
+            return;
+        }
         if section == Section::Shared {
             self.studio_options(ui);
             return;
@@ -378,7 +383,7 @@ impl BitWave {
                             editor.choice = Default::default();
                             p.quiet_pack = false;
                         }
-                        Section::General | Section::Badge | Section::Access | Section::Shared => {}
+                        Section::General | Section::Badge | Section::Moderation | Section::Access | Section::Shared => {}
                     }
                 }
             });
@@ -457,12 +462,12 @@ impl BitWave {
                     && !self.remote_media()
                     && self.social.audio.is_none();
                 if ui.add_enabled(allowed,controls::secondary(if self.effects.preview{"Zastavit ukázku"}else{"Poslechnout · 5 s"})).on_disabled_hover_text("Zkontroluj hlasitost a poslech. Ukázka není dostupná při sdílení nebo jiném hovoru.").clicked(){
-                    self.effects.preview=!self.effects.preview;
+                    self.effects.preview = !self.effects.preview;
                     self.preferences.nav.sample_until=self.effects.preview.then(||Instant::now()+Duration::from_secs(5));
                     ui.ctx().request_repaint_after(Duration::from_secs(5));
                 }
             }
-            Section::General | Section::Badge | Section::Access | Section::Shared => {}
+            Section::General | Section::Badge | Section::Moderation | Section::Access | Section::Shared => {}
         }
         self.preferences.editor = editor;
     }

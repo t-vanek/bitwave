@@ -12,7 +12,7 @@ pub struct Comparison {
 }
 
 const WINDOWS: &str = "Windows 11 od verze 24H2 (x64)";
-const CAPACITY: &str = "Až 10 lidí v místnosti";
+const CAPACITY: &str = "Nastavitelná kapacita 2 až 128 lidí";
 const INVITE: &str = "Kód pozvánky, volitelně i heslo";
 
 pub const PRODUCTS: &[Comparison] = &[
@@ -33,7 +33,7 @@ pub const PRODUCTS: &[Comparison] = &[
             ),
             (
                 "Jeden soubor",
-                "Až 100 GiB na soubor",
+                "Přímý přenos souborů až do 32 736 GiB",
                 "Standardně 20 MB na soubor",
             ),
             ("Kde funguje", WINDOWS, "Počítač, prohlížeč i mobil"),

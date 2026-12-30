@@ -21,6 +21,10 @@ const MAGIC: &[u8; 4] = RELAY_PREFIX;
 const OFFER: u8 = 0;
 const PASS: u8 = 1;
 const DELIVER: u8 = 2;
+// The outer receiver accepts datagrams of at most 1016 bytes.
+const OFFER_PAGE: usize = (1016 - 5) / 32;
+const FIRST_PAGE: u8 = 3;
+const LAST_PAGE: u8 = FIRST_PAGE + (CAPACITY - 1).div_ceil(OFFER_PAGE) as u8 - 1;
 // Even a 1200-byte QUIC Initial won't fit in one outer QUIC datagram.
 const PIECE: usize = 1000;
 const HEADER: usize = 16;
@@ -173,9 +177,40 @@ pub(super) async fn bind_protocol(
     ))
 }
 
+#[derive(Default)]
 struct Offer {
-    seen: Instant,
-    members: Vec<EndpointId>,
+    pages: BTreeMap<u8, (Instant, Vec<EndpointId>)>,
+}
+impl Offer {
+    fn members(&self) -> impl Iterator<Item = &EndpointId> {
+        self.pages.values().flat_map(|(_, ids)| ids)
+    }
+    fn update(&mut self, kind: u8, ids: Vec<EndpointId>) {
+        if kind == OFFER {
+            self.pages.clear();
+        } else {
+            self.pages.remove(&OFFER);
+        }
+        self.pages.insert(kind, (Instant::now(), ids));
+    }
+}
+
+fn offer_packets(ids: &[EndpointId]) -> Vec<Vec<u8>> {
+    let count = ids.len().div_ceil(OFFER_PAGE).max(1);
+    (0..count)
+        .map(|page| {
+            let mut msg = MAGIC.to_vec();
+            msg.push(if count == 1 {
+                OFFER
+            } else {
+                FIRST_PAGE + page as u8
+            });
+            for id in ids.iter().skip(page * OFFER_PAGE).take(OFFER_PAGE) {
+                msg.extend_from_slice(id.as_bytes());
+            }
+            msg
+        })
+        .collect()
 }
 struct RouteInfo {
     via: Id,
@@ -304,8 +339,8 @@ impl Hub {
                 {
                     return;
                 }
-                if buf[4] == OFFER {
-                    if buf.len() > 5 + 32 * CAPACITY || !(buf.len() - 5).is_multiple_of(32) {
+                if matches!(buf[4], OFFER | FIRST_PAGE..=LAST_PAGE) {
+                    if buf.len() > 5 + 32 * OFFER_PAGE || !(buf.len() - 5).is_multiple_of(32) {
                         return;
                     }
                     let members = buf[5..]
@@ -314,13 +349,7 @@ impl Hub {
                         .iter()
                         .filter_map(|b| EndpointId::from_bytes(b).ok())
                         .collect();
-                    self.offers.insert(
-                        from,
-                        Offer {
-                            seen: Instant::now(),
-                            members,
-                        },
-                    );
+                    self.offers.entry(from).or_default().update(buf[4], members);
                     return;
                 }
                 let Some(part) = parse(&buf) else { return };
@@ -356,7 +385,7 @@ impl Hub {
                     && self
                         .offers
                         .get(&from)
-                        .is_some_and(|o| o.members.iter().any(|e| id(*e) == who))
+                        .is_some_and(|o| o.members().any(|e| id(*e) == who))
                 {
                     self.accept_part(part);
                 }
@@ -405,20 +434,23 @@ impl Hub {
     fn refresh(&mut self, me: Id, peers: &BTreeMap<Id, Peer>, now: Instant) {
         self.parts
             .retain(|_, part| part.at.elapsed() < Duration::from_secs(2));
-        self.offers
-            .retain(|h, o| direct(peers, *h).is_some() && o.seen.elapsed() < ALIVE);
+        self.offers.retain(|h, o| {
+            o.pages.retain(|_, (seen, _)| seen.elapsed() < ALIVE);
+            direct(peers, *h).is_some() && !o.pages.is_empty()
+        });
         if now >= self.next_offer {
-            let mut msg = MAGIC.to_vec();
-            msg.push(OFFER);
-            if self.enabled {
-                for (&who, p) in peers {
-                    if p.joined && !p.relayed && self.offers.contains_key(&who) {
-                        msg.extend_from_slice(p.address.id.as_bytes());
-                    }
-                }
-            }
+            let ids: Vec<_> = peers
+                .iter()
+                .filter(|(who, p)| {
+                    self.enabled && p.joined && !p.relayed && self.offers.contains_key(*who)
+                })
+                .map(|(_, p)| p.address.id)
+                .collect();
+            let packets = offer_packets(&ids);
             for p in peers.values().filter(|p| p.joined && !p.relayed) {
-                let _ = p.link.conn.send_datagram(msg.clone().into());
+                for msg in &packets {
+                    let _ = p.link.conn.send_datagram(msg.clone().into());
+                }
             }
             self.next_offer = now + Duration::from_secs(2);
         }
@@ -427,7 +459,7 @@ impl Hub {
             let Some(helper) = direct(peers, h) else {
                 continue;
             };
-            for &remote in &offer.members {
+            for &remote in offer.members() {
                 let who = id(remote);
                 if who != me
                     && helper.neighbors.contains(&who)
@@ -528,7 +560,7 @@ impl Mesh {
                     self.net.dial(peer.address.clone());
                     hub.retry.insert(who, now + RETRY);
                 }
-            } else if self.room.members.len() < CAPACITY {
+            } else if self.room.members.len() < self.room.capacity.0 {
                 let net = self.net.clone();
                 let remote = r.remote;
                 hub.retry.insert(
@@ -616,6 +648,29 @@ pub(super) async fn tunnel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn large_relay_offers_fit_even_when_pages_arrive_out_of_order() {
+        let ids: Vec<_> = (1..CAPACITY)
+            .map(|n| iroh::SecretKey::from_bytes(&[n as u8; 32]).public())
+            .collect();
+        let mut offer = Offer::default();
+        for packet in offer_packets(&ids).into_iter().rev() {
+            assert!(packet.len() <= 1016);
+            assert!((FIRST_PAGE..=LAST_PAGE).contains(&packet[4]));
+            offer.update(
+                packet[4],
+                packet[5..]
+                    .as_chunks::<32>()
+                    .0
+                    .iter()
+                    .map(|b| EndpointId::from_bytes(b).unwrap())
+                    .collect(),
+            );
+        }
+        assert!(offer.members().eq(&ids));
+        offer.update(OFFER, Vec::new());
+        assert_eq!(offer.members().count(), 0);
+    }
     #[test]
     fn bounded_packets_do_not_overlap_audio() {
         for n in 16..=2 * PIECE {

@@ -12,6 +12,7 @@ impl BitWave {
         self.hub.silent_before_lock.get_or_insert(silent);
         self.voice_settings.set_silent(true);
         self.clear_pending_media();
+        self.share_dialog = None;
         self.downloads_open = false;
         self.quick = Default::default();
         self.hub.navigation = Default::default();
@@ -27,6 +28,9 @@ impl BitWave {
         // Revoke all outgoing media before waiting for any device to close.
         self.each_media_room(|a| {
             a.requesting = false;
+            if let Some(grant) = &a.room.recording {
+                grant.0.stop();
+            }
             if let Some(session) = &a.session {
                 session.lock_media();
             }
@@ -34,6 +38,7 @@ impl BitWave {
         self.each_media_room(|a| {
             a.sharing = None;
             a.paused_share = None;
+            a.presenter_preview = false;
             if let Some(call) = &mut a.call {
                 call.mute();
             }

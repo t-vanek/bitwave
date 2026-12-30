@@ -142,11 +142,18 @@ impl Mesh {
             }));
         }
         if old.share_revision != next.share_revision {
-            self.input(Input::Do(match next.share_sound {
-                Some(true) => Action::ShareWithSound,
-                Some(false) => Action::Share(true),
-                None => Action::Share(false),
-            }));
+            match next.share {
+                Some((sound, allowed)) if !media_blocked() && !next.locked => {
+                    self.propose(sound, allowed);
+                }
+                Some(_) => {}
+                None => self.input(Input::Do(Action::Share(false))),
+            }
+        }
+        if old.recording_change != next.recording_change
+            && let Some((stream, revision, allowed)) = next.recording_change
+        {
+            self.set_recording_allowed(stream, revision, allowed);
         }
     }
 
@@ -171,7 +178,7 @@ impl Mesh {
             Some(owner) if owner == self.me => {
                 if rejoined.is_none() {
                     // A migrated path keeps its existing token and sequence.
-                    self.all(Wire::Live(self.distribution.stream, self.room.sound));
+                    self.announce_live();
                 }
                 if self.peers.values().any(|p| p.joined) {
                     self.ui.metrics.video.resume();
@@ -179,6 +186,7 @@ impl Mesh {
             }
             Some(owner) if rejoined.is_none_or(|id| id == owner) => {
                 self.ui.metrics.video.request_repair(owner);
+                self.video_control.reported_recording = None;
             }
             _ => {}
         }

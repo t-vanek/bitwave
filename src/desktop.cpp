@@ -24,6 +24,10 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+static std::atomic<unsigned long long> witnessPowerGeneration{0};
+extern "C" unsigned long long wr_witness_power_generation() {
+    return witnessPowerGeneration.load();
+}
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -107,6 +111,9 @@ constexpr auto InstanceTag = L"WaveRoom.LogonTray.47cd4420";
 constexpr auto InstanceMutex = L"Local\\WaveRoom.LogonTray.47cd4420";
 #endif
 constexpr UINT OpenEvent = WM_APP + 0x319;
+// Both the logon placeholder and the renderer run on the UI thread.
+// The navigation request survives destruction of the placeholder HWND.
+UINT pendingJump{};
 constexpr UINT SetupRequest = WM_APP + 0x31a;
 HWND loading{};
 bool startHidden{};
@@ -131,7 +138,7 @@ bool claimInstance(bool silent) {
             GetWindowThreadProcessId(current,&process);
             AllowSetForegroundWindow(process);
             DWORD_PTR result{};
-            if (SendMessageTimeoutW(current,OpenEvent,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,1500,&result) && result==1)
+            if (SendMessageTimeoutW(current,OpenEvent,pendingJump,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,1500,&result) && result==1)
                 return false;
             if (IsWindow(current)) break;
         }
@@ -486,6 +493,8 @@ void endpointEvent(HWND w, UINT msg, WPARAM wp) {
             break;
         }
     } else if (msg == WM_POWERBROADCAST) {
+        if (wp == PBT_APMSUSPEND || wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND)
+            ++witnessPowerGeneration;
         if (wp == PBT_APMSUSPEND)
             requestLock(w);
         else if (wp == PBT_APMRESUMEAUTOMATIC) {
@@ -629,6 +638,7 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
         return 0;
     }
     if (msg == OpenEvent) {
+        if (wp && wp <= UINT_MAX) pendingJump = static_cast<UINT>(wp);
         restore(false);
         if (tray.waiting) PostMessageW(w, WM_NULL,0,0);
         return 1;
@@ -1148,8 +1158,14 @@ extern "C" LONG wr_startup(int action, int *enabled) {
 // Keep the GPU and eframe entirely uninitialized until Open. The hidden
 // top-level window receives TaskbarCreated if Explorer restarts.
 // 0 = quit, 1 = open, 2 = options, 4 = preferences changed (+ flag bits).
-extern "C" int wr_claim_instance(int silent) {
+extern "C" int wr_claim_instance(int silent, UINT action) {
+    pendingJump = action;
     return claimInstance(silent != 0);
+}
+extern "C" UINT bw_take_jump() {
+    const UINT action = pendingJump;
+    pendingJump = 0;
+    return action;
 }
 extern "C" UINT wr_wait(int start, int visuals, int sounds) {
     constexpr auto title = InstanceTag;
@@ -1394,7 +1410,11 @@ extern "C" int wr_identity_file(wchar_t *buf, DWORD len, int save) {
     dialog.hwndOwner=tray.window;
     dialog.lpstrFilter=save ? L"BitWave – záloha identity\0*.bwidentity\0" : L"BitWave – záloha identity\0*.bwidentity;*.wridentity;*.wrwallet\0";
     dialog.lpstrDefExt=L"bwidentity";
-    if(save==4){
+    if(save==5 || save==6){
+        save-=5;
+        dialog.lpstrFilter=L"BitWave – obnova správy místnosti\0*.bwrecovery\0";
+        dialog.lpstrDefExt=L"bwrecovery";
+    }else if(save==4){
         save=1;
         dialog.lpstrFilter=L"BitWave – výsledky měření\0*.json\0";
         dialog.lpstrDefExt=L"json";

@@ -6,24 +6,36 @@ pub enum RoomOptions {
         owner: social::Profile,
         peer: social::Profile,
     },
-    Private(bool),
+    Private(bool, RoomCapacity),
+    Members { live:bool, maximum:bool, capacity: RoomCapacity },
     Public {
         title: String,
         live_only: bool,
+        capacity: RoomCapacity,
     },
     Saved,
     Password {
         password: zeroize::Zeroizing<String>,
         live_only: bool,
+        capacity: RoomCapacity,
     },
     Remembered(String),
 }
 impl From<bool> for RoomOptions {
     fn from(live_only: bool) -> Self {
-        Self::Private(live_only)
+        Self::Private(live_only, RoomCapacity::default())
     }
 }
 impl RoomOptions {
+    pub(super) fn capacity(&self) -> RoomCapacity {
+        match self {
+            Self::Private(_, n)
+            | Self::Members { capacity:n, .. }
+            | Self::Public { capacity: n, .. }
+            | Self::Password { capacity: n, .. } => *n,
+            _ => RoomCapacity::default(),
+        }
+    }
     pub(super) fn ticket(self) -> Result<Ticket> {
         match self {
             Self::Pair {
@@ -43,19 +55,23 @@ impl RoomOptions {
                     Route::Pair,
                 ))
             }
-            Self::Public { title, live_only } => PublicRoom {
+            Self::Public {
+                title, live_only, ..
+            } => PublicRoom {
                 id: rand::random(),
                 title: title.trim().to_owned(),
                 live_only,
             }
             .ticket(),
-            Self::Private(live_only) => Ok(Ticket(
+            Self::Members{live,maximum,..} => membership::create(live,maximum),
+            Self::Private(live_only, _) => Ok(Ticket(
                 rand::random(),
                 if live_only { Route::Live } else { Route::Dht },
             )),
             Self::Password {
                 password,
                 live_only,
+                ..
             } => epoch::create(&password, live_only),
             Self::Saved | Self::Remembered(_) => bail!("Chybí uložená pozvánka."),
         }
@@ -104,10 +120,11 @@ impl PublicRoom {
 pub(super) struct Listing {
     pub room: PublicRoom,
     pub count: u8,
+    pub capacity: RoomCapacity,
 }
 impl Listing {
     pub(super) fn validated(&self) -> Result<Ticket> {
-        ensure!((1..=CAPACITY).contains(&(self.count as usize)));
+        ensure!(self.capacity.valid() && (1..=CAPACITY).contains(&(self.count as usize)));
         self.room.ticket()
     }
 }
@@ -118,6 +135,7 @@ mod tests {
     fn public_mode_is_bound_to_title_history_and_scope() -> Result<()> {
         for live_only in [false, true] {
             let original = RoomOptions::Public {
+                capacity: Default::default(),
                 live_only,
                 title: "Klub".into(),
             }

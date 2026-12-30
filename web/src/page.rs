@@ -35,8 +35,8 @@ pub fn render(files: &Downloads) -> Markup {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 meta name="theme-color" content="#070c18";
-                title { "BitWave – Soukromé hovory a soubory až do 100 GiB" }
-                meta name="description" content="Chat, hovory a sdílení obrazovky až pro 10 lidí ve Windows 11. Bez registrace a vlastního serveru. Porovnej BitWave s Discordem, TeamSpeakem, Signalem a Zoomem.";
+                title { "BitWave – Soukromé hovory a sdílení velkých souborů" }
+                meta name="description" content="Chat, hovory a sdílení obrazovky ve Windows 11. Nastav si kapacitu místnosti. Bez registrace a vlastního serveru. Porovnej BitWave s Discordem, TeamSpeakem, Signalem a Zoomem.";
                 link rel="icon" href="assets/BitWave.ico";
                 link rel="preload" href="assets/aurora.webp" as="image";
                 link rel="stylesheet" href="style.css";
@@ -100,8 +100,8 @@ fn intro() -> Markup {
         section.intro aria-labelledby="headline" {
             h1 #headline { "Spolu na jedné " span { "vlně." } }
             p {
-                "Soukromý chat a hovory až pro 10 lidí bez registrace."
-                br; " Sdílej obrazovku i soubory až do " a href="#soubory" { "100 GiB" } "."
+                "Soukromý chat a hovory bez registrace."
+                br; " Sdílej obrazovku i " a href="#soubory" { "velké soubory" } "."
             }
             .actions {
                 a.button.primary href="#stahnout" { (icon("windows")) "Stáhnout pro Windows" }

@@ -111,6 +111,8 @@ mod tests {
             "identity-keys/key.dpapi",
             "chat/a.dpapi",
             "chat/a.custom",
+            "chat/a.moderation",
+            "membership/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.members",
             "chat/a.importing/restore.custom",
             "chat/a.pin",
             "chat/a.pin2",
@@ -151,6 +153,7 @@ mod tests {
             "chat/a.posts/note.txt",
             "chat/other/unknown.dpapi",
             "identity-keys/other.txt",
+            "membership/other.members",
         ];
         for name in expected.into_iter().chain(skipped) {
             let path = root.path().join(name);

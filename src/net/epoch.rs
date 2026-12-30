@@ -745,6 +745,7 @@ mod tests {
     const NEW: &str = "Odlišné nové heslo 54";
     fn opt(p: &str) -> RoomOptions {
         RoomOptions::Password {
+            capacity: Default::default(),
             password: Zeroizing::new(p.into()),
             live_only: false,
         }

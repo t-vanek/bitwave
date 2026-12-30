@@ -46,6 +46,10 @@ fn split(r: Rect, requested: Option<f32>, hidden: bool) -> Split {
 }
 
 impl Viewer {
+    pub(super) fn reveal_controls(&mut self) {
+        self.last_input = Some(Instant::now());
+    }
+
     fn opacity(&mut self, now: Instant, active: bool, motion: bool) -> f32 {
         if active {
             self.last_input = Some(now);
@@ -360,6 +364,8 @@ impl BitWave {
                 overlay.disable();
             }
             self.viewer_controls(&mut overlay, video);
+        } else {
+            self.recording_badge(&mut stage, video);
         }
         if self.expanded && self.alerts.unread > 0 {
             let count = rooms::unread_label(self.alerts.unread);
@@ -396,17 +402,19 @@ impl BitWave {
         let left = r.left() + 12.;
         let right = r.right() - 12.;
         let y = r.top() + 12.;
-        let compact = r.width() < 660.;
+        let recording = self.recording().is_some() || self.room.recording_info.revision != 0;
+        let compact = r.width() < if recording { 840. } else { 660. };
         let top = rect(left - 4., y - 4., r.width() - 16., 44.);
         p.rect_filled(top, 9, Color32::from_black_alpha(192));
         let back = rect(left, y, if compact { 38. } else { 115. }, 36.);
-        if button_response(
+        if labeled_button_response(
             ui,
             back,
             if compact { "" } else { "Místnost" },
             Some(Icon::Sidebar),
             DARK,
             white,
+            "Zobrazit místnost a navigaci",
         )
         .on_hover_text("Zobrazit místnost a navigaci")
         .clicked()
@@ -418,13 +426,14 @@ impl BitWave {
         let end = if self.expanded { right - 118. } else { right };
         if self.expanded
             && self.alerts.unread == 0
-            && button_response(
+            && labeled_button_response(
                 ui,
                 rect(right - 109., y, 109., 36.),
                 "Chat",
                 Some(Icon::Chat),
                 DARK,
                 white,
+                "Zobrazit chat",
             )
             .on_hover_text("Zobrazit chat · Esc")
             .clicked()
@@ -451,11 +460,19 @@ impl BitWave {
         } else {
             end
         };
+        let width = if end - start < 420. { 78. } else { 134. };
+        let end = if self.recording_button(ui, rect(end - width, y, width, 36.)) {
+            end - width - 8.
+        } else {
+            end
+        };
         let metric = if self.session.is_some() {
             if compact { 130. } else { 196. }
         } else {
             0.
         };
+        let reserve = if recording { 218. } else { 34. };
+        let metric = f32::min(metric, (end - start - reserve).max(0.));
         let name = self.room.members.get(&id).map_or("Host", |m| m.name.as_str());
         let title = if self.room.reconnecting {
             "Obnovuji spojení…".to_owned()
@@ -464,14 +481,21 @@ impl BitWave {
         } else {
             format!("{name} sdílí obrazovku")
         };
+        let mut title_area = rect(start + 12., y, end - metric - start - 22., 36.);
+        if self.room.recording_info.revision != 0 || self.recording().is_some() {
+            self.recording_status(ui, title_area.with_min_y(y + 18.), true);
+            title_area.max.y = y + 18.;
+        }
         fit_text(
             &p,
-            rect(start + 12., y, end - metric - start - 22., 36.),
+            title_area,
             &title,
             15.,
             white,
         );
-        self.telemetry(ui, rect(end - metric, y, metric, 36.), false);
+        if metric >= 32. {
+            self.telemetry(ui, rect(end - metric, y, metric, 36.), false);
+        }
         let y = r.bottom() - 52.;
         let strip = rect(left - 4., y - 5., r.width() - 16., 50.);
         p.rect_filled(strip, 10, Color32::from_black_alpha(192));
@@ -481,13 +505,14 @@ impl BitWave {
             if compact { 40. } else { 143. },
             40.,
         );
-        if button_response(
+        if labeled_button_response(
             ui,
             full,
             if compact { "" } else { "Celá obrazovka" },
             Some(Icon::Expand),
             DARK,
             white,
+            "Celá obrazovka · F11",
         )
         .on_hover_text("Celá obrazovka · F11")
         .clicked()
@@ -567,12 +592,11 @@ impl BitWave {
             } else {
                 Icon::Mute
             };
-            if panels::voice_control(
+            if self.microphone_button(
                 ui,
                 rect(x, y, 40., 40.),
-                Some(mic),
+                mic,
                 &self.mic_hint(),
-                self.active_mic(),
                 ui.is_enabled(),
             ) {
                 if ptt && self.unavailable() {
@@ -581,17 +605,10 @@ impl BitWave {
                     self.toggle_mic();
                 }
             }
-            let silent = self.voice_settings.silent();
-            if panels::voice_control(
+            if panels::listening_button(
                 ui,
                 rect(x + 46., y, 40., 40.),
-                Some(if silent { Icon::Silent } else { Icon::Speaker }),
-                if silent {
-                    "Zapnout poslech"
-                } else {
-                    "Vypnout poslech hovoru, sdílení a pozadí"
-                },
-                !silent,
+                self.listening(),
                 ui.is_enabled(),
             ) {
                 self.toggle_sound();
@@ -727,6 +744,11 @@ mod tests {
         let idle = frame(&mut app, vec![]);
         assert!(!has(&idle, "Celá obrazovka"));
         assert!(has(&idle, "Chat · 7"));
+        app.room.recording = Some(crate::av1::recording::Grant::new(false));
+        app.room.recording_info.recorder = Some(2);
+        let recording = frame(&mut app, vec![]);
+        assert!(has(&recording, "Nahrává Jan"));
+        assert!(!has(&recording, "Celá obrazovka"));
         let awake = frame(
             &mut app,
             vec![eframe::egui::Event::PointerMoved(at + vec2(4., 0.))],

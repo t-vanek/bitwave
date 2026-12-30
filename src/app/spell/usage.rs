@@ -27,7 +27,9 @@ pub(super) fn word(id: usize) -> (&'static str, i32) {
 fn ids(chunk: &[u8], lo: usize, hi: usize, count: usize) -> impl Iterator<Item = usize> + '_ {
     let start = (count + 1) * 4;
     chunk[start + read(chunk, lo * 4)..start + read(chunk, hi * 4)]
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|r| r[0] as usize | ((r[1] as usize) << 8) | ((r[2] as usize) << 16))
 }
 fn hash(bytes: &[u8]) -> u64 {
@@ -247,7 +249,7 @@ mod tests {
         assert!(IDX.len() + CTX.len() < 26 * 1024 * 1024);
         for k in 0..4 {
             let data = section(CTX, k);
-            assert!(data.len() % 12 == 0 && data.len() / 12 > 25000);
+            assert!(data.len().is_multiple_of(12) && data.len() / 12 > 25000);
             assert!((0..data.len() / 12).all(|i| read(data, i * 12 + 8) & 0xfffff < 520000));
         }
         assert!(

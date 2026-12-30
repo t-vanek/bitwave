@@ -1,7 +1,25 @@
 use crate::{net::*, room::*};
 mod downloads;
+mod membership;
 mod files;
+mod recording;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+// Routing tests need independent packet sequences, not concurrent GPU encoder
+// sessions. Encode the same synthetic keyframes once, before opening any rooms.
+pub(crate) fn screen_frames() -> &'static [Arc<Vec<u8>>; 12] {
+    static FRAMES: OnceLock<[Arc<Vec<u8>>; 12]> = OnceLock::new();
+    FRAMES.get_or_init(|| {
+        let mut encoder = crate::video::Compressor::new(crate::video::Quality::default()).unwrap();
+        let image = crate::video::sample(1920, 1080);
+        std::array::from_fn(|_| {
+            let frame = encoder.encode(&image, true).unwrap();
+            assert!(frame.len() > 9 && frame[4] & 1 != 0);
+            Arc::new(frame)
+        })
+    })
+}
 
 fn wait(s: &Session, what: &str, mut accept: impl FnMut(&Output) -> bool) -> Output {
     let end = Instant::now() + Duration::from_secs(30);
@@ -199,6 +217,7 @@ fn relay_requires_a_willing_common_member() {
 
 #[test]
 fn relay_blocked_pair_failover_and_recovery() {
+    let frames = screen_frames();
     // Shared history can race the live message during route changes. Require
     // real-time delivery over the tunnel, with no alternate history source.
     let (h, helper, code) = opened(
@@ -277,13 +296,8 @@ fn relay_blocked_pair_failover_and_recovery() {
     ))
     .unwrap();
     until("shared sound", || b.track.len() == 960);
-    let mut enc = crate::video::Compressor::new(crate::video::Quality::default()).unwrap();
-    let raw = crate::video::sample(1920, 1080);
-    for _ in 0..6 {
-        let frame = enc.encode(&raw, true).unwrap();
-        if !frame.is_empty() {
-            a.tx.try_send(Input::Screen(frame.into())).unwrap();
-        }
+    for frame in &frames[..6] {
+        a.tx.try_send(Input::Screen(frame.clone())).unwrap();
         std::thread::sleep(Duration::from_millis(55));
     }
     until("missing relay video", || {
@@ -556,6 +570,7 @@ fn reconnect_after_one_stop(stop: Action) {
 
 #[test]
 fn full_mesh_media_and_same_invite() {
+    let frames = screen_frames();
     let (h, _, code) = open("Petr", None);
     let (a, alice, _) = open("Ada", Some(&code));
     let (b, bob, _) = open("Bob", Some(&code));
@@ -612,13 +627,8 @@ fn full_mesh_media_and_same_invite() {
         crate::metrics::clock::micros(),
     ))
     .unwrap();
-    let mut enc = crate::video::Compressor::new(crate::video::Quality::default()).unwrap();
-    let raw = crate::video::sample(1920, 1080);
-    for _ in 0..6 {
-        let frame = enc.encode(&raw, true).unwrap();
-        if !frame.is_empty() {
-            a.tx.try_send(Input::Screen(frame.into())).unwrap();
-        }
+    for frame in &frames[..6] {
+        a.tx.try_send(Input::Screen(frame.clone())).unwrap();
         std::thread::sleep(Duration::from_millis(32));
     }
     for who in [&h, &b, &c] {
@@ -649,11 +659,8 @@ fn full_mesh_media_and_same_invite() {
     for s in [&a, &b, &c, &d] {
         full(s, 4);
     }
-    let mut enc2 = crate::video::Compressor::new(crate::video::Quality::default()).unwrap();
-    let frame = enc2
-        .encode(&crate::video::sample(1920, 1080), true)
-        .unwrap();
-    a.tx.try_send(Input::Screen(frame.into())).unwrap();
+    // A restarted encoder begins its sequence at zero.
+    a.tx.try_send(Input::Screen(frames[0].clone())).unwrap();
     for s in [&b, &c, &d] {
         until("new viewer", || {
             s.latest
@@ -720,6 +727,161 @@ fn custom_role_revocation_stops_active_screen_on_both_clients() {
 }
 
 #[test]
+fn moderation_strict_entry_and_ban() {
+    use custom::{Policy, Value, moderation as md};
+    let (a, _, invite) = open("Adam", None);
+    let Output::Settings(board) = wait(
+        &a,
+        "policy",
+        |o| matches!(o,Output::Settings(b) if b.owner().is_some()),
+    ) else {
+        unreachable!()
+    };
+    let mut edit = board.edit(board.owner().unwrap(), Value::Policy(Policy::default()));
+    edit.rules = Some(md::Options {
+        strict: true,
+        days: 10,
+    });
+    a.tx.try_send(Input::Settings(Box::new(edit))).unwrap();
+    let Output::Settings(board) = wait(
+        &a,
+        "strict",
+        |o| matches!(o,Output::Settings(b) if b.options().strict),
+    ) else {
+        unreachable!()
+    };
+    let (b, _, _) = open("Eva", Some(&invite));
+    let (c, c_id, _) = open("Jan", Some(&invite));
+    for peer in [&a, &b, &c] {
+        full(peer, 3);
+    }
+    action(
+        &c,
+        Action::Call {
+            listening: true,
+            mic: true,
+        },
+    );
+    let Output::Report(Event::State(r)) = wait(
+        &a,
+        "profile",
+        |o| matches!(o,Output::Report(Event::State(r)) if r.members[&c_id].mic),
+    ) else {
+        unreachable!()
+    };
+    let target = r.members[&c_id].profile.unwrap();
+    a.tx.try_send(Input::Moderate(Box::new(md::Command {
+        scope: board.scope,
+        policy: board.id(custom::Slot::Policy),
+        target,
+        action: md::Action::Ban,
+        duration: 60_000,
+        reason: String::new(),
+        note: String::new(),
+    })))
+    .unwrap();
+    for peer in [&a, &b] {
+        state(peer, "excluded", |r| {
+            r.members.len() == 2 && !r.members.contains_key(&c_id)
+        });
+        wait(
+            peer,
+            "ban",
+            |o| matches!(o,Output::Settings(b) if b.blocked(target,md::BAN)),
+        );
+    }
+}
+
+#[test]
+fn moderation_three_peers_offline_owner_and_muted_call() {
+    use custom::{Policy, Value, moderation as md};
+    let (a, _, invite) = open("Adam", None);
+    let Output::Settings(board) = wait(
+        &a,
+        "policy",
+        |o| matches!(o,Output::Settings(b) if b.owner().is_some()),
+    ) else {
+        unreachable!()
+    };
+    let (b, b_id, _) = open("Eva", Some(&invite));
+    let (c, c_id, _) = open("Jan", Some(&invite));
+    let Output::Report(Event::State(r)) = wait(
+        &a,
+        "profiles",
+        |o| matches!(o,Output::Report(Event::State(r)) if r.members.len()==3 && r.members.values().all(|m|m.profile.is_some())),
+    ) else {
+        unreachable!()
+    };
+    full(&b, 3);
+    full(&c, 3);
+    let actor = r.members[&b_id].profile.unwrap();
+    let target = r.members[&c_id].profile.unwrap();
+    let mut p = Policy::default();
+    p.members.insert(actor, 1);
+    a.tx.try_send(Input::Settings(Box::new(
+        board.edit(board.owner().unwrap(), Value::Policy(p)),
+    )))
+    .unwrap();
+    let granted = |s: &Session| {
+        let Output::Settings(v) = wait(
+            s,
+            "grant",
+            |o| matches!(o,Output::Settings(b) if b.privileges(actor)&md::MUTE!=0),
+        ) else {
+            unreachable!()
+        };
+        v
+    };
+    let grant = granted(&b);
+    granted(&c);
+    drop(a);
+    for peer in [&b, &c] {
+        state(peer, "owner left", |r| r.members.len() == 2);
+    }
+    action(
+        &c,
+        Action::Call {
+            listening: true,
+            mic: true,
+        },
+    );
+    state(&b, "microphone on", |r| r.members[&c_id].mic);
+    b.tx.try_send(Input::Moderate(Box::new(md::Command {
+        scope: grant.scope,
+        policy: grant.id(custom::Slot::Policy),
+        target,
+        action: md::Action::Silence,
+        duration: 60_000,
+        reason: "Porušení pravidel".into(),
+        note: "Jen na mém zařízení".into(),
+    })))
+    .unwrap();
+    for peer in [&b, &c] {
+        wait(
+            peer,
+            "silence",
+            |o| matches!(o,Output::Settings(b) if b.blocked(target,md::MUTE) && b.blocked(target,md::CHAT)),
+        );
+    }
+    action(&c, Action::Chat("omezeno".into()));
+    wait(
+        &c,
+        "restricted chat",
+        |o| matches!(o,Output::ChatError(e) if e.contains("omezené")),
+    );
+    action(
+        &c,
+        Action::Call {
+            listening: true,
+            mic: true,
+        },
+    );
+    state(&b, "stays muted", |r| {
+        r.members[&c_id].listening && !r.members[&c_id].mic
+    });
+}
+
+#[test]
 fn simultaneous_shares_converge() {
     let (a, _, code) = open("Adam", None);
     let (b, _, _) = open("Bob", Some(&code));
@@ -755,21 +917,68 @@ fn simultaneous_shares_converge() {
 }
 
 #[test]
-fn ten_members_all_to_all() {
+fn room_capacity_rejects_extra_member_and_syncs_owner_changes() {
+    use custom::Value;
+    let host = Session::configured(
+        "Adam".into(),
+        None,
+        None,
+        false,
+        false,
+        RoomOptions::Private(false, RoomCapacity(2)),
+    );
+    let (a, _, invite) = opened(host, None);
+    let Output::Settings(board) = wait(&a, "capacity", |o| matches!(o, Output::Settings(_))) else {
+        unreachable!()
+    };
+    assert_eq!(board.capacity().0, 2);
+    let (b, _, _) = open("Eva", Some(&invite));
+    state(&b, "signed capacity", |r| {
+        r.capacity.0 == 2 && r.members.len() == 2
+    });
+    let rejected = Session::start("Filip".into(), Some(invite.clone()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Output::Failed(reason) = rejected
+            .rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap()
+        {
+            assert!(reason.contains("plná"), "{reason}");
+            break;
+        }
+    }
+    let edit = board.edit(board.owner().unwrap(), Value::Capacity(RoomCapacity(15)));
+    a.tx.try_send(Input::Settings(Box::new(edit))).unwrap();
+    for peer in [&a, &b] {
+        state(peer, "new capacity", |r| {
+            r.capacity.0 == 15 && r.members.len() == 2
+        });
+    }
+    let (c, _, _) = open("Filip", Some(&invite));
+    state(&c, "late arrival", |r| {
+        r.capacity.0 == 15 && r.members.len() == 3
+    });
+    full(&a, 3);
+}
+
+#[test]
+fn eleven_members_all_to_all() {
+    const MEMBERS: usize = 11;
     let (a, _, code) = open("Zero", None);
     let mut group = vec![a];
-    for i in 1..CAPACITY {
+    for i in 1..MEMBERS {
         group.push(Session::start(format!("user {i}"), Some(code.clone())));
     }
     for member in &group {
-        full(member, CAPACITY);
+        full(member, MEMBERS);
     }
     for (i, s) in group.iter().enumerate() {
         action(s, Action::Chat(format!("hello {i}")));
     }
     for member in &group {
         let mut received = std::collections::BTreeSet::new();
-        for _ in 0..CAPACITY {
+        for _ in 0..MEMBERS {
             let Output::Post(post) = wait(
                 member,
                 "group chat",
@@ -780,7 +989,7 @@ fn ten_members_all_to_all() {
             assert!(received.insert(post.details.sender.unwrap()));
         }
     }
-    println!("10 members, 45 independent links and 100 chat deliveries");
+    println!("11 members, 55 independent links and 121 chat deliveries");
 }
 
 #[test]
@@ -797,7 +1006,7 @@ fn discovery_private_saved_and_public_lan_without_approval() {
         ..Default::default()
     }]);
     until("saved room not found", || {
-        browser.snapshot().known.get(&tag) == Some(&Some(1))
+        browser.snapshot().known.get(&tag) == Some(&Some((1, CAPACITY)))
     });
     assert!(browser.snapshot().rooms.is_empty());
     assert_eq!(stats(&a).0, 0);
@@ -808,6 +1017,7 @@ fn discovery_private_saved_and_public_lan_without_approval() {
         false,
         false,
         crate::net::RoomOptions::Public {
+            capacity: RoomCapacity(22),
             title: "Klub".into(),
             live_only: false,
         },
@@ -832,6 +1042,7 @@ fn discovery_private_saved_and_public_lan_without_approval() {
     assert_eq!(entry.title(), "Klub");
     assert_eq!(entry.source(), "LAN");
     assert_eq!(entry.count, 1);
+    assert_eq!(entry.capacity, 22);
     assert!(!browser.snapshot().rooms.contains_key(&tag));
     let b = Session::configured("Jana".into(), None, Some(entry), false, true, false);
     wait(
@@ -2386,6 +2597,7 @@ fn permanent_proofs_across_three_peers() {
 #[test]
 fn password_room_rejects_wrong_password_before_offline_open_and_keeps_saved_access() {
     let options = |pass: &str| RoomOptions::Password {
+        capacity: Default::default(),
         password: zeroize::Zeroizing::new(pass.into()),
         live_only: true,
     };
@@ -2398,8 +2610,8 @@ fn password_room_rejects_wrong_password_before_offline_open_and_keeps_saved_acce
     assert!(live_only(&code));
     for (invite, opt) in [
         (code.clone(), options("chybná fráze k testu")),
-        (code.clone(), RoomOptions::Private(false)),
-        (local.clone(), RoomOptions::Private(false)),
+        (code.clone(), RoomOptions::from(false)),
+        (local.clone(), RoomOptions::from(false)),
     ] {
         let bad = Session::configured("Eva".into(), Some(invite), None, false, true, opt);
         assert!(matches!(
@@ -2457,6 +2669,7 @@ fn epoch_rotation_notifies_online_peers_and_disconnects() {
     use zeroize::Zeroizing;
     let pass = "První heslo sítě 54";
     let options = || RoomOptions::Password {
+        capacity: Default::default(),
         password: Zeroizing::new(pass.into()),
         live_only: false,
     };

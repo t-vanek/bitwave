@@ -114,14 +114,20 @@ fn file_descriptor_limits() {
     let mut m = Meta {
         validity: Default::default(),
         name: "Videa z hor.zip".into(),
-        size: files::LIMIT,
+        size: (100 << 30) + 7,
         hash: [1; 32],
         token: [2; 32],
         root: [3; 32],
     };
-    assert_eq!(m.blocks(), 102400);
+    assert_eq!(m.blocks(), 102401);
     assert_eq!(m.chunk_len(102399), Some(files::CHUNK));
-    assert_eq!(m.chunk_len(102400), None);
+    assert_eq!(m.chunk_len(102400), Some(7));
+    assert_eq!(m.chunk_len(102401), None);
+    assert_eq!(Meta::decode(&m.encode("").unwrap()).unwrap().0, m);
+    m.size = (4 << 40) + 7;
+    assert_eq!(m.block_size(), 2 * files::CHUNK);
+    assert_eq!(m.chunk_len(m.blocks() - 1), Some(7));
+    assert_eq!(Meta::decode(&m.encode("").unwrap()).unwrap().0, m);
     m.size = (1u64 << 35) + 7;
     assert_eq!(m.chunk_len(32768), Some(7));
     let text = m.encode(" poznámka\nřádek ").unwrap();
@@ -135,7 +141,14 @@ fn file_descriptor_limits() {
     m.size = 0;
     assert_eq!(m.chunk_len(0), Some(0));
     assert_eq!(m.chunk_len(1), None);
-    m.size = files::LIMIT + 1;
+    m.size = 32_736 << 30;
+    assert_eq!(m.block_size(), files::WINDOW_BYTES);
+    assert_eq!(m.chunk_len(m.blocks() - 1), Some(files::WINDOW_BYTES));
+    assert!(m.encode("").is_ok());
+    m.size += 1;
+    assert!(m.encode("").is_err());
+    m.size = u64::MAX;
+    assert!(m.chunk_len(0).is_none());
     assert!(m.encode("").is_err());
     for name in [
         "",

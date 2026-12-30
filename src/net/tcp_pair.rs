@@ -117,7 +117,7 @@ async fn send_ready(
     }
     let mut batch = Vec::with_capacity(16 * 1024);
     let mut add = |bytes: &[u8]| -> Result<()> {
-        ensure!((16..=2048).contains(&bytes.len()));
+        ensure!((16..=MAX_PACKET).contains(&bytes.len()));
         batch.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
         batch.extend_from_slice(bytes);
         Ok(())
@@ -178,7 +178,7 @@ impl Pool {
                     }
                     continue;
                 }
-                ensure!((1..=3).contains(&frame[0]) && frame.len() >= 21);
+                ensure!((1..=3).contains(&frame[0]) && (21..=2048).contains(&frame.len()));
                 let dst = number(&frame[1..]);
                 ensure!(dst != me);
                 frame[1..5].copy_from_slice(&me.to_be_bytes());
@@ -314,7 +314,7 @@ pub(in crate::net) async fn connect_mesh(
             } else if packet[0] == 4 && public {
                 Notice::Neighbors(addresses(&packet)?)
             } else {
-                ensure!((1..=3).contains(&packet[0]) && packet.len() >= 21);
+                ensure!((1..=3).contains(&packet[0]) && (21..=2048).contains(&packet.len()));
                 Notice::Packet(packet)
             };
             bus.send((index, notice))

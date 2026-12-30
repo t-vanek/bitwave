@@ -138,6 +138,11 @@ impl BitWave {
             self.close_pip();
             return;
         };
+        let stream = if here {
+            Some((self.tab_id, self.find.title.as_str(), &self.room, self.me))
+        } else {
+            self.hub.recording_rooms().find(|(id, ..)| *id == pin.tab)
+        };
         let mut close = false;
         let mut back = false;
         let viewport = ViewportId::from_hash_of("bitwave-pip");
@@ -170,7 +175,22 @@ impl BitWave {
                             child.send_viewport_cmd(ViewportCommand::StartDrag);
                         }
                         back = surface.double_clicked();
-                        if child.input(|i| i.pointer.hover_pos().is_some()) {
+                        let show = child.input(|i| i.pointer.hover_pos().is_some() || i.key_pressed(Key::Tab))
+                            || child.memory(|m| m.focused().is_some()) || Popup::is_any_open(child);
+                        if let Some((_, name, room, me)) = stream
+                            && let Some(grant) = &room.recording
+                            && grant.0.allowed() && (show || recording::active(room, me))
+                        {
+                            let bar = rect(r.left() + 4., r.top() + 4., r.width() - 8., 38.);
+                            ui.painter().rect_filled(bar, 5, Color32::from_black_alpha(220));
+                            let status = if (show || grant.0.active() || grant.0.requesting())
+                                && self.recording_action(ui, bar.with_min_x(bar.right() - 74.), &grant.0, name)
+                            {
+                                bar.with_max_x(bar.right() - 78.)
+                            } else { bar };
+                            recording::status(ui, room, me, status, true);
+                        }
+                        if show {
                             let action = rect(r.center().x - 85., r.bottom() - 48., 170., 36.);
                             let c = swatch();
                             if c.fluent {

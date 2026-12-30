@@ -597,6 +597,10 @@ mod tests {
                 .find(|(t, _)| *t == name)
                 .expect("author header");
             let mine = i == 0;
+            // In compact chat the avatar moves into the byline. The text
+            // and footer still use the full column below it.
+            let avatar = if width < 400. { 26. } else { 0. };
+            let gutter = if width < 400. { 10. } else { 64. };
             let edge = |bounds: &Rect| {
                 if !mine {
                     bounds.left()
@@ -608,15 +612,16 @@ mod tests {
                 .iter()
                 .find(|(t, _)| *t == lines[i].body)
                 .expect("message body");
+            assert!((edge(r) - gutter - avatar).abs() < 1.);
             if !mine {
-                assert!((r.left() - body.left()).abs() < 1.);
+                assert!((r.left() - avatar - body.left()).abs() < 1.);
             } else {
                 let (_, time) = labels
                     .iter()
                     .find(|(t, _)| *t == lines[i].time)
                     .expect("outgoing time");
                 assert!(time.center().y > r.bottom());
-                assert!(time.right() <= r.right() - 19.);
+                assert!(time.right() <= r.right() + avatar - 19.);
                 if paragraph {
                     assert!(time.top() >= body.bottom() - 1.);
                 } else {
@@ -624,7 +629,7 @@ mod tests {
                 }
             }
             if !mine || paragraph {
-                assert!((edge(body) - 64.).abs() < 1.);
+                assert!((edge(body) - gutter).abs() < 1.);
             }
             if width < 725. && mine && paragraph {
                 // The compact rail and its 6 pt bridge remain outside the wrapped paragraph.

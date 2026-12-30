@@ -293,7 +293,7 @@ pub(crate) fn legacy_frame(frame: &mut Arc<Vec<u8>>) {
         bytes.truncate(bytes.len() - 8);
     }
 }
-fn video_payload(packet: &[u8]) -> Result<(VideoCodec, Color, Option<u64>, &[u8])> {
+pub(crate) fn video_payload(packet: &[u8]) -> Result<(VideoCodec, Color, Option<u64>, &[u8])> {
     ensure!(packet.len() > 9);
     let (codec, color) = VideoCodec::parse(packet[4])?;
     if packet[4] & CAPTURE_TIME == 0 {
@@ -454,6 +454,7 @@ impl Window {
 struct Pending {
     raw: Rc<Pixels>,
     start: Instant,
+    submitted: Instant,
     scale: &'static str,
 }
 // One drained encoder may stay warm across a brief downscale. Never
@@ -634,14 +635,7 @@ impl Compressor {
             if next.adjust(self.quality, self.size, now) {
                 return Ok(false);
             }
-            let accepted = self.issue(
-                Pending {
-                    raw,
-                    start: now,
-                    scale,
-                },
-                true,
-            )?;
+            let accepted = self.issue(raw, true, scale, now)?;
             if accepted {
                 self.rate = next;
                 self.prepared = None;
@@ -664,16 +658,15 @@ impl Compressor {
                 self.hw = None;
             }
         }
-        self.issue(
-            Pending {
-                raw,
-                start: Instant::now(),
-                scale,
-            },
-            boundary,
-        )
+        self.issue(raw, boundary, scale, Instant::now())
     }
-    fn issue(&mut self, job: Pending, key: bool) -> Result<bool> {
+    fn issue(
+        &mut self,
+        raw: Rc<Pixels>,
+        key: bool,
+        scale: &'static str,
+        start: Instant,
+    ) -> Result<bool> {
         let (w, h) = self.size;
         if key
             && self.hw.is_none()
@@ -696,11 +689,18 @@ impl Compressor {
         let hw = self.hw.as_mut().ok_or_else(|| anyhow::anyhow!(
             "Nelze spustit {} při {w} × {h} v režimu {}. Zkus AV1 v SDR 8 bitů do 1080p a 30 FPS.",
             self.quality.codec.label(), self.quality.color.label()))?;
-        if !hw.push(&job.raw, key)? {
+        if !hw.push(&raw, key)? {
             return Ok(false);
         }
         self.gop_frames = if key { 1 } else { self.gop_frames + 1 };
-        self.jobs.push_back(job);
+        // Opening a codec can take longer than two frame intervals.
+        // Keep that cost in pipeline metrics, separate from the GPU wait.
+        self.jobs.push_back(Pending {
+            raw,
+            start,
+            submitted: Instant::now(),
+            scale,
+        });
         Ok(true)
     }
     pub fn poll(
@@ -743,7 +743,7 @@ impl Compressor {
             self.reset();
             if self.rate.qp < 51 {
                 self.rate.qp = (self.rate.qp + 10).min(51);
-                ensure!(self.issue(job, true)?);
+                ensure!(self.issue(job.raw, true, job.scale, job.start)?);
                 return Ok(None);
             }
         } else {

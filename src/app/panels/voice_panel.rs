@@ -109,7 +109,7 @@ fn quality(ui: &Ui, r: Rect, link: LinkSample, direct: bool, details: impl FnOnc
     controls::reveal(p, &hit, r);
     signal_bars(p, r, level, tint);
     let summary = if link.rtt_ms.is_none() {
-        hint.to_owned()
+        "Podrobnosti spojení".to_owned()
     } else {
         format!("{ms}  ·  {hint}")
     };
@@ -176,6 +176,7 @@ pub(in crate::app) fn signal_bars(p: &Painter, r: Rect, level: usize, tint: Colo
 enum ShareAction {
     Start,
     Stop,
+    Cancel,
 }
 
 impl ShareAction {
@@ -195,32 +196,33 @@ impl ShareAction {
     fn label(self) -> &'static str {
         match self {
             Self::Start => "Sdílet",
-            Self::Stop => "Zastavit",
+            Self::Stop => "Ukončit\nsdílení",
+            Self::Cancel => "Zrušit\nžádost",
         }
     }
 
     fn clicked(self, ui: &Ui, r: Rect, enabled: bool) -> bool {
         let (icon, hint) = match self {
             Self::Start => (Icon::Display, "Sdílet obrazovku"),
-            Self::Stop => (Icon::Stop, "Zastavit sdílení obrazovky"),
+            Self::Stop => (Icon::Stop, "Ukončit sdílení"),
+            Self::Cancel => (Icon::Stop, "Zrušit žádost"),
         };
         voice_control(ui, r, Some(icon), hint, self == Self::Stop, enabled)
     }
 }
 
-fn listening_button(ui: &Ui, r: Rect, silent: bool, enabled: bool) -> bool {
-    voice_control(
-        ui,
-        r,
-        Some(if silent { Icon::Silent } else { Icon::Speaker }),
-        if silent {
-            "Zapnout poslech"
-        } else {
-            "Vypnout poslech hovoru, sdílení a pozadí"
-        },
-        !silent,
-        enabled,
-    )
+pub(in crate::app) fn listening_button(
+    ui: &Ui,
+    r: Rect,
+    state: voice::Listening,
+    enabled: bool,
+) -> bool {
+    let hit = voice_control(ui, r, Some(state.icon()), &state.hint(), !state.silent(), enabled);
+    state.link.badge(ui.painter(), r);
+    if state.device_muted || state.waiting {
+        fluent::device_badge(ui.painter(), r);
+    }
+    hit
 }
 
 fn voice_heading(
@@ -230,6 +232,7 @@ fn voice_heading(
     hint: Option<&str>,
     activity: f32,
     go_back: bool,
+    link: voice::Link,
 ) -> bool {
     let c = swatch();
     let p = ui.painter();
@@ -271,9 +274,25 @@ fn voice_heading(
             );
         }
     }
+    let mut label = heading.with_min_x(heading.left() + 33.);
+    if let Some(percent) = link.battery() {
+        let color = link.color();
+        let value = link.percent(percent);
+        let width = if value.starts_with('≈') { 48. } else { 40. };
+        let at = heading.right_center() - vec2(width + 12., 0.);
+        let body = Rect::from_center_size(at, vec2(16., 9.));
+        p.rect_stroke(body, 2, Stroke::new(1.2_f32, color), StrokeKind::Inside);
+        p.rect_filled(Rect::from_center_size(at + vec2(9., 0.), vec2(2., 4.)), 1, color);
+        if percent > 0 {
+            let fill = body.shrink(2.);
+            p.rect_filled(fill.with_max_x(fill.left() + fill.width() * percent as f32 / 100.), 1, color);
+        }
+        center(p, heading.right_center() - vec2(width / 2., 0.), &value, 12., color);
+        label = label.with_max_x(body.left() - 6.);
+    }
     fit_text(
         p,
-        heading.with_min_x(heading.left() + 33.),
+        label,
         title,
         16.,
         if go_back { c.accent } else { c.text },
@@ -282,6 +301,30 @@ fn voice_heading(
 }
 
 impl BitWave {
+    pub(in crate::app) fn microphone_button(
+        &self,
+        ui: &Ui,
+        r: Rect,
+        glyph: Icon,
+        hint: &str,
+        enabled: bool,
+    ) -> bool {
+        let link = self.mic_link();
+        let external = self.device_mic_muted();
+        let hint = if external {
+            link.hint(&format!("{}\n{hint}", self.device_mic_hint()))
+        } else {
+            link.hint(hint)
+        };
+        let hit = voice_control(ui, r, Some(if external { Icon::Mute } else { glyph }),
+            &hint, self.active_mic() && !external, enabled);
+        link.badge(ui.painter(), r);
+        if external {
+            fluent::device_badge(ui.painter(), r);
+        }
+        hit
+    }
+
     pub(super) fn voice_panel_height(&self, area: Rect) -> f32 {
         (area.height() * 0.25).clamp(122., 156.)
     }
@@ -339,7 +382,7 @@ impl BitWave {
         p.hline(r.x_range(), r.top(), Stroke::new(1_f32, c.border));
         let area = r.shrink2(vec2(if r.width() < 240. { 12. } else { 16. }, 0.));
         let compact = r.height() < 140.;
-        let buttons = area.with_max_y(area.bottom() - if compact { 8. } else { 21. });
+        let buttons = area.with_max_y(area.bottom() - if compact { 8. } else if sharing { 28. } else { 21. });
         let buttons = buttons.with_min_y(buttons.bottom() - if compact { 36. } else { 40. });
         let heading = area.with_max_y(area.top() + if compact { 32. } else { 42. });
         let info = area
@@ -386,9 +429,10 @@ impl BitWave {
                 heading
                     .with_min_x(heading.right() - 34.)
                     .shrink2(vec2(0., 2.)),
-                self.voice_settings.silent(),
+                self.listening(),
                 can_act,
             );
+        let output = self.listening().link;
         let open = voice_heading(
             &controls,
             if drawer_listen {
@@ -400,13 +444,14 @@ impl BitWave {
             clickable.then_some(header_hint.as_str()),
             activity,
             go_back,
+            if output.battery().is_some() { output } else { self.mic_link() },
         );
         let share = ShareAction::available(
             direct,
             remote_id.is_some(),
             sharing,
             room.sharing.is_some() || !self.role_allows_share(),
-        );
+        ).map(|action| if requesting { ShareAction::Cancel } else { action });
         let (mut join, mut hang, mut mic) = (false, false, false);
         let screen;
         let (ptt, blocked) = self.owner_ptt();
@@ -487,8 +532,8 @@ impl BitWave {
             } else {
                 (Icon::Mute, "Zapnout mikrofon")
             };
-            mic = voice_control(&controls, slot(0.), Some(glyph), name, call.mic(), can_act);
-            let mic_on = call.mic();
+            mic = self.microphone_button(&controls, slot(0.), glyph, name, can_act);
+            let mic_on = call.mic() && !self.device_mic_muted();
             let peak = if mic_on && !reconnecting && can_act {
                 (self
                     .voice_settings
@@ -520,16 +565,25 @@ impl BitWave {
                     color,
                 );
             }
+            let listening = self.listening();
             if !compact {
                 for (i, label) in [
-                    Some(if ptt {
+                    Some(if self.device_mic_muted() {
+                        "Zařízení"
+                    } else if ptt {
                         "PTT"
                     } else if mic_on {
                         "Mikrofon"
                     } else {
                         "Ztlumeno"
                     }),
-                    Some("Zvuk"),
+                    Some(if listening.device_muted {
+                        "Zařízení"
+                    } else if listening.muted {
+                        "Vypnuto"
+                    } else {
+                        "Zapnuto"
+                    }),
                     share.map(ShareAction::label),
                     Some("Zavěsit"),
                 ]
@@ -540,14 +594,22 @@ impl BitWave {
                     let r = slot(i as f32);
                     center(
                         &p,
-                        r.center_bottom() + vec2(0., 9.),
+                        r.center_bottom() + vec2(0., if sharing { 13. } else { 9. }),
                         label,
-                        if r.width() < 50. { 10. } else { 11. },
-                        if i == 0 && !mic_on { c.danger } else { c.sub },
+                        if r.width() < 50. || sharing && i == 2 { 10. } else { 11. },
+                        match i {
+                            0 if self.device_mic_muted() => AMBER,
+                            1 if listening.device_muted => AMBER,
+                            0 if !mic_on => c.danger,
+                            1 if listening.muted => c.danger,
+                            1 => c.accent,
+                            2 if sharing => c.danger,
+                            _ => c.sub,
+                        },
                     );
                 }
             }
-            sound = listening_button(&controls, slot(1.), self.voice_settings.silent(), can_act);
+            sound = listening_button(&controls, slot(1.), listening, can_act);
             screen = share.filter(|action| action.clicked(&controls, slot(2.), can_act));
             hang = voice_control(
                 &controls,
@@ -594,10 +656,10 @@ impl BitWave {
             if !compact && let Some(action) = share {
                 center(
                     &p,
-                    pos2(buttons.right() - 20., buttons.bottom() + 9.),
+                    pos2(buttons.right() - 20., buttons.bottom() + if sharing { 13. } else { 9. }),
                     action.label(),
-                    11.,
-                    c.sub,
+                    if sharing { 10. } else { 11. },
+                    if sharing { c.danger } else { c.sub },
                 );
             }
             let hit = button_response(&mut controls, left, label, None, c.selected, c.accent);
@@ -638,7 +700,7 @@ impl BitWave {
             }
         } else if sound {
             self.toggle_sound();
-        } else if screen == Some(ShareAction::Stop) {
+        } else if matches!(screen, Some(ShareAction::Stop | ShareAction::Cancel)) {
             self.with_owner(Self::stop_share);
             self.hub.restore_audio |= remote_id.is_some();
         } else if screen == Some(ShareAction::Start) {
@@ -679,7 +741,9 @@ pub(in crate::app) fn voice_control(
     );
     let p = ui.painter();
     if let Some(glyph) = glyph {
-        let (base, border) = if active {
+        let (base, border) = if matches!(glyph, Icon::Stop) {
+            (c.field, c.danger)
+        } else if active {
             (c.selected, c.accent)
         } else {
             (c.panel, c.border)
@@ -693,8 +757,8 @@ pub(in crate::app) fn voice_control(
         if enabled {
             controls::reveal(p, &hit, r);
         }
-        if matches!(glyph, Icon::Speaker | Icon::Silent) {
-            fluent::headphones(p, r.center(), matches!(glyph, Icon::Silent));
+        if matches!(glyph, Icon::Speaker | Icon::Headphones) {
+            fluent::listening_icon(p, r, glyph, !active);
         } else {
             icon(
                 p,
@@ -702,7 +766,7 @@ pub(in crate::app) fn voice_control(
                 glyph,
                 if !enabled {
                     c.sub
-                } else if matches!(glyph, Icon::Mute) {
+                } else if matches!(glyph, Icon::Mute | Icon::Stop) {
                     c.danger
                 } else if active {
                     c.accent
@@ -754,6 +818,29 @@ pub(in crate::app) fn voice_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_link_battery_fits_the_narrow_heading() {
+        let ctx = Context::default();
+        let heading = rect(0., 0., 156., 32.);
+        for level in [0, 51, 100, 255] {
+            let frame = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    voice_heading(ui, heading, "Hlasový chat", None, 0., false, voice::Link::radio(level));
+                });
+            });
+            let mut count = 0;
+            for entry in &frame.shapes {
+                if let Shape::Text(t) = &entry.shape && t.galley.text().ends_with('%') {
+                    count += 1;
+                    assert_eq!(t.galley.text(), format!("{level} %"));
+                    let area = heading.with_min_x(heading.right() - 40.).expand(1.);
+                    assert!(area.contains_rect(Rect::from_min_size(t.pos, t.galley.size())));
+                }
+            }
+            assert_eq!(count, usize::from(level <= 100));
+        }
+    }
 
     #[test]
     fn share_only_starts_here_and_stop_stays_with_parked_owner() {

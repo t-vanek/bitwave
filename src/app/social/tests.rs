@@ -141,6 +141,126 @@ fn typing_is_ephemeral_and_follows_identity_until_leave() {
 }
 
 #[test]
+fn auto_away_uses_windows_idle_without_saving_it_or_changing_the_note() {
+    let mut app = room(1);
+    let ctx = Context::default();
+    assert!(app.save_presence(Presence::Online, None, Some("Pracuji".into())));
+    app.update_auto_away(&ctx, Some(299));
+    assert_eq!(app.social.effective_status(), Presence::Online);
+    app.update_auto_away(&ctx, Some(300));
+    assert_eq!(app.social.book.status, Presence::Online);
+    assert_eq!(
+        app.roster_info(&app.room.members[&1]).presence,
+        Some(Presence::Away)
+    );
+    assert_eq!(
+        app.social.presence(),
+        Signal::Presence(Presence::Away, "Pracuji".into())
+    );
+    assert!(!app.alerts.quiet);
+    app.update_auto_away(&ctx, None);
+    assert_eq!(app.social.effective_status(), Presence::Away);
+    app.update_auto_away(&ctx, Some(0));
+    assert_eq!(app.social.effective_status(), Presence::Online);
+}
+
+#[test]
+fn auto_away_respects_manual_states_and_rechecks_after_quiet_timer() {
+    let mut app = room(1);
+    let ctx = Context::default();
+    for status in [Presence::Away, Presence::Busy, Presence::Invisible] {
+        assert!(app.save_presence(Presence::Online, None, None));
+        app.update_auto_away(&ctx, Some(301));
+        assert!(app.save_presence(status, None, Some("Pauza".into())));
+        for idle in [0, 900] {
+            app.update_auto_away(&ctx, Some(idle));
+            assert!(!app.social.auto_away);
+            assert_eq!(app.social.effective_status(), status);
+            assert_eq!(app.alerts.quiet, status == Presence::Busy);
+        }
+    }
+    assert_eq!(
+        app.social.presence(),
+        Signal::Presence(Presence::Invisible, String::new())
+    );
+    assert!(app.save_presence(Presence::Online, None, None));
+    app.update_auto_away(&ctx, Some(300));
+    assert!(app.start_quiet(Some(1)));
+    assert_eq!(
+        app.social.book.quiet_timer.unwrap().resume,
+        Presence::Online
+    );
+    app.check_quiet_timer(&ctx);
+    app.update_auto_away(&ctx, Some(301));
+    assert_eq!(app.social.effective_status(), Presence::Away);
+    assert!(!app.alerts.quiet);
+}
+
+#[test]
+fn auto_away_respects_custom_timeout_and_own_presentation() {
+    let mut app = room(1);
+    let ctx = Context::default();
+    app.preferences.auto_away.minutes = 1;
+    app.room.sharing = Some(2);
+    app.update_auto_away(&ctx, Some(60));
+    assert_eq!(app.social.effective_status(), Presence::Away);
+    app.room.sharing = app.me;
+    app.update_auto_away(&ctx, Some(61));
+    assert_eq!(app.social.effective_status(), Presence::Online);
+    app.preferences.auto_away.keep_online = false;
+    app.update_auto_away(&ctx, Some(62));
+    assert_eq!(app.social.effective_status(), Presence::Away);
+    app.preferences.auto_away.enabled = false;
+    app.update_auto_away(&ctx, Some(63));
+    assert_eq!(app.social.effective_status(), Presence::Online);
+}
+
+#[test]
+fn quiet_timer_survives_note_edits_and_restores_the_original_state_after_restart() {
+    let mut app = room(1);
+    let ctx = Context::default();
+    assert!(app.save_presence(Presence::Invisible, None, None));
+    let now = chrono::Utc::now().timestamp();
+    assert!(app.start_quiet(Some(now + 900)));
+    assert!(app.start_quiet(Some(now + 3600)));
+    let timer = app.social.book.quiet_timer.unwrap();
+    assert_eq!(timer.resume, Presence::Invisible);
+    assert!(app.save_presence(Presence::Busy, Some(timer), Some("Na cestě".into())));
+    app.check_quiet_timer(&ctx);
+    assert!(app.alerts.quiet);
+    let mut restarted = room(1);
+    restarted.social.book = app.social.book.clone();
+    restarted.social.book.quiet_timer.as_mut().unwrap().until = now - 1;
+    restarted.social.loaded = true;
+    restarted.load_social();
+    restarted.check_quiet_timer(&ctx);
+    assert_eq!(restarted.social.book.status, Presence::Invisible);
+    assert_eq!(restarted.social.book.note, "Na cestě");
+    assert_eq!(restarted.social.book.quiet_timer, None);
+    assert!(!restarted.alerts.quiet);
+    assert_eq!(
+        restarted.social.presence(),
+        Signal::Presence(Presence::Invisible, String::new())
+    );
+}
+
+#[test]
+fn manual_status_and_unlimited_quiet_cancel_the_previous_deadline() {
+    let mut app = room(1);
+    let ctx = Context::default();
+    assert!(app.start_quiet(Some(1)));
+    assert!(app.save_presence(Presence::Away, None, None));
+    app.check_quiet_timer(&ctx);
+    assert_eq!(app.social.book.status, Presence::Away);
+    assert_eq!(app.social.book.quiet_timer, None);
+    assert!(app.start_quiet(Some(1)));
+    assert!(app.start_quiet(None));
+    app.check_quiet_timer(&ctx);
+    assert!(app.alerts.quiet);
+    assert_eq!(app.social.book.quiet_timer, None);
+}
+
+#[test]
 fn invisible_hides_the_note_and_busy_quiets_alerts() {
     let mut app = room(1);
     app.social.loaded = true;
@@ -213,6 +333,23 @@ fn connected_friends() -> (BitWave, BitWave, Profile, Profile) {
     });
 
     (alice, bob, ka, kb)
+}
+
+#[test]
+fn auto_away_announces_each_transition_to_a_connected_friend() {
+    let (mut alice, mut bob, _, kb) = connected_friends();
+    let ctx = Context::default();
+    for (idle, state) in [(300, Presence::Away), (0, Presence::Online)] {
+        alice.update_auto_away(&ctx, Some(idle));
+        assert!(alice.social.links[&kb].announced.is_none());
+        poll_pair(&mut alice, &mut bob, |_, b| {
+            b.presence == Some((state, String::new()))
+        });
+        let announced = alice.social.links[&kb].announced;
+        assert!(announced.is_some());
+        alice.update_auto_away(&ctx, Some(idle));
+        assert_eq!(alice.social.links[&kb].announced, announced);
+    }
 }
 
 #[test]

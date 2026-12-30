@@ -568,12 +568,16 @@ impl Selection {
     }
 }
 impl Archive {
-    pub fn attachment(&self, id: Hash) -> Option<(Cursor, Hash, u32)> {
+    pub fn attachment(&self, id: Hash,board:&custom::Board) -> Option<(Cursor, Hash, u32)> {
         let e = self
             .entries
             .iter()
-            .find(|e| e.id == id && e.meta.detachable())?;
+            .find(|e| e.id == id && e.meta.detachable() && !board.hidden(*e.author.as_bytes(),id))?;
         Some((e.cursor(), e.hash, e.size as u32))
+    }
+    pub fn visible_post(&self,author:Hash,id:Hash)->Option<Post>{
+        self.entries.iter().find(|e|e.id==id && *e.author.as_bytes()==author)?
+            .post(&self.scope,self.secret.public(),self.legacy.as_ref().map(hybrid::Signer::public)).ok()
     }
     pub fn missing_at(&self, id: Hash) -> Option<Cursor> {
         self.entries
@@ -582,6 +586,13 @@ impl Archive {
             .map(Entry::cursor)
     }
     pub fn select(&self, dir: Direction) -> Selection {
+        self.select_visible(dir,&custom::Board::default())
+    }
+    pub fn select_visible(&self,dir:Direction,board:&custom::Board)->Selection{
+        let hidden=board.active(now()).filter_map(|o|match o.action{
+            custom::moderation::Action::Hide(id)=>Some((o.target,id)),_=>None
+        }).collect::<std::collections::BTreeSet<_>>();
+        let visible=|e:&Entry|!hidden.contains(&(*e.author.as_bytes(),e.id));
         let len = self.entries.len();
         let around = matches!(dir, Direction::At(_));
         let pivot = match dir {
@@ -591,7 +602,8 @@ impl Archive {
             Direction::Newer(c) => self.entries.partition_point(|e| e.cursor() <= c),
         };
         let (mut lo, mut hi, mut bytes) = (pivot, pivot, 0);
-        while hi - lo < PAGE {
+        let mut count=0;
+        while count < PAGE {
             // Start with the target, then alternate sides within the normal byte budget.
             let forward = matches!(dir, Direction::Newer(_))
                 || around && hi < len && (lo == 0 || hi - pivot <= pivot - lo);
@@ -605,10 +617,11 @@ impl Archive {
             let Some(e) = self.entries.get(i) else {
                 break;
             };
-            if bytes + e.size > PAGE_BYTES && hi > lo {
-                break;
+            if visible(e){
+                if bytes + e.size > PAGE_BYTES && count>0 {break;}
+                bytes+=e.size;
+                count+=1;
             }
-            bytes += e.size;
             if forward {
                 hi += 1;
             } else {
@@ -619,7 +632,7 @@ impl Archive {
             room: self.scope,
             me: self.secret.public(),
             legacy: self.legacy.as_ref().map(hybrid::Signer::public),
-            rows: self.entries[lo..hi].to_vec(),
+            rows: self.entries[lo..hi].iter().filter(|e|visible(e)).cloned().collect(),
             dir,
             older: lo > 0,
             newer: hi < len,

@@ -74,6 +74,9 @@ impl Endpoint {
     pub(super) fn session_watch(&self) -> bool {
         self.status.session_watch
     }
+    pub(super) fn idle_seconds(&self) -> Option<u32> {
+        self.status.idle_seconds
+    }
     pub(super) fn hello_available(&self) -> Option<bool> {
         self.hello
     }

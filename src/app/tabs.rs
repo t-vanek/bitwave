@@ -18,6 +18,7 @@ pub(super) struct Hub {
     pub(super) members_shown: bool,
     pub(super) sidebar: rooms::Sidebar,
     rooms: Vec<Slot>,
+    pub(super) receipts: std::cell::RefCell<VecDeque<(String, crate::av1::recording::Receipt)>>,
     pub(super) pip: Option<pip::Pinned>,
     pub(super) floating: bool,
     pub background: bool,
@@ -70,7 +71,7 @@ room_fields! {
     chat:VecDeque<Line>, draft:String, media:media::Panel, ledger:crate::net::identity::Status,
     read_room:Option<(Tag, Cursor)>, error:String, call:Option<Call>,
     sharing:Option<Share>, requesting:bool, source:screen::Source, sound:bool,
-    paused_share:Option<(screen::Target, bool)>,
+    paused_share:Option<(screen::Target, bool)>, presenter_preview:bool,
     share_sound_muted:bool, playback:Option<crate::app_sound::Playback>,
 
 }
@@ -85,6 +86,8 @@ impl Slot {
 }
 pub(super) struct Online<'a> {
     pub id: u64,
+    pub ephemeral: bool,
+    pub owner: bool,
     pub title: &'a str,
     pub tag: Option<Tag>,
     pub room: &'a Room,
@@ -134,9 +137,16 @@ impl Hub {
         let owner = &self.rooms[self.owner()?];
         Some((owner.call.as_ref()?, owner.session.as_ref()))
     }
+    pub(super) fn parked_output(&self) -> Option<&crate::audio::Output> {
+        let owner = &self.rooms[self.owner()?];
+        owner.call.as_ref().map(Call::output)
+            .or_else(|| owner.playback.as_ref().map(|p| &p.output))
+    }
     pub fn parked(&self) -> impl Iterator<Item = Online<'_>> {
         self.rooms.iter().map(|s| Online {
             id: s.tab_id,
+            ephemeral: s.find.ephemeral,
+            owner: s.media.board.owner() == Some(s.ledger.own),
             title: &s.find.title,
             tag: s.ticket_tag,
             room: &s.room,
@@ -176,6 +186,10 @@ impl Hub {
         self.rooms
             .iter()
             .fold(current, |n, r| n.saturating_add(r.unread))
+    }
+    pub(super) fn recording_rooms(&self) -> impl Iterator<Item = (u64, &str, &Room, Option<Peer>)> {
+        self.rooms.iter().filter(|s| s.room.sharing.is_some())
+            .map(|s| (s.tab_id, s.find.title.as_str(), &s.room, s.me))
     }
     pub fn select(&mut self, id: u64) {
         self.pending = Some((id, TabAction::Select));
@@ -304,6 +318,48 @@ impl BitWave {
         self.find.history = None;
         self.find.ephemeral = false;
         self.voice_settings.set_silent(true);
+    }
+
+    pub(super) fn current_online(&self) -> Online<'_> {
+        Online {
+            id: self.tab_id,
+            ephemeral: self.find.ephemeral,
+            owner: self.media.board.owner() == Some(self.ledger.own),
+            title: &self.find.title,
+            tag: self.ticket_tag,
+            room: &self.room,
+            unread: self.alerts.unread,
+            unread_mentions: self.alerts.unread_mentions,
+            notices: self.local.notices,
+            calling: self.call.is_some(),
+            requesting: self.requesting,
+            presenting: self.sharing.is_some() || self.me.is_some() && self.room.sharing == self.me,
+        }
+    }
+
+    pub(super) fn leave_tab(&mut self, id: u64) {
+        if self.tab_id == id {
+            self.leave_room();
+            return;
+        }
+        let Some(i) = self.hub.rooms.iter().position(|r| r.tab_id == id) else {
+            return;
+        };
+        // Use the same teardown as a visible tab without activating it or
+        // blurring the current chat. Background reset only drops the session.
+        let had_media = self.hub.rooms[i].owns_media();
+        self.hub.background = true;
+        self.exchange(i);
+        self.leave_room();
+        self.exchange(i);
+        self.hub.background = false;
+        let closed = self.hub.rooms.remove(i);
+        if !closed.error.is_empty() {
+            self.error = closed.error;
+        }
+        if had_media {
+            self.hub.restore_audio = true;
+        }
     }
 
     // A network failure, update or normal shutdown is not an explicit leave.
@@ -708,16 +764,18 @@ impl BitWave {
             let mut toggle = false;
             let mut silent = false;
             if shares {
-                end -= 126.;
-                stop = button_response(
+                end -= 158.;
+                let label = if presenting { "Ukončit sdílení" } else { "Zrušit žádost" };
+                stop = labeled_button_response(
                     ui,
-                    b(end, 126.),
-                    "Zastavit",
+                    b(end, 158.),
+                    label,
                     Some(Icon::Stop),
                     swatch().field,
                     swatch().danger,
+                    label,
                 )
-                .on_hover_text("Zastavit sdílení obrazovky v původní místnosti")
+                .on_hover_text(format!("{label} · {name}"))
                 .clicked();
                 end -= 6.;
             }
@@ -734,28 +792,14 @@ impl BitWave {
                 .on_hover_text("Ukončit hovor v původní místnosti")
                 .clicked();
                 end -= 46.;
-                silent = icon_button(
+                silent = fluent::listening_switch(
                     ui,
                     b(end, 40.),
-                    if self.voice_settings.silent() {
-                        Icon::Silent
-                    } else {
-                        Icon::Speaker
-                    },
-                    if self.voice_settings.silent() {
-                        "Zapnout poslech"
-                    } else {
-                        "Vypnout poslech"
-                    },
+                    self.listening(),
                     swatch().field,
-                    if self.voice_settings.silent() {
-                        swatch().danger
-                    } else {
-                        swatch().accent
-                    },
                 );
                 end -= 46.;
-                toggle = icon_button(
+                toggle = self.microphone_button(
                     ui,
                     b(end, 40.),
                     if mic {
@@ -776,12 +820,7 @@ impl BitWave {
                     } else {
                         "Zapnout mikrofon"
                     },
-                    swatch().field,
-                    if mic || (ptt && !blocked) {
-                        swatch().accent
-                    } else {
-                        swatch().danger
-                    },
+                    ui.is_enabled(),
                 );
                 end -= 6.;
             }
@@ -1092,7 +1131,7 @@ mod tests {
         };
         for width in [860., 959., 960., 1040., 1440.] {
             let out = frame(&mut a, width, vec![]);
-            for label in ["Můj profil", "Sdílet obrazovku", "Připojit k hovoru"] {
+            for label in ["Online", "Sdílet obrazovku", "Připojit k hovoru"] {
                 assert!(
                     out.shapes.iter().any(|entry| matches!(&entry.shape,
                     Shape::Text(t) if t.galley.text() == label && entry.clip_rect.expand(1.)
@@ -1223,6 +1262,51 @@ mod tests {
         a.blur();
         a.park();
         (a, original)
+    }
+
+    #[test]
+    fn recording_parked_viewer_can_stop_without_switching_rooms() {
+        let ctx = Context::default();
+        let mut a = BitWave {
+            me: Some(1),
+            ..Default::default()
+        };
+        a.find.title = "Původní".into();
+        a.room.sharing = Some(2);
+        let grant = crate::av1::recording::Grant::new(false);
+        a.room.recording = Some(grant.clone());
+        a.start_recording(&grant.0, false, "Původní");
+        grant.0.synchronize(0, None);
+        grant.0.synchronize(0, Some(true));
+        a.blur();
+        a.park();
+        let selected = a.tab_id;
+        assert!(grant.0.active() && !a.remote_media());
+        let draw = |a: &mut BitWave, events| {
+            ctx.run(RawInput {
+                screen_rect: Some(rect(0., 0., 860., 590.)),
+                events, ..Default::default()
+            }, |ctx| a.recording_notifications(ctx, false))
+        };
+        let find = |out: &FullOutput, text: &str| out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text().contains(text) => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        });
+        draw(&mut a, vec![]);
+        let out = draw(&mut a, vec![]);
+        assert!(find(&out, "Původní").is_some());
+        let pos = find(&out, "Zastavit záznam").unwrap();
+        for pressed in [true, false] {
+            draw(&mut a, vec![EventInput::PointerMoved(pos), EventInput::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            }]);
+        }
+        assert!(!grant.0.active());
+        assert_eq!(a.tab_id, selected);
+        a.hub.rooms[0].room.leave_share();
+        grant.0.finish();
+        let out = draw(&mut a, vec![]);
+        assert!(find(&out, "Bez obrazu").is_some());
     }
 
     #[test]
@@ -1761,6 +1845,27 @@ mod tests {
     }
 
     #[test]
+    fn presenter_preview_follows_the_stream_across_rooms() {
+        let mut a = BitWave::default();
+        a.tab_id = a.hub.next_id();
+        let original = a.tab_id;
+        a.me = Some(1);
+        a.room.join(1, "Eva".into()).unwrap();
+        a.room.sharing = a.me;
+        a.presenter_preview = true;
+        a.view.preview_fits = true;
+        a.blur();
+        a.park();
+        assert!(!a.presenter_preview && !a.view.preview_fits);
+        a.activate(original);
+        assert!(a.presenter_preview && !a.view.preview_fits);
+        let mut ended = a.room.clone();
+        ended.sharing = None;
+        a.state(ended);
+        assert!(!a.presenter_preview);
+    }
+
+    #[test]
     fn pause_releases_video_and_app_sound_without_changing_call_or_other_tabs() {
         let ctx = Context::default();
         let mut a = BitWave::default();
@@ -1798,6 +1903,7 @@ mod tests {
 
     #[test]
     fn background_screen_reaches_only_original_room_and_stops_from_bar() {
+        let frames = crate::network_tests::screen_frames();
         let ctx = Context::default();
         let mut a = BitWave::default();
         create(&ctx, &mut a, "Zdroj");
@@ -1822,13 +1928,8 @@ mod tests {
             a.room.members.len() == 2 && a.room.members.values().all(|m| m.links == 1)
         });
         assert!(a.remote_media());
-        let mut encoder = crate::video::Compressor::new(crate::video::Quality::default()).unwrap();
-        let image = crate::video::sample(1920, 1080);
-        for _ in 0..6 {
-            let frame = encoder.encode(&image, true).unwrap();
-            if !frame.is_empty() {
-                tx.try_send(Input::Screen(frame.into())).unwrap();
-            }
+        for frame in &frames[..6] {
+            tx.try_send(Input::Screen(frame.clone())).unwrap();
             a.poll(&ctx);
             std::thread::sleep(Duration::from_millis(55));
         }
@@ -1861,11 +1962,8 @@ mod tests {
                 && !metrics.video.suspended()
         });
         assert!(metrics.video.take_key());
-        for _ in 0..6 {
-            let frame = encoder.encode(&image, true).unwrap();
-            if !frame.is_empty() {
-                tx.try_send(Input::Screen(frame.into())).unwrap();
-            }
+        for frame in &frames[6..] {
+            tx.try_send(Input::Screen(frame.clone())).unwrap();
             std::thread::sleep(Duration::from_millis(55));
         }
         wait(&ctx, &mut a, |_| viewer.latest.borrow().is_some());
@@ -2056,7 +2154,7 @@ mod tests {
         draw(&mut a, mouse(PointerButton::Extra2, true));
         draw(&mut a, mouse(PointerButton::Extra2, false));
         assert_eq!((a.tab_id, a.draft.as_str()), (second, "zpráva B"));
-        caption_click(&ctx, &mut a, "Zastavit");
+        caption_click(&ctx, &mut a, "Zrušit žádost");
         assert!(!a.remote_media());
         assert_eq!((a.tab_id, a.draft.as_str()), (second, "zpráva B"));
         draw(&mut a, mouse(PointerButton::Extra1, true));
@@ -2084,7 +2182,7 @@ mod tests {
         for hidden in [false, true] {
             a.hub.members_hidden = hidden;
             let out = bar(&ctx, &mut a, vec![]);
-            for label in ["Čekám na sdílení", "Zdroj", "Zastavit"] {
+            for label in ["Čekám na sdílení", "Zdroj", "Zrušit žádost"] {
                 assert!(
                     out.shapes.iter().any(|entry| matches!(&entry.shape,
                     Shape::Text(t) if t.pos.y >= 538. && t.galley.text() == label)),

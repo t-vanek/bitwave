@@ -1,20 +1,23 @@
 //! Desktop-wide friends, per-room typing and isolated private conversations.
 use super::*;
 use crate::net::{
-    contacts::{Book, Connections, Contact, Relation},
+    contacts::{Book, Connections, Contact, QuietTimer, Relation},
     identity,
     social::{Presence, Profile, Signal},
 };
 use std::collections::BTreeMap;
 
 mod attachments;
+mod availability;
 mod calls;
+mod profile;
 mod roster;
 #[cfg(test)]
 mod tests;
 mod ui;
 #[cfg(test)]
 mod ui_tests;
+pub(super) use availability::AutoAway;
 use calls::{Direct, Phase};
 
 pub(super) const PEOPLE_HEADER_HEIGHT: f32 = 58.;
@@ -28,6 +31,8 @@ pub(super) struct Social {
     failed: bool,
     book: Book,
     note: String,
+    profile_menu: profile::Menu,
+    auto_away: bool,
     chosen: Option<Profile>,
     other_chosen: Option<Profile>,
     reveal_chosen: bool,
@@ -137,9 +142,10 @@ impl Social {
     }
 
     fn presence(&self) -> Signal {
+        let status = self.effective_status();
         Signal::Presence(
-            self.book.status,
-            if self.book.status == Presence::Invisible {
+            status,
+            if status == Presence::Invisible {
                 String::new()
             } else {
                 self.book.note.clone()
@@ -269,13 +275,13 @@ impl BitWave {
             if escape
                 && self.room_shortcuts_enabled(ui.ctx())
                 && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                && self.social.removing.take().is_none()
+                && self.social.stopping.take().is_none()
             {
-                if self.social.removing.take().is_none() && self.social.stopping.take().is_none() {
-                    if self.social.query.is_empty() {
-                        self.people_back();
-                    } else {
-                        self.social.query.clear();
-                    }
+                if self.social.query.is_empty() {
+                    self.people_back();
+                } else {
+                    self.social.query.clear();
                 }
             }
         }
@@ -757,6 +763,7 @@ impl BitWave {
         if self.media_locked() {
             return;
         }
+        self.update_auto_away(ctx, self.endpoint.idle_seconds());
         if self
             .social
             .retry

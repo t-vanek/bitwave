@@ -14,7 +14,7 @@ pub(super) struct Request {
 }
 impl Mesh {
     fn local_page(&self, dir: Direction, more: bool) {
-        let selection = self.archive.select(dir);
+        let selection = self.archive.select_visible(dir,&self.custom.view);
         let events = self.ui.events.clone();
         tokio::task::spawn_blocking(move || {
             let result = selection
@@ -108,16 +108,16 @@ impl Mesh {
         if let Some(id) = specific {
             p.link.control(Wire::Offers(
                 token,
-                self.archive.attachment(id).into_iter().collect(),
+                self.archive.attachment(id,&self.custom.view).into_iter().collect(),
                 false,
             ));
             return;
         }
-        let selection = self.archive.select(if forward {
+        let selection = self.archive.select_visible(if forward {
             Direction::Newer(c)
         } else {
             Direction::Older(c)
-        });
+        },&self.custom.view);
         p.link
             .control(Wire::Offers(token, selection.offers(), selection.more()));
     }
@@ -173,7 +173,7 @@ impl Mesh {
         }
         let mut r = self.transfers.browse.take().unwrap();
         if r.specific.is_none() {
-            let local = self.archive.select(r.dir);
+            let local = self.archive.select_visible(r.dir,&self.custom.view);
             r.more |= local.more() || !r.waiting.is_empty();
             r.rows
                 .extend(local.offers().into_iter().map(|o| (self.me, o)));
@@ -275,7 +275,7 @@ impl Mesh {
                         && p.chat.enabled
                         && !self.archive.is_blocked(p.chat.key, p.chat.device)
                 }) {
-                    match self.archive.insert(raw, Origin::Page) {
+                    match self.archive.insert_checked(raw, Origin::Page, Some(&self.custom.view)) {
                         Ok(Some(post)) if dir == Direction::Latest => {
                             failed |= post.details.missing_image;
                             self.show_post(post);

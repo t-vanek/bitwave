@@ -42,6 +42,11 @@ pub(super) struct Panel {
     pub(super) info_open: bool,
     pub(super) sticker: Option<(String, Vec<u8>)>,
     pub(super) board: Arc<crate::net::custom::Board>,
+    pub(super) moderation: Option<moderation::Prompt>,
+    pub(super) moderation_tab: usize,
+    pub(super) membership: Option<Arc<crate::net::membership::View>>,
+    pub(super) member_prompt:Option<crate::net::membership::Command>,
+    pub(super) member_focus:Option<[u8;32]>,
     pub moving: bool,
     pub(super) delivery: super::delivery::Delivery,
     pub(super) reaction_pulse: Option<(crate::net::archive::Hash, Instant)>,
@@ -85,9 +90,11 @@ pub(super) struct Panel {
     pub(super) images: ImageCache,
     pub(super) pause_chat: bool,
 }
+type CachedImageSize = (std::sync::Weak<Vec<u8>>, Option<[usize; 2]>);
+
 #[derive(Default)]
 pub(super) struct ImageCache {
-    sizes: VecDeque<(std::sync::Weak<Vec<u8>>, Option<[usize; 2]>)>,
+    sizes: VecDeque<CachedImageSize>,
     decoding: Option<mpsc::Receiver<Rendered>>,
     cache: VecDeque<Rendered>,
     // Positions survive a tab change without retaining any pixels or textures.
@@ -1002,9 +1009,8 @@ impl BitWave {
             Icon::Plus,
             &if self.media.can_append() {
                 format!(
-                    "Přiložit obrázky, videa a soubory · až {} příloh po {}\nZe schránky vložíš přes Ctrl+V",
-                    files::MAX_ATTACHMENTS,
-                    files::size(files::LIMIT)
+                    "Přiložit obrázky, videa a soubory · až {} příloh\nZe schránky vložíš přes Ctrl+V",
+                    files::MAX_ATTACHMENTS
                 )
             } else {
                 "Počkej na dokončení přípravy nebo odesílání příloh.".to_owned()

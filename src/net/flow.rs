@@ -82,7 +82,10 @@ impl Window {
         // intra picture. Require repeated substantial writes. Forget
         // the estimate as soon as the path drains at normal speed.
         if bytes >= 512 {
-            self.recent = if dt < Duration::from_millis(5) || kbps > 4000 {
+            // A 512-byte delta takes just 2.73 ms at 1.5 Mbit/s.
+            // Discarding every sub-5 ms write hides a sustained slow path
+            // until the next large keyframe is already on the wire.
+            self.recent = if dt < Duration::from_millis(2) || kbps > 4000 {
                 None
             } else {
                 let (peak, n) = self
@@ -143,13 +146,33 @@ pub(super) fn refresh_risk(loads: impl Iterator<Item = Load>, key_bytes: usize) 
     let mut total = 0u32;
     let mut paths = 0;
     for load in loads {
-        let rate = load.refresh?;
+        // Two long writes can already occupy most of the time left
+        // before a periodic key. Do not wait for a third frame or a
+        // full queue when every path has sustained this slowdown.
+        let rate = load.refresh.or(load.urgent)?;
         fastest = fastest.max(rate);
         total = total.saturating_add(rate);
         paths += 1;
     }
     (paths >= 2 && total <= 4000 && (key_bytes as u64) * 8 > u64::from(fastest) * 250)
         .then_some(total)
+}
+#[test]
+fn short_serialized_deltas_warn_before_a_large_refresh() {
+    let t = Instant::now();
+    let mut path = Window::default();
+    for i in 0..3 {
+        let start = t + Duration::from_millis(i * 16);
+        path.started = Some(start);
+        path.finish(start + Duration::from_millis(3), 540);
+    }
+    let load = path.load(t + Duration::from_millis(36));
+    assert_eq!(refresh_risk([load, load].into_iter(), 86_000), Some(2880));
+    assert_eq!(
+        refresh_risk([load, Load::default()].into_iter(), 86_000),
+        None
+    );
+    assert_eq!(refresh_risk([load, load].into_iter(), 20_000), None);
 }
 #[test]
 fn refresh_pressure_needs_recent_evidence_from_every_path_and_an_oversized_key() {
@@ -212,6 +235,11 @@ fn emergency_needs_repeated_slow_writes_and_expires() {
         let now = t + Duration::from_millis(40 * i);
         w.finish(now, 5000);
         assert_eq!(w.load(now).urgent, (i == 2).then_some(1000));
+        let loads = [w.load(now); 2];
+        assert_eq!(
+            refresh_risk(loads.into_iter(), 140_000),
+            (i == 2).then_some(2000)
+        );
     }
     assert!(w.load(t + Duration::from_millis(300)).urgent.is_none());
 }

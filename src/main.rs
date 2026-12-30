@@ -9,7 +9,7 @@ mod design;
 mod display;
 mod emoji;
 mod event_log;
-mod journal;
+use bitwave::journal;
 mod files;
 mod graphics;
 #[cfg(test)]
@@ -30,7 +30,7 @@ mod video;
 use eframe::egui;
 unsafe extern "C" {
     fn wr_loading(show: i32);
-    fn wr_claim_instance(silent: i32) -> i32;
+    fn wr_claim_instance(silent: i32, action: u32) -> i32;
 }
 static STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn launch_log(stage: &'static str) {
@@ -69,6 +69,8 @@ fn main() -> eframe::Result<()> {
         .as_deref()
         .and_then(|a| a.to_str())
     {
+        Some("--witness-init") => std::process::exit(net::witnesses::command(true)),
+        Some("--witness" | "--witness-upgrade") => std::process::exit(net::witnesses::command(false)),
         Some("--verify-room-copy") => std::process::exit(net::archive::backup::verify_child()),
         // Offline packaging check, before starting the UI or opening a profile.
         Some("--verify-msix") => {
@@ -97,10 +99,13 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
-    let tray_start = std::env::args_os().skip(1).any(|arg| arg == "--tray");
+    let action = std::env::args_os()
+        .nth(1)
+        .map_or(0, |arg| app::jump_list::action(&arg));
+    let tray_start = action == 0 && std::env::args_os().skip(1).any(|arg| arg == "--tray");
     // Route a second launch to the original window before loading any data.
     // The local Win32 mutex alone does not cover simultaneous RDP sessions.
-    if unsafe { wr_claim_instance(tray_start.into()) } == 0 {
+    if unsafe { wr_claim_instance(tray_start.into(), action) } == 0 {
         return Ok(());
     }
     #[cfg(feature = "microsoft-store")]
@@ -160,6 +165,7 @@ fn main() -> eframe::Result<()> {
     let reconnect = home
         .as_ref()
         .is_some_and(|(_, plan)| !plan.rooms.is_empty());
+    app::jump_list::register();
     let Some(open_prefs) = app::launch(tray_start, reconnect) else {
         launch_log("Ukončení nebo předání běžící instanci");
         return Ok(());

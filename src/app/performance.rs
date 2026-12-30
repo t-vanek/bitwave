@@ -349,7 +349,16 @@ pub(super) fn profile_hint(profile: Profile) -> &'static str {
 impl BitWave {
     pub(super) fn live_profiles(&mut self, ui: &mut Ui, area: Rect) {
         let c = swatch();
-        let hit = button_response(ui, area, "Kvalita videa", None, c.field, c.text);
+        let hit = labeled_button_response(
+            ui,
+            area,
+            if area.width() >= 130. { "Kvalita" } else { "" },
+            Some(Icon::More),
+            c.field,
+            c.text,
+            "Kvalita videa a výkon",
+        )
+        .on_hover_text("Kvalita videa a výkon");
         context_menu::surface(ui, Popup::menu(&hit), 354., |ui| {
             settings_ui::control_style(ui);
             ui.spacing_mut().item_spacing.y = 7.;
@@ -377,6 +386,10 @@ impl BitWave {
             hint(ui, profile_hint(self.preferences.profile));
             hint(ui, "Volba se použije hned a uloží se i pro příště. Vlastní hodnoty místnosti mají přednost.");
             ui.separator();
+            if context_menu::item(ui, Icon::Performance, "Výkon videa") {
+                self.open_tab(Tab::Performance);
+                ui.close();
+            }
             if context_menu::item(ui, Icon::Settings, "Podrobné nastavení a nahrávání") {
                 self.open_tab(Tab::Sharing);
                 ui.close();

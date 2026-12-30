@@ -17,6 +17,8 @@ pub(super) fn tag(profile: &[u8; 32]) -> Tag {
 #[serde(default)]
 pub struct Placement {
     pub volume: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) restore_volume: Option<u8>,
     pub pan: i8,
     pub distance: u8,
 }
@@ -24,15 +26,28 @@ impl Default for Placement {
     fn default() -> Self {
         Self {
             volume: 100,
+            restore_volume: None,
             pan: 0,
             distance: 0,
         }
     }
 }
 impl Placement {
-    fn valid(self) -> Self {
+    pub(crate) fn toggle_mute(&mut self) {
+        if self.volume == 0 {
+            self.volume = self.restore_volume.take().unwrap_or(100);
+        } else {
+            self.restore_volume = Some(self.volume);
+            self.volume = 0;
+        }
+    }
+
+    pub(super) fn valid(self) -> Self {
         Self {
             volume: self.volume.min(200),
+            restore_volume: self
+                .restore_volume
+                .filter(|v| self.volume == 0 && (1..=200).contains(v)),
             pan: self.pan.clamp(-100, 100),
             distance: self.distance.min(100),
         }
@@ -172,6 +187,25 @@ impl Voice {
 mod tests {
     use super::*;
     use crate::audio::PACKET;
+
+    #[test]
+    fn mute_survives_reload_and_manual_volume_replaces_the_restore_level() {
+        let mut p: Placement =
+            serde_json::from_str(r#"{"volume":23,"pan":14,"distance":32}"#).unwrap();
+        let original = p;
+        p.toggle_mute();
+        assert_eq!(p.volume, 0);
+        let bytes = serde_json::to_vec(&p).unwrap();
+        let mut loaded = serde_json::from_slice::<Placement>(&bytes).unwrap().valid();
+        loaded.toggle_mute();
+        assert_eq!(loaded, original);
+        p.volume = 42;
+        p = p.valid();
+        assert_eq!(p.restore_volume, None);
+        p.toggle_mute();
+        p.toggle_mute();
+        assert_eq!(p.volume, 42);
+    }
     #[test]
     fn leveling_is_bounded_and_manual_faders_still_apply() {
         let level = |input: f32, volume: u8| {
@@ -203,6 +237,7 @@ mod tests {
             volume: 100,
             pan: -100,
             distance: 0,
+            ..Default::default()
         };
         let [l, r] = p.levels(true, true);
         assert!(l > 1. && r < 0.25 && (l * l + r * r - 2.).abs() < 0.0001);

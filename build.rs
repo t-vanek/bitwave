@@ -75,6 +75,10 @@ fn main() {
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTUAC:level='asInvoker' uiAccess='false'");
     }
     println!("cargo:rerun-if-changed=src/desktop.cpp");
+    println!("cargo:rerun-if-changed=src/desktop_jump.cpp");
+    println!("cargo:rerun-if-changed=src/shell_identity.h");
+    println!("cargo:rerun-if-changed=src/audio/link.cpp");
+    println!("cargo:rerun-if-changed=src/audio/receivers.h");
     println!("cargo:rerun-if-changed=src/desktop_menu.h");
     println!("cargo:rerun-if-changed=src/display.cpp");
     println!("cargo:rerun-if-changed=src/desktop_notifications.h");
@@ -97,6 +101,8 @@ fn main() {
         .flag("/utf-8")
         .flag("/EHsc")
         .file("src/desktop.cpp")
+        .file("src/desktop_jump.cpp")
+        .file("src/audio/link.cpp")
         .file("src/display.cpp")
         .file("src/bue_registration.cpp")
         .file("src/vault_tpm.cpp")
@@ -107,6 +113,8 @@ fn main() {
         "d2d1",
         "windowscodecs",
         "ole32",
+        "uuid",
+        "propsys",
         "user32",
         "comdlg32",
         "gdi32",
@@ -115,6 +123,8 @@ fn main() {
         "shcore",
         "comctl32",
         "winmm",
+        "cfgmgr32",
+        "hid",
         "advapi32",
         "wtsapi32",
         "windowsapp",

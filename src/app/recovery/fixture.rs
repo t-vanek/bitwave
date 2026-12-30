@@ -47,6 +47,7 @@ impl BitWave {
             false,
             self.quality,
             host.metrics.clone(),
+            None,
         ));
         self.session = Some(host);
         guest
@@ -69,6 +70,9 @@ impl BitWave {
             guest.video_visible(true);
         }
         guest.metrics.hdr_requested.store(true, Ordering::Release);
+        assert_eq!(self.quality.color, Color::Hdr10);
+        let expected =
+            crate::live_tests::expected_capture_color(self.source.target, self.quality.color);
         let start = Instant::now();
         let mut frames = 0;
         while frames < 12 {
@@ -84,14 +88,14 @@ impl BitWave {
                 && let Some((id, image)) = guest.latest.borrow_and_update().as_ref()
             {
                 assert_eq!(self.me, Some(*id));
-                assert_eq!(image.color, Color::Hdr10);
+                assert_eq!(image.color, expected);
                 assert_eq!(image.size, [3840, 2160]);
                 frames += 1;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         println!(
-            "Local room restored={restored}, {frames} fresh 4K HDR frames received in {:?}, same presenter, draft and connection",
+            "Local room restored={restored}, {frames} fresh 4K {expected:?} frames received in {:?}, same presenter, draft and connection",
             start.elapsed()
         );
     }

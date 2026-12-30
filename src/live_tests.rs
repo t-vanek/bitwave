@@ -10,7 +10,7 @@ use windows_capture::window::Window;
 
 // WGC follows the real source display. Keep the requested quality unchanged,
 // and check the actual stream against the independently queried display.
-fn expected_capture_color(
+pub(crate) fn expected_capture_color(
     target: crate::screen::Target,
     requested: crate::video::Color,
 ) -> crate::video::Color {
@@ -78,7 +78,15 @@ fn capture_test_window_and_its_audio() {
         }
     }
     println!("Preview: two local 640x360 frames before broadcasting");
-    let capture = Share::start(tx, source, true, Quality::default(), host.metrics.clone());
+    let capture = Share::start(
+        tx,
+        source,
+        true,
+        Quality::default(),
+        host.metrics.clone(),
+        None,
+    );
+    capture.video.preview_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
     let viewer = &mut guest.latest;
     let mut warm = 0;
     let mut slow = 0;
@@ -433,6 +441,7 @@ fn capture_resizing_window() {
         false,
         quality,
         host.metrics.clone(),
+        None,
     );
     let expect_size = |expected| {
         let start = Instant::now();
@@ -559,7 +568,15 @@ fn capture_uhd_window() {
         std::sync::atomic::Ordering::Release,
     );
     let expected_color = expected_capture_color(source.target, color);
-    let share = Share::start(host.tx.clone(), source, false, hd, host.metrics.clone());
+    let share = Share::start(
+        host.tx.clone(),
+        source,
+        false,
+        hd,
+        host.metrics.clone(),
+        None,
+    );
+    share.video.preview_enabled.store(true, std::sync::atomic::Ordering::Relaxed);
     // Still exercise color, preview and live resize after a timing violation.
     let mut violations = Vec::new();
     for (width, height, rate) in [(3840, 2160, 45000), (2560, 1440, 22000)] {

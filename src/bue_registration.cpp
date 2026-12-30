@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <string>
+#include "shell_identity.h"
 
 // Only the current account's Windows profile may be considered for erasure.
 extern "C" int bue_local_app_data(wchar_t* out, unsigned len) {
@@ -47,6 +48,7 @@ extern "C" int bue_registration(const wchar_t* exe,int remove,const wchar_t* ver
     auto hr=CoCreateInstance(__uuidof(ShellLink),nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&shell));
     if (SUCCEEDED(hr)) {
         hr=shell->SetPath(exe);
+        if(SUCCEEDED(hr))hr=shellString(shell,PKEY_AppUserModel_ID,BitWaveDesktopId);
         IPersistFile* file=nullptr;
         if(SUCCEEDED(hr)) hr=shell->QueryInterface(IID_PPV_ARGS(&file));
         if(SUCCEEDED(hr)){
@@ -157,6 +159,7 @@ extern "C" int bue_options(const wchar_t* exe,int desktop,int startup){
     auto hr=CoCreateInstance(CLSID_ShellLink,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&link));
     if(SUCCEEDED(hr)){
         hr=link->SetPath(exe);
+        if(SUCCEEDED(hr))hr=shellString(link,PKEY_AppUserModel_ID,BitWaveDesktopId);
         IPersistFile* file=nullptr;
         if(SUCCEEDED(hr))hr=link->QueryInterface(IID_PPV_ARGS(&file));
         if(SUCCEEDED(hr)){hr=file->Save(name.c_str(),TRUE);file->Release();}

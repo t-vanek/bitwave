@@ -72,6 +72,7 @@ impl Change {
 }
 #[derive(Default)]
 pub(super) struct Panel {
+    admin:super::succession::Wizard,
     change: Option<Change>,
     view: View,
     page: usize,
@@ -93,6 +94,7 @@ impl Panel {
             return;
         }
         self.page = page;
+        self.admin=Default::default();
         self.restore = page == 4 && self.view.public.is_none();
         self.message.clear();
         self.error.clear();
@@ -354,6 +356,7 @@ impl BitWave {
                 ("Kontakty a zařízení", 160., Icon::Members),
                 ("Historie", 90., Icon::History),
                 ("Záloha", 82., Icon::Storage),
+                ("Obnova správy",138.,Icon::Shield),
             ]
             .into_iter()
             .enumerate()
@@ -363,6 +366,10 @@ impl BitWave {
                 }
             }
         });
+        if s.page==5 {
+            s.admin.show(ui,connected,self.find.saved());
+            return;
+        }
         if s.page == 2 && ui.link("← Zpět na zabezpečení").clicked() {
             self.guard_settings(settings_nav::Destination::Page(Tab::Security, 0, ""));
             return;

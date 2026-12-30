@@ -1,6 +1,8 @@
 //! A resumable download stays beside the chosen destination. Keep the same
 //! exclusive file handle from verification through publication.
-use super::{CHUNK, Meta, root, validate_name};
+#[cfg(test)]
+use super::CHUNK;
+use super::{Meta, root, validate_name};
 use anyhow::{Context, Result, ensure};
 use ring::digest::{self, SHA256};
 use std::{
@@ -82,7 +84,9 @@ impl Shared {
         let len = source.meta.chunk_len(index).context("Neplatný blok.")?;
         let mut data = vec![0; len];
         source.with_file(|file| {
-            file.seek(SeekFrom::Start(u64::from(index) * CHUNK as u64))?;
+            file.seek(SeekFrom::Start(
+                u64::from(index) * source.meta.block_size() as u64,
+            ))?;
             file.read_exact(&mut data)
         })?;
         // Hash outside the cursor lock so the download can continue.
@@ -310,7 +314,7 @@ impl Partial {
             "Neplatná velikost rozpracovaného souboru."
         );
         if len != 0 {
-            let mut buffer = vec![0u8; CHUNK];
+            let mut buffer = vec![0u8; meta.block_size()];
             for expected in hashes {
                 check()?;
                 let n = meta.chunk_len(next).context("Neplatná délka bloku.")?;
@@ -613,17 +617,24 @@ mod tests {
     }
 
     #[test]
-    fn maximum_size_offer_does_not_preallocate_payload() -> Result<()> {
+    fn large_offer_resumes_without_preallocating_payload() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let dest = dir.path().join("archive.zip");
         let (mut meta, _) = fixture(b"");
-        meta.size = crate::files::LIMIT;
-        let hashes = vec![[9u8; 32]; meta.blocks() as usize];
+        meta.size = 101 << 30;
+        let first = vec![3; CHUNK];
+        let mut hashes = vec![[9u8; 32]; meta.blocks() as usize];
+        hashes[0] = hash(&first);
         meta.root = root(&hashes);
         assert_eq!(meta.chunk_len(meta.blocks() - 1), Some(CHUNK));
-        let p = open(&dest, &meta, &hashes)?;
+        let mut p = open(&dest, &meta, &hashes)?;
         assert_eq!(p.source.with_file(|file| file.metadata())?.len(), 0);
+        p.append(&first, hashes[0])?;
         drop(p);
+        let resumed = open(&dest, &meta, &hashes)?;
+        assert_eq!(resumed.next(), 1);
+        assert_eq!(resumed.shared().read(0, hashes[0])?, first);
+        drop(resumed);
         meta.size += 1;
         assert!(open(&dest, &meta, &hashes).is_err());
         assert!(!dest.exists());

@@ -5,6 +5,9 @@ use zeroize::Zeroizing;
 #[derive(Default)]
 pub(super) struct Access {
     pub enabled: bool,
+    pub approvals:bool,
+    pub choose_protection:bool,
+    pub maximum:bool,
     pub edit: Edit,
     prompt: Option<Prompt>,
 }
@@ -48,16 +51,49 @@ impl BitWave {
             self.connect_with(RoomOptions::Public {
                 title: self.find.title.clone(),
                 live_only: self.find.live_only,
+                capacity: self.find.home.capacity,
             });
             return;
+        } else if !self.join && self.access.approvals && !self.access.enabled {
+            self.access.choose_protection=true;
+            return;
         } else if self.join || !self.access.enabled {
-            self.connect_with(RoomOptions::Private(self.find.live_only));
+            self.connect_with(RoomOptions::Private(
+                self.find.live_only,
+                self.find.home.capacity,
+            ));
             return;
         }
         self.access.prompt = Some(Prompt::default());
     }
 
     pub(super) fn password_dialog(&mut self, ctx: &Context) {
+        if self.access.choose_protection {
+            let mut create=false;
+            let mut cancel=false;
+            let modal=Self::dialog("membership-create").show(ctx,|ui|{
+                Self::dialog_style(ui);
+                ui.set_width(410.);
+                ui.heading("Schvalování členství");
+                ui.label("Pozvánka umožní požádat o přístup. Každý profil a zařízení musíš schválit. Tuto místnost uložíme na zařízení vlastníka.");
+                ui.radio_value(&mut self.access.maximum,false,"Chráněná");
+                settings_ui::hint(ui,"Pro vstup přes pozvánku musíš být online. Po tvém odchodu mohou připojení členové pokračovat.");
+                ui.radio_value(&mut self.access.maximum,true,"Maximální ochrana");
+                settings_ui::hint(ui,"Při ztrátě potvrzení vlastníka se přenosy do 15 sekund ukončí.");
+                ui.separator();
+                ui.label("Přímé připojení přes UDP. Po vytvoření nastav obnovovací klíče v nastavení identity na kartě Obnova správy.");
+                ui.horizontal(|ui|{
+                    cancel=ui.action_button("Zrušit").clicked();
+                    create=ui.add(settings_ui::primary("Vytvořit místnost")).clicked();
+                });
+            });
+            if create || cancel || modal.should_close(){self.access.choose_protection=false;}
+            if create{
+                self.find.ephemeral=false;
+                self.connect_with(RoomOptions::Members{live:self.find.live_only,maximum:self.access.maximum,capacity:self.find.home.capacity});
+            }
+            return;
+        }
         let Some(prompt) = &mut self.access.prompt else {
             return;
         };
@@ -166,6 +202,7 @@ impl BitWave {
             self.connect_with(RoomOptions::Password {
                 password,
                 live_only: self.find.live_only,
+                capacity: self.find.home.capacity,
             });
         }
     }

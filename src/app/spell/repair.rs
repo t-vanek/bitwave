@@ -51,8 +51,8 @@ fn distance(a: &[u8], b: &[u8], limit: usize, qwerty: bool) -> Option<(u8, i32)>
         return None;
     }
     let mut row = [[(50u8, 10000i32); 25]; 3];
-    for j in 0..=b.len().min(limit) {
-        row[0][j] = (j as u8, 95 * j as i32);
+    for (j, cell) in row[0][..=b.len().min(limit)].iter_mut().enumerate() {
+        *cell = (j as u8, 95 * j as i32);
     }
     for i in 1..=a.len() {
         let r = i % 3;

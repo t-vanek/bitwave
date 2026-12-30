@@ -1,8 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod diagnostics;
 mod engine;
-#[path = "../../journal.rs"]
-mod journal;
+use bitwave::journal;
 mod layout;
 #[path = "../../bue_package.rs"]
 mod package;

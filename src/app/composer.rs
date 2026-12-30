@@ -680,7 +680,6 @@ impl Editor {
                 &mut out,
                 value,
                 spelling,
-                self.options.spell,
                 spell_keys.after_formatting(format_changed),
                 send,
                 interaction,
@@ -847,11 +846,12 @@ mod tests {
             vec![E::Text("🙂 Prijdu".into())],
             true
         ));
+        // The space must survive a full spell-check queue, even when the
+        // retry frame has no input events.
+        spell::defer_next_job(&ctx);
         assert!(!frame(&ctx, &mut v, opts, vec![E::Text(" ".into())], true));
-        for _ in 0..200 {
-            if v == "🙂 Přijdu " {
-                break;
-            }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while v != "🙂 Přijdu " && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
             assert!(!frame(&ctx, &mut v, opts, vec![], true));
         }
@@ -912,6 +912,7 @@ mod tests {
             let ctx = Context::default();
             let mut s = String::new();
             for batch in [vec!["prijdu", " "], vec![next, " ", "dál"]] {
+                spell::defer_next_job(&ctx);
                 assert!(!frame(
                     &ctx,
                     &mut s,
@@ -920,10 +921,8 @@ mod tests {
                     true
                 ));
             }
-            for _ in 0..150 {
-                if s == expected {
-                    break;
-                }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while s != expected && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(4));
                 frame(&ctx, &mut s, opts, vec![], true);
             }

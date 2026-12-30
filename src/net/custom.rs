@@ -11,11 +11,14 @@ const MAX_PEOPLE: usize = 24;
 const MAX_RECORD: usize = 60 * 1024;
 const ZERO: Hash = [0; 32];
 
-pub const DESIGN: u8 = 1;
-pub const WELCOME: u8 = 2;
-pub const PACK: u8 = 4;
-pub const SHARE: u8 = 8;
-pub const ALL: u8 = DESIGN | WELCOME | PACK | SHARE;
+pub mod moderation;
+use moderation::{Checkpoint, Ledger};
+// Postcard encodes 0..15 identically to the original four u8 flags.
+pub const DESIGN: u64 = 1;
+pub const WELCOME: u64 = 2;
+pub const PACK: u64 = 4;
+pub const SHARE: u64 = 8;
+pub const ALL: u64 = DESIGN | WELCOME | PACK | SHARE;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Role {
@@ -23,10 +26,10 @@ pub struct Role {
     pub icon: String,
     pub color: [u8; 3],
     pub gradient: Option<[u8; 3]>,
-    pub rights: u8,
+    pub rights: u64,
 }
 impl Role {
-    pub fn new(name: &str, icon: &str, color: [u8; 3], rights: u8) -> Self {
+    pub fn new(name: &str, icon: &str, color: [u8; 3], rights: u64) -> Self {
         Self {
             name: name.into(),
             icon: icon.into(),
@@ -46,8 +49,8 @@ impl Default for Policy {
     fn default() -> Self {
         Self {
             roles: vec![
-                Role::new("Administrátor", "◆", [125, 201, 255], ALL),
-                Role::new("Moderátor", "★", [179, 154, 255], WELCOME | PACK | SHARE),
+                Role::new("Administrátor", "◆", [125, 201, 255], ALL | moderation::ADMIN),
+                Role::new("Moderátor", "★", [179, 154, 255], WELCOME | PACK | SHARE | moderation::MODERATOR),
                 Role::new("Člen", "●", [108, 226, 194], SHARE),
                 Role::new("Host", "○", [180, 192, 209], 0),
             ],
@@ -130,6 +133,7 @@ pub enum Slot {
     Wall,
     Pack,
     Profile(Hash),
+    Capacity,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Value {
@@ -139,6 +143,9 @@ pub enum Value {
     Wall(Art),
     Pack(Pack),
     Profile(Profile),
+    Capacity(RoomCapacity),
+    // Signed wire representation. The role editor sees only its Policy.
+    Managed(Policy, Checkpoint),
 }
 fn plain(s: &str, n: usize) -> bool {
     s.chars().count() <= n
@@ -150,7 +157,8 @@ fn plain(s: &str, n: usize) -> bool {
 impl Value {
     pub fn slot(&self, author: Hash) -> Slot {
         match self {
-            Self::Policy(_) => Slot::Policy,
+            Self::Policy(_) | Self::Managed(..) => Slot::Policy,
+            Self::Capacity(_) => Slot::Capacity,
             Self::Style(_) => Slot::Style,
             Self::Welcome(_) => Slot::Welcome,
             Self::Wall(_) => Slot::Wall,
@@ -160,14 +168,17 @@ impl Value {
     }
     pub fn valid(&self) -> bool {
         match self {
+            Self::Capacity(n) => n.valid(),
+            Self::Managed(p, checkpoint) => checkpoint.valid() && Self::Policy(p.clone()).valid(),
             Self::Policy(p) => {
                 (1..=12).contains(&p.roles.len())
                     && p.members.len() <= 128
                     && (p.default as usize) < p.roles.len()
+                    && p.roles[p.default as usize].rights & moderation::PRIVILEGES == 0
                     && p.members.values().all(|i| (*i as usize) < p.roles.len())
                     && p.roles.iter().enumerate().all(|(i, r)| {
                         valid_title(&r.name)
-                            && r.rights & !ALL == 0
+                            && r.rights & !(ALL | moderation::PRIVILEGES | moderation::LIMITS) == 0
                             && plain(&r.icon, 3)
                             && !r.icon.contains('\n')
                             && !r.name.eq_ignore_ascii_case("Zakladatel")
@@ -246,21 +257,38 @@ impl Record {
             return None;
         }
         let (r, tail) = postcard::take_from_bytes::<Self>(bytes).ok()?;
-        (tail.is_empty() && r.signature.len() == hybrid::LEN && r.body.value.valid()).then_some(r)
+        (tail.is_empty() && [hybrid::LEN, hybrid::LEN+64].contains(&r.signature.len()) && r.body.value.valid()).then_some(r)
     }
 }
 
 #[derive(Default, Clone)]
 pub struct Board {
+    pub(in crate::net) inherited: witnesses::RestrictionLedger,
+    ledger: Ledger,
+    local_key: Option<Hash>,
+    pub guarded: bool,
+    authority:Option<(Hash,Hash)>,
+    pub audit: Vec<moderation::Audit>,
+    pub journal_failed: bool,
+    policy_view: Option<Value>,
     rows: BTreeMap<Slot, Arc<Record>>,
     pub scope: Hash,
 }
 impl Board {
     pub fn get(&self, slot: Slot) -> Option<&Value> {
+        if slot == Slot::Policy && self.policy_view.is_some() {
+            return self.policy_view.as_ref();
+        }
         self.rows.get(&slot).map(|r| &r.body.value)
     }
     pub fn owner(&self) -> Option<Hash> {
         self.rows.get(&Slot::Policy).map(|r| r.body.author)
+    }
+    pub fn capacity(&self) -> RoomCapacity {
+        match self.get(Slot::Capacity) {
+            Some(Value::Capacity(n)) => *n,
+            _ => RoomCapacity::default(),
+        }
     }
     pub fn style(&self) -> Option<&Style> {
         if let Some(Value::Style(v)) = self.get(Slot::Style) {
@@ -283,7 +311,7 @@ impl Board {
             None
         }
     }
-    pub fn rights(&self, key: &Hash) -> u8 {
+    pub fn rights(&self, key: &Hash) -> u64 {
         if self.owner() == Some(*key) {
             ALL
         } else {
@@ -293,7 +321,7 @@ impl Board {
     pub fn allows(&self, author: Hash, k: Slot) -> bool {
         match k {
             Slot::Profile(key) => author == key,
-            Slot::Policy => self.owner() == Some(author),
+            Slot::Policy | Slot::Capacity => self.owner() == Some(author),
             Slot::Style | Slot::Wall => self.rights(&author) & DESIGN != 0,
             Slot::Welcome => self.rights(&author) & WELCOME != 0,
             Slot::Pack => self.rights(&author) & PACK != 0,
@@ -304,6 +332,8 @@ impl Board {
     }
     pub fn edit(&self, author: Hash, value: Value) -> Edit {
         Edit {
+            rules: None,
+            moderation_base: self.moderation_version(),
             scope: self.scope,
             base: self.id(value.slot(author)),
             policy: self.id(Slot::Policy),
@@ -312,6 +342,8 @@ impl Board {
     }
 }
 pub struct Edit {
+    pub rules: Option<moderation::Options>,
+    moderation_base: Hash,
     scope: Hash,
     base: Hash,
     policy: Hash,
@@ -351,6 +383,9 @@ pub(super) fn create(ticket: &mut Ticket) -> Result<Option<Hash>> {
     Ok(Some(nonce))
 }
 fn bound(ticket: &Ticket, b: &Body) -> bool {
+    if let Some((owner,fp,_))=ticket.ruler(){
+        return b.nonce==ZERO && b.author==owner && b.fingerprint==fp;
+    }
     if let Some(a) = ticket.access() {
         let owner = a.owner();
         return b.nonce == ZERO && owner.ed == b.author && owner.fp == b.fingerprint;
@@ -365,7 +400,7 @@ fn bound(ticket: &Ticket, b: &Body) -> bool {
         ) == ticket.listing().map_or(ticket.0, |r| r.id)
 }
 fn scope(t: &Ticket) -> Hash {
-    t.access().map_or_else(|| archive::scope(t), |a| a.id())
+    t.access().map_or_else(|| t.control_scope(), |a| a.id())
 }
 
 pub(super) struct Store {
@@ -374,25 +409,57 @@ pub(super) struct Store {
     file: Option<PathBuf>,
     retry: Option<std::time::Instant>,
     private_profiles: Option<Hash>,
+    pub(super) issuer:Option<iroh::SecretKey>,
+    pub(super) council:Option<witnesses::Guard>,
 }
 
 pub(super) fn alongside(ticket: &Ticket, archive: &std::path::Path) -> PathBuf {
     // When an access key rotates a new epoch can share the previous archive.
     // Keep distinct credentials for each epoch, even on the same machine.
-    if let Some(a) = ticket.access() {
+    if let Some(era)=ticket.era(){
+        archive.with_file_name(format!("{}.custom",B64.encode(era)))
+    } else if let Some(a) = ticket.access() {
         archive.with_file_name(format!("{}.custom", B64.encode(a.id())))
     } else {
         archive.with_extension("custom")
     }
 }
-fn location(ticket: &Ticket) -> Result<PathBuf> {
-    let archive = crate::vault::root()?
+pub(super) fn location(ticket: &Ticket) -> Result<PathBuf> {
+    let archive = (if ticket.anchor().is_some(){succession::root()?}else{crate::vault::root()?})
         .join("chat")
         .join(format!("{}.dpapi", B64.encode(archive::scope(ticket))));
     Ok(alongside(ticket, &archive))
 }
+#[path="custom/succession.rs"]
+mod handover;
+pub(super) use handover::{portable,stage};
+use handover::authority;
+// Only for carrying bans into a closed recovery. An incomplete copy
+// must never grant roles or authorize retained access.
+pub(super) fn recovery_boards(t:&Ticket)->Vec<Board>{
+    if let Ok(view) = offline_board(t) {
+        return vec![view];
+    }
+    let Ok(path) = location(t) else { return vec![] };
+    let mut boards = Vec::new();
+    if let Ok(view) = snapshot(t,&path).and_then(|bytes| validate(t,&bytes)) {
+        boards.push(view);
+    }
+    if let Ok(mut view) = validate(t,&[]) && view.merge_journal(t,&path).is_ok() {
+        boards.push(view);
+    }
+    boards
+}
+pub(super) fn offline_board(t:&Ticket)->Result<Board>{
+    let path=location(t)?;
+    let mut board=validate(t,&snapshot(t,&path)?)?;
+    board.merge_journal(t,&path)?;
+    Ok(board)
+}
 pub(super) fn validate(t: &Ticket, bytes: &[u8]) -> Result<Board> {
     let mut view = Board {
+        guarded:t.anchor().is_some(),
+        authority:authority(t),
         scope: scope(t),
         ..Default::default()
     };
@@ -401,12 +468,15 @@ pub(super) fn validate(t: &Ticket, bytes: &[u8]) -> Result<Board> {
     }
     ensure!(bytes.len() < 3 * 1024 * 1024 && !matches!(t.1, Route::Pair));
     let (records, rest) = postcard::take_from_bytes::<Vec<Record>>(bytes)?;
-    ensure!(rest.is_empty() && records.len() <= MAX_PEOPLE + 5);
+    ensure!(records.len() <= MAX_PEOPLE + 6);
     for r in records {
         ensure!(
             postcard::to_allocvec(&r)?.len() <= MAX_RECORD && !view.rows.contains_key(&r.key())
         );
         ensure!(view.take(t, Arc::new(r))?);
+    }
+    if !rest.is_empty() {
+        view.restore_orders(rest)?;
     }
     Ok(view)
 }
@@ -433,7 +503,10 @@ fn reissue(old: &Board, next: &Ticket, signer: &hybrid::Signer) -> Result<Board>
         if matches!(slot,Slot::Profile(k) if k!=&me) {
             continue;
         }
-        board.issue(next, signer, r.body.value.clone(), ZERO)?;
+        let value=if *slot==Slot::Policy {
+            old.checkpoint(old.policy().unwrap().clone(),None)?
+        } else {r.body.value.clone()};
+        board.issue(next, signer, value, ZERO)?;
     }
     Ok(board)
 }
@@ -444,7 +517,8 @@ pub(super) fn rotate(old: &Ticket, next: &Ticket, signer: &hybrid::Signer) -> Re
         return Ok(());
     }
     let bytes = snapshot(old, &source)?;
-    let old_view = validate(old, &bytes)?;
+    let mut old_view = validate(old, &bytes)?;
+    old_view.merge_journal(old,&source)?;
     let board = reissue(&old_view, next, signer)?;
     let dest = location(next)?;
     ensure!(!dest.try_exists()?);
@@ -454,14 +528,18 @@ pub(super) fn rotate(old: &Ticket, next: &Ticket, signer: &hybrid::Signer) -> Re
         file: Some(dest),
         retry: None,
         private_profiles: None,
+        issuer:None,
+        council:None,
     };
     store.commit(board)
 }
 pub(super) fn forget(t: &Ticket) -> std::io::Result<()> {
     let p = location(t).map_err(std::io::Error::other)?;
     if p.try_exists()? {
-        std::fs::remove_file(p)?;
+        std::fs::remove_file(&p)?;
     }
+    let journal=p.with_extension("moderation");
+    if journal.try_exists()?{std::fs::remove_file(journal)?;}
     Ok(())
 }
 impl Board {
@@ -471,7 +549,9 @@ impl Board {
         ensure!(
             b.scope == self.scope && b.value.valid() && b.revision > 0 && b.revision <= 1_000_000
         );
-        if k == Slot::Policy {
+        // Capacity, like the role policy, is bound directly to the founder.
+        // Replacing delegated permissions must never reopen a full room.
+        if matches!(k, Slot::Policy | Slot::Capacity) {
             ensure!(
                 bound(t, b) && b.policy == ZERO,
                 "Neplatný původ správy místnosti."
@@ -510,15 +590,23 @@ impl Board {
         }
         let id = EndpointId::from_bytes(&b.author)?;
         let bytes = Record::bytes(b)?;
-        hybrid::verify_binding(id, &bytes, &r.signature, b.fingerprint)?;
-        hybrid::verify(id, &bytes, &r.signature)?;
+        self.verify_control(id,&bytes,&r.signature,b.fingerprint)?;
         if k == Slot::Policy {
-            self.rows.retain(|slot, _| matches!(slot, Slot::Profile(_)));
+            self.policy_view = match &b.value {
+                Value::Managed(p, _) => Some(Value::Policy(p.clone())),
+                _ => None,
+            };
+            self.ledger.clear();
+            self.rows
+                .retain(|slot, _| matches!(slot, Slot::Profile(_) | Slot::Capacity));
         }
         self.rows.insert(k, r);
         Ok(true)
     }
     fn issue(&mut self, t: &Ticket, s: &hybrid::Signer, value: Value, nonce: Hash) -> Result<()> {
+        self.issue_with(t,s,value,nonce,None)
+    }
+    fn issue_with(&mut self, t: &Ticket, s: &hybrid::Signer, value: Value, nonce: Hash,issuer:Option<&iroh::SecretKey>) -> Result<()> {
         let author = *s.public().as_bytes();
         let k = value.slot(author);
         let body = Body {
@@ -529,13 +617,13 @@ impl Board {
             nonce,
             revision: self.rows.get(&k).map_or(1, |r| r.body.revision + 1),
             previous: self.id(k),
-            policy: if matches!(k, Slot::Policy | Slot::Profile(_)) {
+            policy: if matches!(k, Slot::Policy | Slot::Capacity | Slot::Profile(_)) {
                 ZERO
             } else {
                 self.id(Slot::Policy)
             },
         };
-        let signature = s.sign(&Record::bytes(&body)?)?;
+        let signature = self.sign_control(s,&Record::bytes(&body)?,issuer)?;
         let r = Arc::new(Record { body, signature });
         ensure!(postcard::to_allocvec(r.as_ref())?.len() <= MAX_RECORD);
         ensure!(self.take(t, r)?);
@@ -558,13 +646,23 @@ impl Record {
     }
 }
 impl Store {
+    #[cfg(test)]
     pub(super) fn open(
         t: &Ticket,
         nonce: Option<Hash>,
         s: &hybrid::Signer,
         remember: bool,
     ) -> Result<Self> {
-        let file = if remember && !cfg!(test) && !matches!(t.1, Route::Pair) {
+        Self::open_with_capacity(t, nonce, s, remember, RoomCapacity::default())
+    }
+    pub(super) fn open_with_capacity(
+        t: &Ticket,
+        nonce: Option<Hash>,
+        s: &hybrid::Signer,
+        remember: bool,
+        initial: RoomCapacity,
+    ) -> Result<Self> {
+        let file = if remember && succession::storage() && !matches!(t.1, Route::Pair) {
             Some(location(t)?)
         } else {
             None
@@ -577,6 +675,8 @@ impl Store {
             file,
             retry: None,
             dirty: true,
+            issuer:None,
+            council:None,
             private_profiles: t.live_only().then_some(*s.public().as_bytes()),
         };
         if let Some(p) = store.file.as_ref()
@@ -587,23 +687,41 @@ impl Store {
             ensure!(!bytes.is_empty());
             store.view = validate(t, &bytes)?;
         }
+        store.view.local_key=Some(*s.public().as_bytes());
+        store.view.guarded=t.anchor().is_some();
+        store.view.authority=authority(t);
+        if let Some(path)=&store.file {
+            store.view.merge_journal(t,path)?;
+            store.view.refresh_audit();
+            store.view.journal_failed=store.view.save_journal(path).is_err();
+        }
+        ensure!(t.era().is_none() || store.view.owner().is_some() || !t.ruler().is_some_and(|(owner,_,_)|owner==*s.public().as_bytes()),"Chybí ověřená pravidla po obnově. Obnov správu znovu.");
         if store.view.owner().is_none()
             && (nonce.is_some()
+                || t.era().is_none() && t.anchor().is_some_and(|a|a.owner==*s.public().as_bytes() && a.fp==s.fingerprint())
                 || t.access()
                     .is_some_and(|a| a.owner().ed == *s.public().as_bytes()))
         {
             let mut view = store.view.clone();
+            let mut policy = Policy::default();
+            if view.guarded {
+                policy.roles[0].rights |= moderation::RECOMMEND;
+            }
             view.issue(
                 t,
                 s,
-                Value::Policy(Policy::default()),
+                Value::Policy(policy),
                 nonce.unwrap_or(ZERO),
             )?;
+            if initial != RoomCapacity::default() {
+                view.issue(t, s, Value::Capacity(initial), nonce.unwrap_or(ZERO))?;
+            }
             store.commit(view)?;
         }
         Ok(store)
     }
-    fn commit(&mut self, view: Board) -> Result<()> {
+    fn commit(&mut self, mut view: Board) -> Result<()> {
+        view.refresh_audit();
         if let Some(path) = &self.file {
             let rows = view
                 .rows
@@ -614,11 +732,13 @@ impl Store {
                 })
                 .map(Arc::as_ref)
                 .collect::<Vec<_>>();
-            let bytes = zeroize::Zeroizing::new(postcard::to_allocvec(&rows)?);
+            let mut bytes = zeroize::Zeroizing::new(postcard::to_allocvec(&rows)?);
+            view.append_orders(&mut bytes)?;
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             durable::atomic(path, &history::protect(&bytes, true)?)?;
+            view.journal_failed=view.save_journal(path).is_err();
         }
         self.retry = None;
         self.view = view;
@@ -637,6 +757,7 @@ impl Store {
         }
     }
     pub(super) fn receive(&mut self, t: &Ticket, r: Arc<Record>) -> Result<bool> {
+        if self.council.is_some() && matches!(r.key(),Slot::Policy|Slot::Capacity){return Ok(false)}
         let mut view = self.view.clone();
         if !view.take(t, r)? {
             return Ok(false);
@@ -670,18 +791,26 @@ impl Store {
             "Zkontroluj názvy, délku textů a přiřazení rolí."
         );
         let mut next = self.view.clone();
-        let nonce = if k == Slot::Policy {
-            next.rows[&k].body.nonce
+        let nonce = if matches!(k, Slot::Policy | Slot::Capacity) {
+            next.rows[&Slot::Policy].body.nonce
         } else {
             ZERO
         };
-        next.issue(t, s, edit.value, nonce)?;
+        let value = match edit.value {
+            Value::Managed(..) => bail!("Použij editor rolí."),
+            Value::Policy(policy) => {
+                ensure!(edit.moderation_base == self.view.moderation_version(), "Omezení se mezitím změnila. Zkontroluj je znovu.");
+                self.view.checkpoint(policy, edit.rules)?
+            }
+            other => other,
+        };
+        next.issue_with(t, s, value, nonce,self.issuer.as_ref())?;
         if k == Slot::Policy {
             // The owner re-endorses the currently displayed content. Old grants
             // and all records referring to them stop working together.
             for (slot, old) in &self.view.rows {
-                if !matches!(slot, Slot::Policy | Slot::Profile(_)) {
-                    next.issue(t, s, old.body.value.clone(), ZERO)?;
+                if !matches!(slot, Slot::Policy | Slot::Capacity | Slot::Profile(_)) {
+                    next.issue_with(t, s, old.body.value.clone(), ZERO,self.issuer.as_ref())?;
                 }
             }
         }
@@ -691,6 +820,7 @@ impl Store {
             .filter(|(slot, _)| self.view.id(**slot) != next.id(**slot))
             .map(|(_, r)| r.clone())
             .collect();
+        self.ratify(&next)?;
         self.commit(next)?;
         Ok(changed)
     }
@@ -698,7 +828,7 @@ impl Store {
 
 #[cfg(test)]
 pub(crate) fn fixture(values: Vec<Value>) -> Board {
-    let mut t = RoomOptions::Private(false).ticket().unwrap();
+    let mut t = RoomOptions::from(false).ticket().unwrap();
     let nonce = create(&mut t).unwrap();
     let s = identity::profile_key().unwrap();
     let mut a = Store::open(&t, nonce, &s, false).unwrap();
@@ -715,12 +845,14 @@ mod tests {
     #[test]
     fn only_bound_founder_can_delegate_and_revoke() -> Result<()> {
         for option in [
-            RoomOptions::Private(false),
+            RoomOptions::from(false),
             RoomOptions::Public {
+                capacity: Default::default(),
                 title: "Klub".into(),
                 live_only: true,
             },
             RoomOptions::Password {
+                capacity: Default::default(),
                 password: zeroize::Zeroizing::new("Dostatečně dlouhé heslo".to_string()),
                 live_only: false,
             },
@@ -745,10 +877,20 @@ mod tests {
             let mut role = Policy::default();
             let unauthorized = guest.view.edit(id, Value::Policy(role.clone()));
             assert!(guest.edit(&t, &b, unauthorized).is_err());
+            for n in [0, 1, CAPACITY + 1] {
+                let edit = a.view.edit(k, Value::Capacity(RoomCapacity(n)));
+                assert!(a.edit(&t, &founder, edit).is_err());
+            }
             role.members.insert(id, 0);
             let grant = a.view.edit(k, Value::Policy(role.clone()));
             let list = a.edit(&t, &founder, grant)?;
             guest.receive(&t, list[0].clone())?;
+            let denied = guest.view.edit(id, Value::Capacity(RoomCapacity(12)));
+            assert!(guest.edit(&t, &b, denied).is_err());
+            let capacity = a.view.edit(k, Value::Capacity(RoomCapacity(18)));
+            let change = a.edit(&t, &founder, capacity)?;
+            guest.receive(&t, change[0].clone())?;
+            assert_eq!(guest.view.capacity().0, 18);
             let style = Value::Style(Style {
                 title: "Páteční večery".into(),
                 ..Default::default()
@@ -766,10 +908,18 @@ mod tests {
                 guest.receive(&t, r)?;
             }
             assert_eq!(guest.view.rights(&id), 0);
+            assert_eq!(guest.view.capacity().0, 18);
+            let records = guest.view.records().map(Arc::as_ref).collect::<Vec<_>>();
+            assert_eq!(
+                validate(&t, &postcard::to_allocvec(&records)?)?
+                    .capacity()
+                    .0,
+                18
+            );
             assert!(guest.edit(&t, &b, stale).is_err());
             assert!(a.receive(&t, update).is_err());
             assert_eq!(guest.view.style().unwrap().title, "Páteční večery");
-            let mut foreign = RoomOptions::Private(false).ticket()?;
+            let mut foreign = RoomOptions::from(false).ticket()?;
             create(&mut foreign)?;
             assert!(
                 Store::open(&foreign, None, &b, false)?
@@ -781,7 +931,7 @@ mod tests {
     }
     #[test]
     fn reissued_settings_keep_design_but_old_records_are_stale() -> Result<()> {
-        let mut t = RoomOptions::Private(false).ticket()?;
+        let mut t = RoomOptions::from(false).ticket()?;
         let nonce = create(&mut t)?;
         let s = identity::profile_key()?;
         let mut store = Store::open(&t, nonce, &s, false)?;
@@ -815,7 +965,7 @@ mod tests {
     #[test]
     fn custom_disk_failure_still_revokes_and_local_edits_stay_private() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut t = RoomOptions::Private(false).ticket()?;
+        let mut t = RoomOptions::from(false).ticket()?;
         let nonce = create(&mut t)?;
         let a = identity::profile_key()?;
         let b = hybrid::Signer::fresh();
@@ -851,7 +1001,7 @@ mod tests {
     }
     #[test]
     fn legacy_no_claim_and_local_profile() -> Result<()> {
-        let t = RoomOptions::Private(false).ticket()?;
+        let t = RoomOptions::from(false).ticket()?;
         let s = identity::profile_key()?;
         let me = *s.public().as_bytes();
         let mut a = Store::open(&t, None, &s, false)?;

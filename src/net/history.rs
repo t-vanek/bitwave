@@ -350,36 +350,61 @@ impl History {
         ensure!(e.valid(), "Ikona může mít až tři znaky.");
         self.replace(entries)
     }
-    pub(super) fn replace(&mut self, entries: Vec<Saved>) -> Result<()> {
+    fn write_index(&self, entries: &[Saved]) -> Result<()> {
         if let Some(path) = &self.path {
-            Self::persist(path, &entries)?;
+            Self::persist(path, entries)?;
         } else {
             ensure!(cfg!(test), "Nelze zapsat seznam místností.");
         }
+        Ok(())
+    }
+    fn apply_index(&mut self, entries: Vec<Saved>) {
         self.entries = entries;
         self.folders.refresh(&self.entries);
         self.error = None;
         self.refresh_favorites();
+    }
+    pub(super) fn replace(&mut self, entries: Vec<Saved>) -> Result<()> {
+        self.write_index(&entries)?;
+        self.apply_index(entries);
         Ok(())
     }
     pub fn forget(&mut self, tag: nearby::Tag) {
-        if let Some(old) = self.entries.iter().find(|s| s.tag() == Some(tag))
-            && archive::forget(&old.code).is_err()
-        {
-            self.error = Some("Místní historii nelze odstranit.".into());
+        self.forget_with(tag, archive::forget);
+    }
+
+    fn forget_with(
+        &mut self,
+        tag: nearby::Tag,
+        remove_archive: impl FnOnce(&str) -> std::io::Result<()>,
+    ) {
+        let Some(index) = self.entries.iter().position(|s| s.tag() == Some(tag)) else {
+            return;
+        };
+        let mut next = self.entries.clone();
+        let old = next.remove(index);
+        let ambient_key = identity::room_id(&old.code);
+        // Commit the index before touching the archive or any sidecar. A failed
+        // replacement must leave both the saved invitation and its data intact.
+        if self.write_index(&next).is_err() {
+            self.error = Some("Seznam místností nelze uložit. Místnost zůstala zachovaná.".into());
             return;
         }
-        let ambient_key = self
-            .entries
-            .iter()
-            .find(|e| e.tag() == Some(tag))
-            .and_then(|e| identity::room_id(&e.code));
+        if remove_archive(&old.code).is_err() {
+            // Keep the entry available for an explicit retry. Never schedule a
+            // deferred deletion that could affect a later visit to this room.
+            self.error = Some(if self.write_index(&self.entries).is_err() {
+                self.apply_index(next);
+                "Pozvánka byla odebrána, ale místní historii nelze zcela odstranit.".into()
+            } else {
+                "Místní historii nelze zcela odstranit. Zkus to znovu.".into()
+            });
+            return;
+        }
+        self.apply_index(next);
         let relay_error = bootstrap::forget(tag).is_err();
-        self.entries.retain(|s| s.tag() != Some(tag));
         self.reads.forget(tag);
-        self.save();
-        if self.error.is_none()
-            && let Some(key) = ambient_key
+        if let Some(key) = ambient_key
             && !self
                 .entries
                 .iter()
@@ -406,6 +431,39 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forget_commits_index_before_cleanup_and_allows_retry() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("rooms.dpapi");
+        let mut history = History::open(path.clone());
+        let code = Ticket(rand::random(), Route::Dht).code()?;
+        let tag = nearby::room_tag(&code).unwrap();
+        let key = identity::room_id(&code).unwrap();
+        history.remember(code.clone(), None, None);
+        history.preferences(&code, String::new(), true, None)?;
+        history.store_draft(key, "Koncept")?;
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path)?;
+        history.forget_with(tag, |_| panic!("archive removed before index commit"));
+        drop(lock);
+        assert!(history.error.is_some());
+        assert_eq!(history.entries[0].code, code);
+        assert_eq!(history.favorite_rank(Some(tag)), Some(0));
+        assert_eq!(History::read(&path)?[0].code, code);
+        history.forget_with(tag, |_| {
+            assert!(History::read(&path).unwrap().is_empty());
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(history.error.is_some());
+        let mut reopened = History::open(path.clone());
+        assert_eq!(reopened.entries[0].code, code);
+        assert_eq!(reopened.load_draft(key)?.as_deref(), Some("Koncept"));
+        reopened.forget(tag);
+        assert!(reopened.error.is_none());
+        assert!(History::read(&path)?.is_empty());
+        assert!(reopened.load_draft(key)?.is_none());
+        Ok(())
+    }
     #[test]
     fn favorite_order_is_private_stable_and_separate_from_recent_visits() -> Result<()> {
         let temp = tempfile::tempdir()?;

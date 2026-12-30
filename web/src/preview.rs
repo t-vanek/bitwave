@@ -62,7 +62,7 @@ pub fn room() -> Markup {
                     .app-brand { (icon("logo")) "BitWave" }
                     .room-bar {
                         (icon("lock")) "Herní večer"
-                        span.members { (icon("users")) (MEMBERS.len()) " / 10" }
+                        span.members { (icon("users")) (MEMBERS.len()) " / 128" }
                         span.encrypted { (icon("shield")) span { "Šifrováno" } }
                         label.theme {
                             (icon("palette"))

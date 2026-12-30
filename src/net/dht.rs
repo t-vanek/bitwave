@@ -292,7 +292,7 @@ impl Directory {
             .context("Chybí kontakt")?;
         Ok((open(key, slot, &item, millis()?)?, item.seq()))
     }
-    async fn get(&self, ep: &Endpoint, key: &Key, slot: usize) -> Result<Vec<EndpointAddr>> {
+    async fn get(&self, ep: &Endpoint, key: &Key, slot: usize) -> Result<continuity::Roster> {
         let contact = self.record(key, slot).await?.0;
         ensure!(contact.id != ep.id());
         Self::verify_contact(ep, key, contact).await
@@ -302,12 +302,16 @@ impl Directory {
         ep: &Endpoint,
         key: &Key,
         contact: EndpointAddr,
-    ) -> Result<Vec<EndpointAddr>> {
+    ) -> Result<continuity::Roster> {
         let origin = contact.id;
         let mut list = continuity::exchange(ep, contact.clone(), PROTOCOL, key).await?;
-        ensure!(list[0].id == origin);
-        list[0].addrs.extend(contact.addrs);
-        ensure!(list.iter().all(|a| a.relay_urls().next().is_none()));
+        ensure!(list.addresses[0].id == origin);
+        list.addresses[0].addrs.extend(contact.addrs);
+        ensure!(
+            list.addresses
+                .iter()
+                .all(|a| a.relay_urls().next().is_none())
+        );
         Ok(list)
     }
 
@@ -317,7 +321,12 @@ impl Directory {
     }
     // Only an explicit join writes an invitation-protected return address.
     // The browser never creates a reverse connection request.
-    async fn rendezvous(&self, ep: &Endpoint, key: &Key, slot: usize) -> Result<Vec<EndpointAddr>> {
+    async fn rendezvous(
+        &self,
+        ep: &Endpoint,
+        key: &Key,
+        slot: usize,
+    ) -> Result<continuity::Roster> {
         let path = self.1.as_ref().context("STUN vypnut")?;
         let (contact, _) = self.record(key, NAT_BASE + slot).await?;
         let remote = *contact
@@ -370,7 +379,7 @@ impl Directory {
         &self,
         ep: &Endpoint,
         key: &Key,
-        mut roster: watch::Receiver<Vec<EndpointAddr>>,
+        mut roster: watch::Receiver<continuity::Roster>,
         events: &stdq::SyncSender<Output>,
     ) {
         let Some(path) = &self.1 else { return };
@@ -382,11 +391,13 @@ impl Directory {
             if roster.has_changed().is_err() {
                 return;
             }
-            let rank = roster
-                .borrow_and_update()
-                .iter()
-                .filter(|a| a.id < ep.id())
-                .count();
+            let rank = roster.borrow_and_update().rank();
+            if rank >= continuity::DISCOVERY_SLOTS {
+                if roster.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
             if let Some(public) = path.public() {
                 if previous != Some((rank, public)) || Instant::now() >= due {
                     let addr = EndpointAddr::new(ep.id()).with_ip_addr(public);
@@ -440,7 +451,7 @@ impl Directory {
         ep: &Endpoint,
         ticket: Arc<Ticket>,
         joining: bool,
-    ) -> Result<Vec<EndpointAddr>> {
+    ) -> Result<continuity::Roster> {
         self.find_other(ep, ticket, joining, &[]).await
     }
     pub(super) async fn find_other(
@@ -449,12 +460,17 @@ impl Directory {
         ticket: Arc<Ticket>,
         joining: bool,
         known: &[iroh::EndpointId],
-    ) -> Result<Vec<EndpointAddr>> {
+    ) -> Result<continuity::Roster> {
         ensure!(ticket.direct());
         let mut tasks = tokio::task::JoinSet::new();
-        let n = if joining { CAPACITY } else { 1 };
+        let n = if joining {
+            continuity::DISCOVERY_SLOTS
+        } else {
+            1
+        };
         for index in 0..n {
             let (ep, ticket) = (ep.clone(), ticket.clone());
+            let skip = known.to_vec();
             let sweep = !known.is_empty();
             tasks.spawn(async move {
                 for attempt in 0..3 {
@@ -465,11 +481,17 @@ impl Directory {
                             ticket.clone(),
                             index,
                             false,
-                            sweep && attempt > 0,
+                            if ticket.anchor().is_some() && sweep {
+                                skip.iter().copied().filter(|id| *id != ep.id()).nth(attempt)
+                                    .or_else(|| skip.iter().copied().find(|id| *id != ep.id()))
+                            } else {
+                                (sweep && attempt > 0).then(|| ep.id())
+                            },
                         ),
                     )
                     .await
-                        && (!sweep || !list.iter().any(|a| a.id == ep.id()))
+                        && (!sweep || (!list.addresses.iter().any(|a| a.id == ep.id())
+                            && list.addresses.iter().any(|a| !skip.contains(&a.id))))
                     {
                         return Some(list);
                     }
@@ -493,7 +515,11 @@ impl Directory {
                 });
             }
         }
-        let count = if joining { CAPACITY } else { 2 };
+        let count = if joining {
+            continuity::DISCOVERY_SLOTS
+        } else {
+            2
+        };
         for index in 0..count {
             let (d, ep, ticket) = (self.clone(), ep.clone(), ticket.clone());
             tasks.spawn(async move {
@@ -514,10 +540,16 @@ impl Directory {
             });
         }
         while let Some(answer) = tasks.join_next().await {
-            if let Ok(Some(list)) = answer
-                && list.iter().any(|a| !known.contains(&a.id))
-                && list.iter().all(|a| a.relay_urls().next().is_none())
+            if let Ok(Some(mut list)) = answer
+                && list.addresses.iter().any(|a| !known.contains(&a.id))
+                && list
+                    .addresses
+                    .iter()
+                    .all(|a| a.relay_urls().next().is_none())
             {
+                if ticket.anchor().is_some() {
+                    list.addresses.retain(|a| !known.contains(&a.id));
+                }
                 return Ok(list);
             }
         }
@@ -528,7 +560,7 @@ impl Directory {
         self,
         ep: Endpoint,
         ticket: Arc<Ticket>,
-        roster: watch::Receiver<Vec<EndpointAddr>>,
+        roster: watch::Receiver<continuity::Roster>,
         events: stdq::SyncSender<Output>,
     ) {
         if self.1.is_none() && !cfg!(test) {
@@ -562,7 +594,7 @@ impl Directory {
         &self,
         ep: &Endpoint,
         ticket: &Ticket,
-        mut roster: watch::Receiver<Vec<EndpointAddr>>,
+        mut roster: watch::Receiver<continuity::Roster>,
         events: &stdq::SyncSender<Output>,
         guessed: &mut Option<SocketAddr>,
     ) {
@@ -575,10 +607,14 @@ impl Directory {
             if roster.has_changed().is_err() {
                 return;
             }
-            let rank = {
-                let list = roster.borrow_and_update();
-                list.iter().filter(|a| a.id < ep.id()).count()
-            };
+            let rank = roster.borrow_and_update().rank();
+            // Higher ranks would overlap the NAT slots and are never probed.
+            if rank >= continuity::DISCOVERY_SLOTS {
+                if roster.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
             let Ok(node) = self.node().await else {
                 status("DHT není k dispozici. Místní síť dál funguje.");
                 sleep(Duration::from_secs(25)).await;
@@ -734,11 +770,12 @@ mod tests {
 
     #[tokio::test]
     async fn bep44_to_direct_quic_without_lan_or_relay() -> Result<()> {
-        direct_quic(RoomOptions::Private(false)).await
+        direct_quic(RoomOptions::from(false)).await
     }
     #[tokio::test]
     async fn public_catalog_to_direct_quic_without_invite_or_lan() -> Result<()> {
         direct_quic(RoomOptions::Public {
+            capacity: Default::default(),
             title: "Hry".into(),
             live_only: true,
         })
@@ -774,6 +811,7 @@ mod tests {
                     crate::net::public_rooms::Listing {
                         room: room.clone(),
                         count: 1,
+                        capacity: RoomCapacity(16),
                     },
                     millis()?,
                 )?)
@@ -792,7 +830,11 @@ mod tests {
             .unwrap();
         contact = contact.with_ip_addr(local);
         source.add_external_addr(local).await;
-        let (_tx, rx) = watch::channel(vec![contact.clone()]);
+        let roster = continuity::Roster {
+            addresses: vec![contact.clone()],
+            capacity: RoomCapacity(16),
+        };
+        let (_tx, rx) = watch::channel(roster.clone());
         let (events, progress) = stdq::sync_channel(8);
         let publisher = tokio::spawn(writer.publish(source.clone(), ticket, rx, events));
         let published =
@@ -805,7 +847,7 @@ mod tests {
         let accept = async {
             let conn = source.accept().await.context("closed")?.await?;
             ensure!(conn.alpn() == PROTOCOL);
-            continuity::answer(conn, key, vec![contact]).await
+            continuity::answer(conn, key, roster).await
         };
         // Query Mainline only, deliberately skipping all local multicast hints.
         let (reply, received) = timeout(Duration::from_secs(15), async {
@@ -814,6 +856,8 @@ mod tests {
         .await?;
         reply?;
         let received = received?;
+        assert_eq!(received.capacity.0, 16);
+        let received = received.addresses;
         assert_eq!(received[0].id, source.id());
         assert_eq!(received[0].relay_urls().count(), 0);
         println!(

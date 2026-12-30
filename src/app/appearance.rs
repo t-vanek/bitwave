@@ -133,6 +133,15 @@ impl BitWave {
                         &mut appearance.always_on_top,
                         "Hlavní okno vždy navrchu",
                     );
+                    switch(
+                        ui,
+                        &mut appearance.presenter_stats,
+                        "Trvale zobrazovat statistiky přenosu",
+                    );
+                    hint(
+                        ui,
+                        "Při vlastním sdílení zobrazí rozlišení, FPS a datový tok. Varování uvidíš vždy.",
+                    );
                 });
 
                 card(ui, |ui| {

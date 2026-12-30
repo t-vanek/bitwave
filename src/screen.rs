@@ -317,6 +317,10 @@ impl AbsenceTimer {
         }
     }
 
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        Some(self.timeout?.saturating_sub(now.saturating_duration_since(self.since?)))
+    }
+
     fn update(&mut self, suspended: bool, now: Instant) -> bool {
         if !suspended {
             self.since = None;
@@ -330,7 +334,7 @@ impl AbsenceTimer {
 }
 
 pub struct VideoControls {
-    pub recording: crate::av1::recording::Recording,
+    recording: Mutex<Option<crate::av1::recording::Grant>>,
     cancel: Arc<AtomicBool>,
     absence: Mutex<AbsenceTimer>,
     pub native: Mutex<Option<(u32, u32)>>,
@@ -340,6 +344,14 @@ pub struct VideoControls {
     quality: Mutex<(Quality, crate::display::Limits)>,
 }
 impl VideoControls {
+    pub fn recording(&self) -> Option<crate::av1::recording::Grant> {
+        self.recording.lock().unwrap().clone()
+    }
+
+    pub fn set_recording(&self, grant: Option<crate::av1::recording::Grant>) {
+        *self.recording.lock().unwrap() = grant;
+    }
+
     pub fn window_pause(&self, target: Target) -> Option<&'static str> {
         if !target.is_window() {
             return None;
@@ -367,8 +379,8 @@ impl VideoControls {
         self.cancel.load(Ordering::Acquire) || crate::net::media_blocked()
     }
     pub(crate) fn record_audio(&self, packet: &[u8], at: u64) {
-        if !self.stopped() && !self.metrics.video.suspended() {
-            self.recording.audio(packet, at);
+        if !self.stopped() && !self.metrics.video.suspended() && let Some(grant) = self.recording() {
+            grant.0.audio(packet, at);
         }
     }
     pub(crate) fn effective(&self) -> Quality {
@@ -385,12 +397,17 @@ impl Drop for Share {
     fn drop(&mut self) {
         self.video.cancel.store(true, Ordering::Release);
         self.worker.unpark();
-        self.video.recording.finish();
+        if let Some(grant) = self.video.recording() {
+            grant.0.finish();
+        }
     }
 }
 impl Share {
     pub fn set_absence_timeout(&self, minutes: u16) {
         self.video.absence.lock().unwrap().configure(minutes);
+    }
+    pub fn absence_remaining(&self) -> Option<Duration> {
+        self.video.absence.lock().unwrap().remaining(Instant::now())
     }
     pub fn absence_expired(&self) -> bool {
         self.video.absence.lock().unwrap().expired
@@ -404,17 +421,18 @@ impl Share {
         sound: bool,
         quality: Quality,
         metrics: Arc<crate::metrics::Metrics>,
+        grant: Option<crate::av1::recording::Grant>,
     ) -> Self {
         let cancel = Arc::new(AtomicBool::new(false));
         let (report, errors) = mpsc::channel();
         let video = Arc::new(VideoControls {
-            recording: crate::av1::recording::Recording::new(sound && source.target.is_window()),
+            recording: Mutex::new(grant),
             cancel: cancel.clone(),
             absence: Mutex::default(),
             native: Mutex::new(None),
             metrics,
             preview: Mutex::new(None),
-            preview_enabled: AtomicBool::new(true),
+            preview_enabled: AtomicBool::new(false),
             quality: Mutex::new((quality, Default::default())),
         });
         let prefs = video.clone();
@@ -660,11 +678,9 @@ fn capture(
                 if window_paused || prefs.metrics.video.suspended() {
                     continue;
                 }
-                prefs.recording.video(
-                    &packet,
-                    encoder.quality.fps,
-                    crate::metrics::clock::micros(),
-                );
+                if let Some(grant) = prefs.recording() {
+                    grant.0.video(&packet, encoder.quality.fps, crate::metrics::clock::micros());
+                }
                 if let Some(t) = encoder.last_capture
                     && last_stamped != Some(t)
                     && crate::metrics::clock::micros().saturating_sub(t) < 500_000
@@ -784,7 +800,7 @@ fn capture(
                 fresh = true;
             }
             let key = repair
-                || prefs.recording.take_key()
+                || prefs.recording().is_some_and(|grant| grant.0.take_key())
                 || changed
                 || (now.duration_since(last_key) >= Duration::from_secs(1)
                     && (fresh || cadence.idle(now, quality.period())));
@@ -907,14 +923,18 @@ mod tests {
             let mut timer = AbsenceTimer::default();
             timer.configure(minutes);
             let limit = Duration::from_secs(u64::from(minutes) * 60);
+            assert_eq!(timer.remaining(start), None);
             assert!(!timer.update(true, start));
+            assert_eq!(timer.remaining(start + Duration::from_secs(2)), Some(limit - Duration::from_secs(2)));
             assert!(!timer.update(true, start + limit - Duration::from_millis(1)));
             assert!(!timer.update(false, start + limit));
+            assert_eq!(timer.remaining(start + limit), None);
             let next = start + limit * 2;
             assert!(!timer.update(true, next));
             assert!(!timer.update(true, next + limit - Duration::from_millis(1)));
             timer.configure(minutes);
             assert!(timer.update(true, next + limit));
+            assert_eq!(timer.remaining(next + limit), Some(Duration::ZERO));
             timer.configure(0);
             assert!(timer.update(false, next + limit * 2));
         }

@@ -50,6 +50,7 @@ pub(super) struct Panel {
     pub conserve_vram: bool,
     pub auto_pip: bool,
     pub auto_listen: bool,
+    pub auto_away: social::AutoAway,
     pub(super) protection: endpoint_settings::Draft,
     disk: Option<std::sync::mpsc::Receiver<anyhow::Result<storage::Footprint>>>,
     measured: Option<storage::Footprint>,
@@ -139,6 +140,7 @@ struct Media {
     chat: composer::Options,
     auto_pip: bool,
     auto_listen: bool,
+    auto_away: social::AutoAway,
     rooms_collapsed: bool,
     people_messages: Option<bool>,
     #[serde(deserialize_with = "read_app_tab")]
@@ -179,6 +181,7 @@ impl Default for Media {
             chat: Default::default(),
             auto_pip: false,
             auto_listen: false,
+            auto_away: Default::default(),
             rooms_collapsed: false,
             people_messages: None,
             last_app_tab: None,
@@ -212,6 +215,7 @@ impl Media {
             chat: app.preferences.chat,
             auto_pip: app.preferences.auto_pip,
             auto_listen: app.preferences.auto_listen,
+            auto_away: app.preferences.auto_away,
             rooms_collapsed: app.hub.sidebar.collapsed,
             people_messages: app.preferences.people_messages,
             last_app_tab: app.preferences.last_app_tab,
@@ -261,6 +265,7 @@ impl Media {
         self.profile.configure(self.priority);
         app.preferences.auto_pip = self.auto_pip;
         app.preferences.auto_listen = self.auto_listen;
+        app.preferences.auto_away = self.auto_away.normalized();
         app.hub.sidebar.collapsed = self.rooms_collapsed;
         app.hub.members_hidden = self.members_hidden;
         app.hub.members_shown = self.members_shown && !self.members_hidden;
@@ -426,6 +431,45 @@ impl BitWave {
             .inspect(ctx, target, native, quality)
     }
 
+    fn recording_options(&self, ui: &mut Ui) {
+        settings_ui::card(ui, |ui| {
+            settings_ui::heading(ui, "Místní nahrávání");
+            settings_ui::hint(
+                ui,
+                "Ukládá sdílený obraz a případný zvuk aplikace do složky Videa/BitWave. Mikrofon a hovor se neukládají. VP8 se vždy uloží do MKV.",
+            );
+            if self.room.sharing.is_some() {
+                ui.label(format!("Místnost · {}", self.find.title));
+            }
+            if let Some(rec) = self.recording() {
+                let (pending, message) = rec.status();
+                if rec.requesting() || rec.active() {
+                    let label = if rec.requesting() { "Zrušit žádost o nahrávání" } else { "Zastavit nahrávání" };
+                    if ui.action_button(label).clicked() {
+                        rec.stop();
+                    }
+                } else if pending {
+                    ui.label("Dokončuji soubor…");
+                } else if !rec.occupied() {
+                    ui.horizontal_wrapped(|ui| {
+                        for (mp4, label) in [(false, "Nahrávat MKV"), (true, "Nahrávat MP4")] {
+                            if ui.action_button(label).clicked() {
+                                self.start_recording(rec, mp4, &self.find.title);
+                            }
+                        }
+                    });
+                }
+                if !message.is_empty() {
+                    ui.label(message);
+                }
+            } else if self.room.sharing.is_some() && self.room.sharing != self.me {
+                settings_ui::hint(ui, "Sdílející nepovolil nahrávání tohoto přenosu.");
+            } else {
+                settings_ui::hint(ui, "Před spuštěním sdílení zapni „Povolit nahrávání všem“. Záznam pak spustíš ručně na liště nebo tady.");
+            }
+        });
+    }
+
     fn share_options(&mut self, ui: &mut Ui) -> bool {
         let live = self.sharing.is_some();
         let pending = self.draft_quality != self.quality;
@@ -573,37 +617,6 @@ impl BitWave {
                 ui,
                 "Zvuk se přenáší jen při sdílení okna se zapnutým zvukem. Nad 100 % může dojít ke zkreslení.",
             );
-        });
-        settings_ui::card(ui, |ui| {
-            settings_ui::heading(ui, "Místní nahrávání");
-            settings_ui::hint(
-                ui,
-                "Ukládá vlastní sdílený obraz a případný zvuk aplikace do složky Videa/BitWave. Mikrofon a hovor se neukládají. VP8 se vždy uloží do MKV.",
-            );
-            if let Some(share) = &self.sharing {
-                let rec = &share.video.recording;
-                let (pending, message) = rec.status();
-                if rec.active() {
-                    if ui.action_button("Zastavit nahrávání").clicked() {
-                        rec.stop();
-                    }
-                } else if pending {
-                    ui.label("Dokončuji soubor…");
-                } else {
-                    ui.horizontal_wrapped(|ui| {
-                        for (mp4, label) in [(false, "Nahrávat MKV"), (true, "Nahrávat MP4")] {
-                            if ui.action_button(label).clicked() {
-                                rec.start(mp4);
-                            }
-                        }
-                    });
-                }
-                if !message.is_empty() {
-                    ui.label(message);
-                }
-            } else {
-                settings_ui::hint(ui, "Nahrávání můžeš spustit po zahájení sdílení.");
-            }
         });
         if !explicit {
             self.quality = self.draft_quality;
@@ -1065,8 +1078,22 @@ impl BitWave {
                             Tab::Storage => self.storage_options(ui),
                             Tab::Voice if section == 1 => self.ambient_settings(ui),
                             Tab::Voice => self.with_owner(|a| a.voice_options(ui)),
-                            Tab::Sharing => self.with_owner(|a| live_share = a.share_options(ui)),
-                            Tab::General | Tab::Notifications => self.notification_options(ui),
+                            Tab::Sharing => {
+                                // Recording follows the selected room, even with a parked call.
+                                let recording_first = section == 0 && self.room.sharing.is_some();
+                                if recording_first {
+                                    self.recording_options(ui);
+                                }
+                                self.with_owner(|a| live_share = a.share_options(ui));
+                                if section == 0 && !recording_first {
+                                    self.recording_options(ui);
+                                }
+                            }
+                            Tab::General => {
+                                self.notification_options(ui);
+                                self.availability_options(ui);
+                            }
+                            Tab::Notifications => self.notification_options(ui),
                             Tab::Chat => {
                                 if section == 4 {
                                     settings_ui::card(ui, chat_render::diagnostics);
@@ -1417,8 +1444,10 @@ mod tests {
         assert!(old.chat.enter_sends && old.chat.grow && old.chat.keep_drafts && old.chat.hint);
         assert_eq!(old.chat.rows, 8);
         assert!(old.chat.spell.suggestions && old.chat.spell.words && old.chat.spell.sentences);
-        let mut app = BitWave::default();
-        app.draft = "secret draft".into();
+        let mut app = BitWave {
+            draft: "secret draft".into(),
+            ..Default::default()
+        };
         let options = composer::Options {
             receipts: delivery::Privacy {
                 read: true,
@@ -1519,6 +1548,8 @@ mod tests {
         first.read_media(path.clone());
         assert!(!first.hub.sidebar.collapsed && !first.hub.members_hidden);
         assert!(!first.preferences.appearance.always_on_top);
+        assert!(!first.preferences.appearance.presenter_stats);
+        first.preferences.appearance.presenter_stats = true;
         first.toggle_pin();
         first.hub.sidebar.collapsed = true;
         first.hub.sidebar.drawer = true;
@@ -1528,6 +1559,7 @@ mod tests {
         second.read_media(path.clone());
         assert!(second.hub.sidebar.collapsed && second.hub.members_hidden);
         assert!(second.preferences.appearance.always_on_top);
+        assert!(second.preferences.appearance.presenter_stats);
         assert!(!second.hub.sidebar.drawer);
         assert_eq!(second.voice_settings.volume.load(Ordering::Relaxed), 42);
         second.hub.members_hidden = false;
@@ -1580,9 +1612,18 @@ mod tests {
             },
         };
         first.preferences.auto_pip = true;
+        first.preferences.auto_away.minutes = 15;
+        first.preferences.auto_away.keep_online = false;
         first.ports = serde_json::from_str(
             r#"{"mic":{"id":"input-7","label":"USB"},"speaker":{"id":"output-3","label":"USB"}}"#,
         )?;
+        assert!(first.ports.output_icons.is_empty());
+        assert!(!first.ports.auto_headphones);
+        first.ports.auto_headphones = true;
+        first
+            .ports
+            .output_icons
+            .insert("output-3".into(), crate::audio::OutputKind::Headphones);
         first.keys.config.codes[0] = 0x241;
         first.nodes.enabled = true;
         first.nodes.tcp = "tcp.example.org:42541,second.example.org".into();
@@ -1604,6 +1645,7 @@ mod tests {
             volume: 63,
             pan: -72,
             distance: 32,
+            ..Default::default()
         };
         {
             let mut mix = first.voice_settings.mix.lock().unwrap();

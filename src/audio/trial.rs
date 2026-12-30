@@ -24,6 +24,7 @@ impl Replay {
 }
 
 struct Recording {
+    endpoint: Option<String>,
     rx: mpsc::Receiver<Pcm>,
     cancel: mpsc::Sender<()>,
     guard: Option<std::thread::JoinHandle<()>>,
@@ -31,6 +32,7 @@ struct Recording {
 }
 impl Recording {
     fn new(mic: Mic, rx: mpsc::Receiver<Pcm>) -> Result<Self> {
+        let endpoint = mic.endpoint.clone();
         let (cancel, stop) = mpsc::channel();
         let (report, errors) = mpsc::channel();
         // Own and close the input independently of UI repainting (minimized window).
@@ -62,6 +64,7 @@ impl Recording {
                 drop(mic);
             })?;
         Ok(Self {
+            endpoint,
             rx,
             cancel,
             guard: Some(guard),
@@ -85,6 +88,12 @@ pub struct Trial {
     clip: Arc<Vec<Pcm>>,
 }
 impl Trial {
+    pub(crate) fn input_id(&self) -> Option<&str> {
+        self.recording.as_ref()?.endpoint.as_deref()
+    }
+    pub(crate) fn output(&self) -> Option<&super::Output> {
+        self.playback.as_ref().map(|(speaker, _, _)| &speaker.output)
+    }
     pub fn recording(&self) -> bool {
         self.recording.is_some()
     }

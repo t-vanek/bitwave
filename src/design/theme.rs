@@ -67,6 +67,7 @@ pub struct Appearance {
     pub rail: bool,
     pub custom_title: bool,
     pub always_on_top: bool,
+    pub presenter_stats: bool,
 }
 impl Default for Appearance {
     fn default() -> Self {
@@ -87,6 +88,7 @@ impl Default for Appearance {
             rail: true,
             custom_title: true,
             always_on_top: false,
+            presenter_stats: false,
         }
     }
 }

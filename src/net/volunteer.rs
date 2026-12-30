@@ -80,15 +80,16 @@ impl Pool {
     }
 }
 
+const MAX_PACKET: usize = 17 + 64 * (CAPACITY - 1);
 pub(super) async fn recv(r: &mut (impl AsyncReadExt + Unpin)) -> Result<Vec<u8>> {
     let n = r.read_u16().await? as usize;
-    ensure!((16..=2048).contains(&n));
+    ensure!((16..=MAX_PACKET).contains(&n));
     let mut buf = vec![0; n];
     r.read_exact(&mut buf).await?;
     Ok(buf)
 }
 pub(super) async fn send(w: &mut (impl AsyncWriteExt + Unpin), data: &[u8]) -> Result<()> {
-    ensure!((16..=2048).contains(&data.len()));
+    ensure!((16..=MAX_PACKET).contains(&data.len()));
     let mut wire = Vec::with_capacity(data.len() + 2);
     wire.extend_from_slice(&(data.len() as u16).to_be_bytes());
     wire.extend_from_slice(data);
@@ -105,6 +106,7 @@ impl Pool {
     ) -> Result<()> {
         loop {
             let packet = timeout(Duration::from_secs(75), recv(&mut rx)).await??;
+            ensure!(packet.len() <= 2048);
             self.throttle(packet.len()).await;
             timeout(Duration::from_secs(10), send(&mut tx, &packet)).await??;
             self.bytes.fetch_add(packet.len() as u64, Ordering::Relaxed);
@@ -259,7 +261,7 @@ async fn run_modes(
             _=&mut suggestions=>break,
             _=&mut announcements=>break,
             Ok((socket,_))=listener.accept()=>{
-                if tasks.len()<24 {
+                if tasks.len()<CAPACITY {
                     let p=pool.clone();
                     tasks.spawn(async move{let _=p.serve(socket).await;});
                 }
@@ -968,7 +970,7 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
-    async fn configured_tcp_full_room() -> Result<()> {
+    async fn configured_tcp_eleven_members() -> Result<()> {
         let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = socket.local_addr()?.to_string();
         let server = tokio::spawn(run(socket, None, watch::channel(String::new()).0));
@@ -990,10 +992,11 @@ mod tests {
             unreachable!()
         };
         let mut clients = vec![host];
-        for i in 1..CAPACITY {
+        const MEMBERS: usize = 11;
+        for i in 1..MEMBERS {
             clients.push(start(i, Some(code.clone())));
         }
-        let mut links = [0; CAPACITY];
+        let mut links = [0; MEMBERS];
         timeout(Duration::from_secs(40), async {
             loop {
                 for (n, c) in clients.iter().enumerate() {
@@ -1003,7 +1006,7 @@ mod tests {
                                 links[n] = r
                                     .members
                                     .values()
-                                    .filter(|m| m.volunteer && m.hybrid && m.links == CAPACITY - 1)
+                                    .filter(|m| m.volunteer && m.hybrid && m.links == MEMBERS - 1)
                                     .count()
                             }
                             Output::Failed(e) => bail!("{e}"),
@@ -1011,7 +1014,7 @@ mod tests {
                         }
                     }
                 }
-                if links.iter().all(|n| *n == CAPACITY - 1) {
+                if links.iter().all(|n| *n == MEMBERS - 1) {
                     return Ok::<_, anyhow::Error>(());
                 }
                 sleep(Duration::from_millis(30)).await;

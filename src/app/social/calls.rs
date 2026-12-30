@@ -112,7 +112,7 @@ impl BitWave {
         match Call::listen(
             session.mixer.clone(),
             self.voice_settings.clone(),
-            &self.ports.speaker,
+            self.playback_port(),
         ) {
             Ok(audio) => {
                 // A ring or an accepted invitation never opens the microphone.
@@ -202,13 +202,17 @@ impl BitWave {
         }
     }
     pub(super) fn tick_direct(&mut self) {
+        let recover = self.social.audio.is_some() && self.can_recover_audio();
+        if recover {
+            self.recover_call_devices(true);
+        }
         let Some(call) = &mut self.social.call else {
             return;
         };
         if call.expired() {
             self.finish_direct(true);
             self.social.error = "Hovor vypršel.".into();
-        } else if let Some(e) = self.social.audio.as_ref().and_then(Call::error) {
+        } else if !recover && let Some(e) = self.social.audio.as_ref().and_then(Call::error) {
             self.finish_direct(true);
             self.social.error = format!("Chyba zvuku. {e}");
         } else if call.phase == Phase::Active && call.sent.elapsed() >= Duration::from_secs(5) {

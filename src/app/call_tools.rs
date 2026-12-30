@@ -1,6 +1,20 @@
 //! Shortcuts to the media owner. Never copy device or stream state into a viewport.
 use super::*;
 
+pub(super) struct ShareDialog {
+    video: std::sync::Weak<screen::VideoControls>,
+    action: ShareAction,
+}
+
+enum ShareAction {
+    Pause,
+    Recording {
+        stream: u64,
+        revision: u64,
+        allow: bool,
+    },
+}
+
 pub(super) const PAUSE_HINT: &str =
     "Vypne obraz i zvuk aplikace, dokončí nahrávání a uvolní sdílení. Mikrofon se nezmění.";
 
@@ -64,26 +78,77 @@ impl BitWave {
     }
 
     pub(super) fn request_pause(&mut self) {
-        self.pause_request = self.sharing.as_ref().map(|s| std::sync::Arc::downgrade(&s.video));
+        self.request_share_action(ShareAction::Pause);
     }
 
-    pub(super) fn confirm_pause(&mut self, ctx: &Context) {
-        let Some(request) = self.pause_request.take() else { return };
-        if self.media_locked() || self.alerts.private || self.alerts.hidden
-            || self.endpoint.updating() || self.room_dialog_open() || crate::net::media_blocked()
+    fn request_share_action(&mut self, action: ShareAction) {
+        self.share_dialog = self.sharing.as_ref().map(|share| ShareDialog {
+            video: std::sync::Arc::downgrade(&share.video),
+            action,
+        });
+    }
+
+    pub(super) fn confirm_share_action(&mut self, ctx: &Context) {
+        let Some(request) = self.share_dialog.take() else {
+            return;
+        };
+        if self.media_locked()
+            || self.alerts.private
+            || self.alerts.hidden
+            || self.endpoint.updating()
+            || self.room_dialog_open()
+            || crate::net::media_blocked()
         {
             return;
         }
         self.with_owner(|a| {
             let Some(share) = &a.sharing else { return };
-            // A delayed click must never pause a replacement stream or another room.
-            if !request.ptr_eq(&std::sync::Arc::downgrade(&share.video)) || a.room.sharing != a.me {
+            // A delayed click must never affect a replacement stream or another room.
+            if !request.video.ptr_eq(&std::sync::Arc::downgrade(&share.video)) || a.room.sharing != a.me {
                 return;
             }
-            match Self::pause_dialog(ctx, share.video.recording.active(), a.active_mic()) {
-                Some(true) => a.pause_share(),
-                Some(false) => (),
-                None => a.pause_request = Some(request),
+            match request.action {
+                ShareAction::Pause => {
+                    match Self::pause_dialog(ctx, recording::active(&a.room, a.me), a.active_mic()) {
+                        Some(true) => a.pause_share(),
+                        Some(false) => (),
+                        None => a.share_dialog = Some(request),
+                    }
+                }
+                ShareAction::Recording { stream, revision, allow } => {
+                    let info = &a.room.recording_info;
+                    if info.stream != stream || info.revision != revision || info.allowed == allow
+                        || !a.room.recording_pending.is_empty() || a.media_locked()
+                    {
+                        return;
+                    }
+                    let action = if allow { "Povolit nahrávání všem" } else { "Zakázat nahrávání všem" };
+                    let answer = Self::dialog("recording-policy").show(ctx, |ui| {
+                        Self::dialog_style(ui);
+                        ui.set_width(420.);
+                        ui.heading(format!("{action}?"));
+                        ui.label(format!("Místnost · {}", a.find.title));
+                        if allow {
+                            ui.label("Kdokoli v místnosti může spustit záznam v BitWave. Nahrávat může vždy jen jeden účastník.");
+                        } else {
+                            ui.label("Probíhající záznam se ukončí. Přenos obrazu a zvuku aplikace počká na potvrzení zákazu.");
+                            ui.colored_label(AMBER, "Pokud potvrzení nedorazí do 8 sekund, sdílení skončí. Hovor pokračuje.");
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.action_button("Zrušit").clicked() { return Some(false); }
+                            ui.add(settings_ui::primary(action)).clicked().then_some(true)
+                        }).inner
+                    });
+                    if answer.should_close() { return; }
+                    match answer.inner {
+                        Some(true) => if let Some(session) = &a.session {
+                            session.set_recording_allowed(info, allow);
+                        },
+                        Some(false) => (),
+                        None => a.share_dialog = Some(request),
+                    }
+                }
             }
         });
     }
@@ -95,7 +160,7 @@ impl BitWave {
             ui.heading("Pozastavit sdílení?");
             ui.label("Obraz i zvuk aplikace se zastaví. Sdílení může převzít někdo jiný.");
             if recording {
-                ui.colored_label(AMBER, "Nahrávání se ukončí. Po obnovení ho musíš znovu spustit.");
+                ui.colored_label(AMBER, "Nahrávání se ukončí. Po obnovení musíš nahrávání znovu povolit. Záznam pak někdo spustí ručně.");
             }
             if mic {
                 ui.colored_label(AMBER, "Mikrofon zůstane zapnutý.");
@@ -241,12 +306,17 @@ impl BitWave {
         ui.add(Label::new(RichText::new(title).color(swatch().sub)).truncate())
             .on_hover_text(title);
         let mut audible = !self.voice_settings.silent();
-        if settings_ui::switch(ui, &mut audible, "Poslech").changed() {
+        let waiting = self.voice_settings.waiting_for_output();
+        if settings_ui::switch(ui, &mut audible, if waiting { "Poslech po návratu zařízení" } else { "Poslech" }).changed() {
             self.voice_settings.set_silent(!audible);
         }
         ui.separator();
         let call = direct || self.call.is_some();
-        let muted = (!audible).then_some("Poslech je vypnutý");
+        let muted = if waiting {
+            Some("Čeká se na zvukové zařízení")
+        } else {
+            (!audible).then_some("Poslech je vypnutý")
+        };
         let mut voices = session.mixer.voices.percent();
         if level(ui, "Hovor", &mut voices, muted.or((!call).then_some("Mimo hovor"))) {
             session.mixer.voices.set(voices);
@@ -317,6 +387,133 @@ impl BitWave {
         }
     }
 
+    pub(super) fn recording(&self) -> Option<&crate::av1::recording::Recording> {
+        let owner = self.room.sharing?;
+        if self.media_locked() || (Some(owner) == self.me && self.sharing.is_none()) {
+            return None;
+        }
+        let recorder = &self.room.recording.as_ref()?.0;
+        recorder.allowed().then_some(recorder)
+    }
+
+    pub(super) fn recording_row(&self, ui: &mut Ui, area: Rect) {
+        let mut status = area;
+        let width = if status.width() < 336. { 78. } else { 134. };
+        if self.recording_button(ui, status.with_min_x(status.right() - width)) {
+            status.max.x -= width + 8.;
+        }
+        self.recording_status(ui, status, false);
+    }
+
+    // Returns the space left for the transport summary. A writer or a
+    // pending request gets its own visible status, even on the floating bar.
+    pub(super) fn presenter_recording(&mut self, ui: &mut Ui, area: Rect) -> Rect {
+        let c = swatch();
+        let info = &self.room.recording_info;
+        if !self.room.recording_pending.is_empty() {
+            self.recording_status(ui, area, false);
+            return Rect::NOTHING;
+        }
+        let allowed = info.allowed;
+        let compact = area.width() < 450.;
+        let label = match (allowed, compact) {
+            (false, _) => "Nahrávání zakázáno",
+            (true, false) => "Nahrávání povoleno všem",
+            (true, true) => "Záznam povolen",
+        };
+        let width = if allowed && compact {
+            158.
+        } else if allowed {
+            235.
+        } else {
+            201.
+        };
+        let policy = area.with_min_x(area.right() - width);
+        let hint = if allowed {
+            "Zakázat nahrávání všem"
+        } else {
+            "Povolit nahrávání všem"
+        };
+        let mut controls = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("policy", self.tab_id, info.stream, info.revision))
+                .max_rect(policy),
+        );
+        let hit = labeled_button_response(
+            &mut controls,
+            policy,
+            label,
+            Some(if allowed { Icon::ArrowDown } else { Icon::Lock }),
+            c.field,
+            if allowed { AMBER } else { c.text },
+            &format!("{label} · {hint}"),
+        );
+        let mut status = area.with_max_x(policy.left() - 8.);
+        let change = hit.on_hover_text(hint).clicked();
+        if allowed {
+            let width = if compact { 78. } else { 135. };
+            if self.recording_button(ui, status.with_min_x(status.right() - width)) {
+                status.max.x -= width + 8.;
+            }
+            if recording::active(&self.room, self.me)
+                || self.recording().is_some_and(|rec| rec.occupied())
+            {
+                self.recording_status(ui, status, false);
+                status = Rect::NOTHING;
+            }
+        }
+        if change {
+            self.request_share_action(ShareAction::Recording {
+                stream: info.stream,
+                revision: info.revision,
+                allow: !allowed,
+            });
+        }
+        status
+    }
+
+    pub(super) fn recording_button(&self, ui: &mut Ui, area: Rect) -> bool {
+        self.recording().is_some_and(|rec| self.recording_action(ui, area, rec, &self.find.title))
+    }
+
+    // Only reserve space on the bar if we actually drew a control.
+    pub(super) fn recording_action(&self, ui: &mut Ui, area: Rect, rec: &crate::av1::recording::Recording, title: &str) -> bool {
+        let active = rec.active();
+        let requesting = rec.requesting();
+        if !active && !requesting && rec.occupied() {
+            return false;
+        }
+        let c = swatch();
+        let (pending, status) = rec.status();
+        let compact = area.width() < 130.;
+        let (label, hint) = if requesting {
+            (if compact { "Zrušit" } else { "Zrušit žádost" }, "Zrušit žádost o nahrávání")
+        } else if active {
+            (if compact { "Stop" } else { "Zastavit záznam" }, "Zastavit nahrávání")
+        } else if pending {
+            ("Ukládám…", "Dokončuji soubor…")
+        } else {
+            (if compact { "REC" } else { "Nahrávat" }, "Spustit nahrávání do MKV · Videa/BitWave")
+        };
+        let hit = button_response(
+            ui, area, label, None, if active { c.danger } else { c.field },
+            if active { c.ink } else { c.text },
+        );
+        if !active && !pending && !requesting {
+            ui.painter().circle_filled(area.left_center() + vec2(12., 0.), 4., c.danger);
+        }
+        hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled() && !pending, hint));
+        let detail = if status.is_empty() { hint.to_owned() } else { format!("{hint}\n{status}") };
+        if hit.on_hover_text(detail).clicked() && !pending {
+            if active || requesting {
+                rec.stop();
+            } else {
+                self.start_recording(rec, false, title);
+            }
+        }
+        true
+    }
+
     pub(super) fn show_call_bar(&mut self, ctx: &Context) {
         if !self.hub.floating {
             return;
@@ -336,6 +533,12 @@ impl BitWave {
         let mut close = false;
         let mut back = false;
         let parked = self.remote_media();
+        let mut height = 56.;
+        self.with_owner(|a| {
+            if a.sharing.is_some() || a.recording().is_some() {
+                height += 42.;
+            }
+        });
         ctx.show_viewport_immediate(
             ViewportId::from_hash_of("bitwave-call-controls"),
             ViewportBuilder::default()
@@ -345,7 +548,7 @@ impl BitWave {
                 .with_decorations(false)
                 .with_resizable(false)
                 .with_taskbar(false)
-                .with_inner_size([398., 56.]),
+                .with_inner_size([398., height]),
             |child, _| {
                 close =
                     child.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape));
@@ -369,10 +572,10 @@ impl BitWave {
     }
 
     fn call_bar(&mut self, ui: &mut Ui, parked: bool, close: &mut bool) -> bool {
-        // Keep the bar free of names, avatars and window titles on shared desktops.
+        // The second row is scoped to the same room as the floating controls.
         let c = swatch();
         let area = ui.max_rect();
-        let origin = area.left_center();
+        let origin = area.left_top() + vec2(0., 28.);
         let slot = |x: f32, w: f32| rect(origin.x + x, origin.y - 19., w, 38.);
         let drag = ui
             .interact(slot(0., 34.), ui.id().with("drag"), Sense::click_and_drag())
@@ -394,40 +597,33 @@ impl BitWave {
         } else {
             Icon::Mute
         };
-        if panels::voice_control(
+        if self.microphone_button(
             ui,
             slot(36., 40.),
-            Some(glyph),
+            glyph,
             &self.mic_hint(),
-            mic,
             calling && !blocked,
         ) {
             self.toggle_mic();
         }
-        let silent = self.voice_settings.silent();
-        if panels::voice_control(
+        if panels::listening_button(
             ui,
             slot(82., 40.),
-            Some(if silent { Icon::Silent } else { Icon::Speaker }),
-            if silent {
-                "Zapnout poslech"
-            } else {
-                "Vypnout poslech"
-            },
-            !silent,
-            true,
+            self.listening(),
+            ui.is_enabled(),
         ) {
             self.toggle_sound();
         }
         let mut back = false;
         if self.sharing.is_some() {
-            if button_response(
+            if labeled_button_response(
                 ui,
                 slot(128., 98.),
-                "Pozastavit",
+                "Pozastavit…",
                 None,
                 c.selected,
                 c.accent,
+                "Pozastavit sdílení",
             )
             .on_hover_text(PAUSE_HINT)
             .clicked()
@@ -485,6 +681,18 @@ impl BitWave {
                 c.sub,
             );
         }
+        if area.height() >= 96. && (self.sharing.is_some() || self.recording().is_some()) {
+            let row = rect(area.left() + 10., area.top() + 56., area.width() - 20., 34.);
+            if self.sharing.is_some() {
+                let left = self.presenter_recording(ui, row);
+                if left.is_positive() {
+                    fit_text(ui.painter(), left, "Sdílíš obrazovku", 13., AMBER);
+                }
+                back |= self.share_dialog.is_some();
+            } else {
+                self.recording_row(ui, row);
+            }
+        }
         if panels::voice_control(ui, slot(276., 40.), None, "Ukončit hovor", false, calling) {
             if direct {
                 self.finish_direct(true);
@@ -539,7 +747,7 @@ mod tests {
                         modifiers: Modifiers::NONE,
                     });
                 }
-                let _ = ctx.run(
+                let output = ctx.run(
                     RawInput {
                         screen_rect: Some(rect(0., 0., 398., 56.)),
                         events,
@@ -552,6 +760,18 @@ mod tests {
                         });
                     },
                 );
+                if pressed.is_none() {
+                    let color = if a.voice_settings.silent() {
+                        swatch().danger
+                    } else {
+                        swatch().accent
+                    };
+                    assert!(output.shapes.iter().any(|entry| matches!(&entry.shape,
+                        Shape::Rect(bar) if bar.fill == color && bar.rect.contains(pos2(102., 43.))
+                            && bar.rect.height() <= 4.
+                    )));
+                    assert!(!a.active_mic());
+                }
             }
         };
         click(102., &mut a);

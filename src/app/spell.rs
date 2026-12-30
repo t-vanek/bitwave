@@ -285,10 +285,18 @@ fn analyze(
 // One bounded worker shared by the visible editors. Abandoned jobs retain
 // neither the editor nor its results and stop at the next word boundary.
 type Job = Box<dyn FnOnce() + Send>;
+#[cfg(test)]
+pub(super) fn defer_next_job(ctx: &Context) {
+    ctx.data_mut(|data| data.insert_temp(Id::new("defer-spelling-job"), true));
+}
 fn submit<T: Send + Sync + 'static>(
     ctx: &Context,
     work: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
 ) -> Option<Arc<OnceLock<T>>> {
+    #[cfg(test)]
+    if ctx.data_mut(|data| data.remove_temp::<bool>(Id::new("defer-spelling-job"))) == Some(true) {
+        return None;
+    }
     static QUEUE: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
     let sender = QUEUE.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<Job>(8);

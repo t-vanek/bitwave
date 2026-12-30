@@ -5,7 +5,7 @@ use tokio::{net::UdpSocket, time::Instant};
 
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 82, 32);
 const PORT: u16 = 42539;
-const MAGIC: &[u8] = b"BitWave/lan/public/2\0";
+const MAGIC: &[u8] = b"BitWave/lan/public/3\0";
 #[cfg(test)]
 use super::public_rooms::Listing;
 pub type Tag = [u8; 16];
@@ -13,7 +13,9 @@ pub type Tag = [u8; 16];
 pub(super) fn tag(ticket: &Ticket) -> Tag {
     continuity::tag(
         &ticket.0,
-        if ticket.envelope().is_some() {
+        if ticket.anchor().is_some(){
+            b"BitWave/lan/members/1"
+        } else if ticket.envelope().is_some() {
             b"BitWave/lan/locked/1"
         } else if ticket.listing().is_some() {
             b"BitWave/lan/public/1"
@@ -42,6 +44,7 @@ struct Broadcast {
 pub struct Nearby {
     pub tag: Tag,
     pub count: usize,
+    pub capacity: usize,
     ad: Announcement,
     addr: Option<EndpointAddr>,
     source: &'static str,
@@ -60,7 +63,7 @@ impl Nearby {
         self.ad.listing.room.live_only
     }
     pub fn full(&self) -> bool {
-        self.count >= CAPACITY && (self.latency.is_some() || self.source == "LAN")
+        self.count >= self.capacity && (self.latency.is_some() || self.source == "LAN")
     }
     fn new(ad: Announcement, addr: Option<EndpointAddr>, source: &'static str) -> Result<Self> {
         let now = dht::millis()?;
@@ -71,6 +74,7 @@ impl Nearby {
         Ok(Self {
             tag,
             count: ad.listing.count as usize,
+            capacity: ad.listing.capacity.0,
             ad,
             addr,
             source,
@@ -122,7 +126,7 @@ impl Advert {
     }
     pub(super) fn start(
         room: PublicRoom,
-        mut roster: watch::Receiver<Vec<EndpointAddr>>,
+        mut roster: watch::Receiver<continuity::Roster>,
         ep: Endpoint,
         directory: dht::Directory,
         events: stdq::SyncSender<Output>,
@@ -140,9 +144,8 @@ impl Advert {
             };
             let internet = async {
                 loop {
-                    let state = |peers: &Vec<EndpointAddr>| {
-                        (peers.len(), peers.iter().all(|p| ep.id() <= p.id))
-                    };
+                    let state =
+                        |r: &continuity::Roster| (r.addresses.len(), r.rank() == 0, r.capacity);
                     let current = state(&roster.borrow_and_update());
                     let started = Instant::now();
                     if current.1 {
@@ -182,7 +185,7 @@ impl Advert {
                         _=tokio::time::sleep_until(started+Duration::from_secs(3))=>{}
                     }
                 }
-                if roster.borrow().len() == 1
+                if roster.borrow().addresses.len() == 1
                     && let Ok(ad) = source.sign(true)
                 {
                     let _ = directory.publish_public(ad).await;
@@ -281,16 +284,17 @@ async fn public_lookup(
 #[derive(Clone)]
 struct Check {
     last: Instant,
-    live: Option<(Instant, usize, u64, EndpointAddr)>,
+    live: Option<(Instant, usize, u64, EndpointAddr, usize)>,
     failures: u8,
 }
 impl Check {
     fn apply(&self, r: &mut Nearby) {
-        if let Some((at, count, ms, addr)) = &self.live
+        if let Some((at, count, ms, addr, capacity)) = &self.live
             && at.elapsed() < Duration::from_secs(15)
         {
             if r.source != "LAN" {
                 r.count = *count;
+                r.capacity = *capacity;
                 r.addr = Some(addr.clone());
             }
             r.latency = Some(*ms);
@@ -319,10 +323,11 @@ async fn listen_for_change(
     }
     observer.send_modify(|s| {
         if let Some(check) = s.checks.get_mut(&tag)
-            && let Some((at, count, _, addr)) = &mut check.live
+            && let Some((at, count, _, addr, capacity)) = &mut check.live
             && addr.id == ad.issuer
         {
             *count = ad.listing.count as usize;
+            *capacity = ad.listing.capacity.0;
             *at = Instant::now();
             if *count == 0 {
                 check.live = None;
@@ -366,7 +371,7 @@ async fn live_checks(
                         if pushes.len()<16{
                             pushes.spawn(listen_for_change(conn,tag,current.updated,tx.clone(),pool.clone()));
                         }
-                        check.live=Some((Instant::now(),current.listing.count as usize,latency.as_millis().max(1) as u64,contact));
+                        check.live=Some((Instant::now(),current.listing.count as usize,latency.as_millis().max(1) as u64,contact,current.listing.capacity.0));
                         check.failures=0;
                         if s.internet.contains_key(&tag){merge_public(s,current,"QUIC");}
                         for ad in changes{merge_public(s,ad,"Gossip");}
@@ -445,7 +450,7 @@ pub struct Snapshot {
     pub rooms: BTreeMap<Tag, Nearby>,
     internet: BTreeMap<Tag, Nearby>,
     checks: BTreeMap<Tag, Check>,
-    pub known: BTreeMap<Tag, Option<usize>>,
+    pub known: BTreeMap<Tag, Option<(usize, usize)>>,
     pub nat: std::collections::BTreeSet<Tag>,
     pub volunteers: std::collections::BTreeSet<Tag>,
     pub error: Option<String>,
@@ -644,7 +649,7 @@ async fn probe_saved(
                 .await
                 .ok()
                 .and_then(Result::ok)
-                .map(|a| a.len());
+                .map(|r| (r.addresses.len(), r.capacity.0));
                 let (nat, offer) = tokio::join!(
                     async {
                         count.is_none()
@@ -701,6 +706,7 @@ mod tests {
             Listing {
                 room: room.clone(),
                 count: 3,
+                capacity: RoomCapacity(17),
             },
             dht::millis()?,
         )?;
@@ -711,6 +717,7 @@ mod tests {
         assert!(!bytes.windows(ticket.0.len()).any(|w| w == ticket.0));
         let src = "127.0.0.1:123".parse()?;
         let lan = decode(&bytes, src).unwrap();
+        assert_eq!(lan.capacity, 17);
         let mut snapshot = Snapshot::default();
         snapshot.rooms.insert(lan.tag, lan.clone());
         merge_public(&mut snapshot, packet.ad.clone(), "DHT");
@@ -730,13 +737,14 @@ mod tests {
         assert_eq!(hint.unwrap().ip_addrs().next().unwrap().port(), 12345);
         bytes.push(0);
         assert!(decode(&bytes, src).is_none());
-        for count in [0, CAPACITY as u8, CAPACITY as u8 + 1] {
+        for count in [0, 17, CAPACITY as u8, CAPACITY as u8 + 1] {
             let found = Nearby::new(
                 Announcement::new(
                     &key,
                     Listing {
                         room: room.clone(),
                         count,
+                        capacity: RoomCapacity(17),
                     },
                     dht::millis()?,
                 )?,

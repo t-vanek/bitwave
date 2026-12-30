@@ -10,7 +10,7 @@ const AUDIO: u8 = 0xa1;
 const PREFIX: usize = 9;
 const SUITE: &aead::Algorithm = &aead::CHACHA20_POLY1305;
 
-struct Cipher(aead::LessSafeKey);
+struct Cipher(aead::LessSafeKey, Option<witnesses::Guard>);
 
 impl Cipher {
     fn nonce(seq: u64) -> aead::Nonce {
@@ -19,12 +19,18 @@ impl Cipher {
         aead::Nonce::assume_unique_for_key(bytes)
     }
     fn seal(&self, seq: u64, mut bytes: Vec<u8>) -> Result<Vec<u8>> {
+        if let Some(q) = &self.1 {
+            q.check()?;
+        }
         self.0
             .seal_in_place_append_tag(Self::nonce(seq), aead::Aad::empty(), &mut bytes)
             .map_err(|_| anyhow::anyhow!("Šifrování obsahu selhalo."))?;
         Ok(bytes)
     }
     fn open(&self, seq: u64, mut bytes: Vec<u8>) -> Result<Vec<u8>> {
+        if let Some(q) = &self.1 {
+            q.check()?;
+        }
         let n = self
             .0
             .open_in_place(Self::nonce(seq), aead::Aad::empty(), &mut bytes)
@@ -171,14 +177,26 @@ pub(super) struct Receive {
     pub history: Arc<History>,
 }
 
+#[cfg(test)]
 fn derive(exporter: &[u8; 32], secret: &Key, outgoing: bool) -> Result<(Send, Receive)> {
+    derive_guarded(exporter, secret, outgoing, None)
+}
+fn derive_guarded(
+    exporter: &[u8; 32],
+    secret: &Key,
+    outgoing: bool,
+    guard: Option<&witnesses::Guard>,
+) -> Result<(Send, Receive)> {
     let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, exporter).extract(secret);
     let key = |out: bool, purpose: &[u8]| -> Result<Cipher> {
         let info: &[&[u8]] = &[b"BitWave/content/1", &[u8::from(out)], purpose];
         let okm = prk
             .expand(info, SUITE)
             .map_err(|_| anyhow::anyhow!("Nelze odvodit klíč."))?;
-        Ok(Cipher(aead::LessSafeKey::new(aead::UnboundKey::from(okm))))
+        Ok(Cipher(
+            aead::LessSafeKey::new(aead::UnboundKey::from(okm)),
+            guard.cloned(),
+        ))
     };
     let stream = |out, purpose: &[u8]| -> Result<Ordered> {
         Ok(Ordered {
@@ -212,11 +230,25 @@ fn derive(exporter: &[u8; 32], secret: &Key, outgoing: bool) -> Result<(Send, Re
     ))
 }
 
+#[cfg(test)]
 pub(super) fn session(
     conn: &Connection,
     ticket: &Ticket,
     outgoing: bool,
 ) -> Result<(Send, Receive)> {
+    session_with_key(conn, ticket, outgoing, &ticket.0, None)
+}
+pub(super) fn session_with_key(
+    conn: &Connection,
+    ticket: &Ticket,
+    outgoing: bool,
+    key: &Key,
+    guard: Option<&witnesses::Guard>,
+) -> Result<(Send, Receive)> {
+    ensure!(
+        guard.is_some() == ticket.witnesses().is_some(),
+        "Chybí nezávislé ověření."
+    );
     ensure!(security::verified(conn), "Chybí hybridní výměna klíčů.");
     let mut exporter = Zeroizing::new([0u8; 32]);
     conn.export_keying_material(
@@ -225,7 +257,7 @@ pub(super) fn session(
         &archive::scope(ticket),
     )
     .map_err(|_| anyhow::anyhow!("Nelze získat materiál pro šifrování obsahu."))?;
-    derive(&exporter, &ticket.0, outgoing)
+    derive_guarded(&exporter, key, outgoing, guard)
 }
 
 #[cfg(test)]
@@ -391,4 +423,31 @@ mod tests {
         server.close().await;
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) fn pending_records(guard: &witnesses::Guard) -> Result<impl FnOnce() + use<>> {
+    let (tx, _) = derive_guarded(&[1; 32], &[2; 24], true, Some(guard))?;
+    let (_, rx) = derive_guarded(&[1; 32], &[2; 24], false, Some(guard))?;
+    fn streams<'a>(tx: &'a Send, rx: &'a Receive) -> [(&'a Cipher, &'a Cipher); 5] {
+        [
+            (&tx.control.key, &rx.control.key),
+            (&tx.screen.key, &rx.screen.key),
+            (&tx.audio.0.key, &rx.audio.key),
+            (&tx.history.request, &rx.history.request),
+            (&rx.history.reply, &tx.history.reply),
+        ]
+    }
+    let mut queued = vec![];
+    for (send, receive) in streams(&tx, &rx) {
+        let data = send.seal(0, vec![1])?;
+        assert_eq!(receive.open(0, data.clone())?, vec![1]);
+        queued.push(data);
+    }
+    Ok(move || {
+        for ((send, receive), data) in streams(&tx, &rx).into_iter().zip(queued) {
+            assert!(send.seal(1, vec![2]).is_err());
+            assert!(receive.open(0, data).is_err());
+        }
+    })
 }
