@@ -77,6 +77,9 @@ pub fn inspect(bundle: &setup::Bundle) -> Result<Report> {
     unsafe {
         if let Ok(lib) =
             libloading::os::windows::Library::load_with_flags(dir.join(MEDIA), 0x100 | 0x800)
+            && lib
+                .get::<Hdr>(b"bw_ffmpeg_av1")
+                .is_ok_and(|version| version() != 0)
             && let Ok(rates) = lib.get::<Rates>(b"oz_rates18")
             && let Ok(hdr) = lib.get::<Hdr>(b"oz_hdr_active")
         {
@@ -191,7 +194,7 @@ impl Scan {
                     .is_some_and(|s| s.same_files(&state.current)),
                 "Verze má jiný obsah. Použij původní instalátor. / Different build. Use the original installer."
             );
-            let version = root.join("versions").join(VERSION);
+            let version = state.active_dir(root);
             for dir in [
                 root.join("versions"),
                 version.clone(),
@@ -222,7 +225,7 @@ impl Scan {
                 report.can_upgrade,
                 "Tato verze již byla na účtu nainstalována. / Version already installed for this account."
             );
-            state.current.checked_app(root).context("Nejprve oprav stávající verzi jejím instalátorem. / Repair the current version first.")?;
+            state.checked_app(root).context("Nejprve oprav stávající verzi jejím instalátorem. / Repair the current version first.")?;
         }
         scan.state = Some(state);
         Ok(scan)
@@ -230,7 +233,7 @@ impl Scan {
 }
 
 pub fn client(root: &Path, state: &State, request: bool) -> i32 {
-    let path = root.join("versions").join(&state.current.version).join(APP);
+    let path = state.active_dir(root).join(APP);
     let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     unsafe { bue_client(wide.as_ptr(), request.into()) }
 }

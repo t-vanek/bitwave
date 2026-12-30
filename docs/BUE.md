@@ -39,6 +39,18 @@ if ($LASTEXITCODE) { throw 'Chybí návaznost' }
 
 Podepsaný dokument lze přetáhnout do klienta nebo načíst pomocí `BitWave.exe --import-keys cesta\2.bwkeys`. Předej ho i nezávisle na P2P, zejména při mimořádném odvolání. Pro obnovení vydávání vytvoř třetí generaci s novým vydavatelem. Vyřazené klíče ani jejich jednotlivé součásti nelze vrátit. Vydání připrav podle README s aktuálním dokumentem a odpovídajícím soukromým klíčem. Číslo verze pro nový obsah vždy zvyš.
 
+## Rozložení instalace a přímé aktualizace
+
+Instalátor i přenosný ZIP obsahují kořenový spouštěč `BitWave.exe`, stav `current.json`, fyzickou složku `current` s klientem a složku `versions` pro zálohu. Balíček `.bwupdate` obsahuje přímo soubory klienta. Každé vydání musí být úplné. Historie změn klíčů musí navazovat i při vynechání několika vydání klienta.
+
+Chybějící pole `layout` označuje starou instalaci. Při prvním přechodu má stav hodnotu `bridge`, aby spouštěč při chybě mohl spustit starého klienta v `versions/<verze>`. Při další aktualizaci má stav hodnotu `current` a i návrat k záloze obnoví stejnou fyzickou cestu. Oprava shodného vydání instalátorem přesune kompatibilního klienta ze staré struktury do `current`.
+
+Pod zámkem `engine.lock` spouštěč před přesuny atomicky uloží záměr do `transition`. Při přerušení vrátí nedokončenou aktivaci, případně dokončí obnovu nebo přesun opravené verze. Poté platí dosavadní zkušební start, ověření záložního vydání a ochrana nejvyšší instalované verze. Při úklidu se odebírají jen známé soubory.
+
+Při rozšíření formátu nastavení zachovej výchozí hodnoty pro chybějící pole i čitelnost posledním klientem. Přidej test načtení dat přes více vydání. Nekompatibilní generaci profilu starý spouštěč odmítne a vyžaduje nový instalátor s odpovídajícím převodem.
+
+Při ověřování vydání předej `tools/Verify-Release.ps1` také `-EngineTestBinary` a přes `-Previous` adresář staršího kompatibilního vydání, ideálně s odstupem několika verzí.
+
 ## Co ověřuje klient
 
 Podpisy vydání pokrývají oddělený kontext, značku BUE2, délku a přesné bajty hlavičky včetně SHA-384 archivu, platformy, verze, generace profilu a historie klíčů. Změny oprávnění mají vlastní podpisový kontext. Dokument podporuje nejvýše 64 změn, hlavička má limit 2 MiB. Před dosažením první z těchto hranic je potřeba nová verze formátu.

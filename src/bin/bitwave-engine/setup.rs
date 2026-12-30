@@ -144,11 +144,18 @@ pub fn existing(root: &Path, portable: bool) -> Result<Option<State>> {
     let s =
         State::read(root).context("Nelze načíst stav instalace. / Invalid installation state.")?;
     ensure!(
-        !s.trial
+        s.transition.is_none()
+            && !s.trial
             && stable(&s.highest)? <= stable(CURRENT)?
             && (s.highest == s.current.version || stable(&s.highest)? < stable(CURRENT)?),
         "Dokonči předchozí spuštění nebo použij novější instalátor. / Complete the previous launch or use a newer installer."
     );
+    if s.layout == Layout::Legacy {
+        ensure!(
+            !root.join("current").try_exists()?,
+            "Složka current je obsazená. / The current directory is occupied."
+        );
+    }
     Ok(Some(s))
 }
 pub fn check_path(root: &Path, portable: bool, bytes: u64) -> Result<Option<State>> {
@@ -178,7 +185,7 @@ pub(super) fn restore_files(root: &Path, state: &State, bytes: &[u8]) -> Result<
     batch.prepare_repair(root, state, bytes)?;
     let result = batch
         .apply()
-        .and_then(|_| state.current.checked_app(root).map(|_| ()));
+        .and_then(|_| state.checked_app(root).map(|_| ()));
     batch.finish(result)
 }
 fn repaired(root: &Path, state: &State) {
@@ -196,7 +203,7 @@ pub fn repair_cached(root: &Path, state: &State) -> Result<()> {
         let changed = t.admit(&verified, false)?;
         batch.prepare_repair(root, state, verified.release.package)?;
         batch.apply()?;
-        state.current.checked_app(root)?;
+        state.checked_app(root)?;
         Ok(((), changed))
     });
     batch.finish(result)?;
@@ -260,10 +267,10 @@ pub fn deploy_checked(
                 batch.add(dest, engine::CACHE, bytes)?;
                 batch.add(dest, APP, launcher)?;
                 batch.apply()?;
-                state.current.checked_app(dest)?;
+                state.checked_app(dest)?;
             } else {
                 t.admit(&v, true)?;
-                state.current.checked_app(dest)?;
+                state.checked_app(dest)?;
                 batch.add(dest, APP, launcher)?;
                 batch.add(dest, engine::QUEUE, bytes)?;
                 batch.apply()?;
@@ -286,9 +293,10 @@ pub fn deploy_checked(
     } else {
         result?;
     }
-    if let Some(state) = &installed {
+    if let Some(mut state) = installed {
         if state.current.version == CURRENT {
-            repaired(dest, state);
+            state.promote(dest)?;
+            repaired(dest, &state);
         } else {
             engine::event(dest, CURRENT, "Připraveno při příštím spuštění");
         }
@@ -347,7 +355,8 @@ pub(super) fn install_tree(
         .prefix("BitWave-setup-")
         .tempdir_in(parent)?;
     let slot = unpack(tmp.path(), CURRENT, payload)?;
-    slot.checked_app(tmp.path())?;
+    let app = slot.checked_app(tmp.path())?;
+    publish(app.parent().unwrap(), &tmp.path().join("current"), false)?;
     write_new(&tmp.path().join(APP), launcher)?;
     if !portable {
         write_new(&tmp.path().join(MARKER), b"BitWave/1")?;
@@ -357,6 +366,8 @@ pub(super) fn install_tree(
     }
     State {
         current: slot,
+        layout: Layout::Current,
+        transition: None,
         highest: CURRENT.into(),
         previous: None,
         trial: false,

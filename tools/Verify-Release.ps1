@@ -11,6 +11,11 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath $Release).Path
 $tests = (Resolve-Path -LiteralPath $TestBinary).Path
 $build = (Resolve-Path -LiteralPath $Target).Path
+& "$PSScriptRoot/../media/Verify-Kit.ps1" -Media "$build/release/media/BitWave.Media.dll"
+if ((Get-FileHash -LiteralPath "$root/BitWave-FFmpeg.zip").Hash -cne
+    (Get-FileHash -LiteralPath "$build/release/media/BitWave-FFmpeg.zip").Hash) {
+    throw 'FFmpeg relinking kit differs from build'
+}
 $version = (Select-String '^version = "([^"]+)"' "$PSScriptRoot/../Cargo.toml").Matches[0].Groups[1].Value
 $work = (New-Item -ItemType Directory -Path "$build/verify-$version-$([guid]::NewGuid())").FullName
 Write-Host "Kontrolní soubory a protokoly v $work"
@@ -68,14 +73,18 @@ $portable=[IO.Compression.ZipFile]::OpenRead("$root/BitWave-Windows-x64.zip")
 try {
     $files=@('BitWave.exe','README.md','media/BitWave.Media.dll','media/CPAL-LICENSE.txt',
         'media/NOTICE.md','media/SpeexDSP-LICENSE.txt','media/nnnoiseless-COPYING.txt')
-    $expected=@('BitWave.exe','current.json','BitWave.bwkeys') + @($files | ForEach-Object { "versions/$version/$_" })
+    $expected=@('BitWave.exe','current.json','BitWave.bwkeys','versions/') + @($files | ForEach-Object { "current/$_" })
     if (Compare-Object -CaseSensitive $expected @($portable.Entries.FullName)) {throw 'Unexpected portable files'}
+    if ((Get-BitWaveEntryHash $portable.GetEntry("current/media/NOTICE.md")) -cne
+        (Get-FileHash -LiteralPath "$build/release/media/NOTICE.md").Hash) {
+        throw 'Portable FFmpeg notice mismatch'
+    }
     if ((Get-BitWaveEntryHash $portable.GetEntry('BitWave.bwkeys')) -cne (Get-FileHash "$root/BitWave.bwkeys").Hash) {
         throw 'Key document mismatch'
     }
     $manifest=[IO.StreamReader]::new($portable.GetEntry('current.json').Open())
     try { $state=$manifest.ReadToEnd() | ConvertFrom-Json } finally { $manifest.Dispose() }
-    if ($state.current.version -cne $version -or $state.highest -cne $version -or $state.trial -or $state.previous -or
+    if ($state.layout -cne 'current' -or $state.current.version -cne $version -or $state.highest -cne $version -or $state.trial -or $state.previous -or
         $state.current.app -ne (Get-FileHash "$build/release/bitwave.exe").Hash -or
         $state.current.media -ne (Get-FileHash "$build/release/media/BitWave.Media.dll").Hash) {throw 'Invalid initial installation state'}
     $launcher=$portable.GetEntry("BitWave.exe")
@@ -101,7 +110,7 @@ try {
             if(Compare-Object -CaseSensitive $files @($zip.Entries.FullName)){throw 'Unexpected update files'}
             foreach ($entry in $zip.Entries) {
                 $name=$entry.FullName
-                $match=$portable.GetEntry("versions/$version/$name")
+                $match=$portable.GetEntry("current/$name")
                 if(!$match -or (Get-BitWaveEntryHash $match) -ne (Get-BitWaveEntryHash $entry)){throw "Mismatched file $name"}
             }
             foreach ($path in 'BitWave.exe','media/BitWave.Media.dll'){

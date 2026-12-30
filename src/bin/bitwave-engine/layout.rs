@@ -35,6 +35,28 @@ pub struct State {
     pub highest: String,
     pub previous: Option<Slot>,
     pub trial: bool,
+    #[serde(default)]
+    pub layout: Layout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transition: Option<Transition>,
+}
+
+// Old clients derive the engine root from versions/<version>. Keep that
+// location only for the fallback across the first launcher upgrade.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    #[default]
+    Legacy,
+    Bridge,
+    Current,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Transition {
+    Stage(Slot),
+    Rollback,
+    Promote,
 }
 fn wide(p: &Path) -> Vec<u16> {
     p.as_os_str().encode_wide().chain([0]).collect()
@@ -122,8 +144,10 @@ impl Slot {
         Ok(versions.join(&self.version))
     }
     pub fn checked_app(&self, root: &Path) -> Result<PathBuf> {
-        let dir = self.path(root)?;
-        plain(&dir, true)?;
+        self.check_in(&self.path(root)?)
+    }
+    fn check_in(&self, dir: &Path) -> Result<PathBuf> {
+        plain(dir, true)?;
         plain(&dir.join("media"), true)?;
         for (name, expected) in [(APP, &self.app), (MEDIA, &self.media)] {
             let bytes = read_file(&dir.join(name), MAX_EXPANDED)?;
@@ -153,6 +177,19 @@ impl Slot {
     }
 }
 impl State {
+    pub fn active_dir(&self, root: &Path) -> PathBuf {
+        match self.layout {
+            Layout::Legacy => root.join("versions").join(&self.current.version),
+            Layout::Bridge | Layout::Current => root.join("current"),
+        }
+    }
+    pub fn checked_app(&self, root: &Path) -> Result<PathBuf> {
+        ensure!(self.transition.is_none(), "Probíhá přepnutí verze.");
+        if self.layout == Layout::Legacy {
+            return self.current.checked_app(root);
+        }
+        self.current.check_in(&self.active_dir(root))
+    }
     pub fn read(root: &Path) -> Result<Self> {
         let s: Self = serde_json::from_slice(&read_file(&root.join(STATE), 8192)?)?;
         ensure!(stable(&s.highest)? >= stable(&s.current.version)?);
@@ -163,6 +200,15 @@ impl State {
             ensure!(stable(&old.version)? < stable(&s.current.version)?);
         }
         ensure!(!s.trial || s.previous.is_some());
+        ensure!(s.layout != Layout::Bridge || s.previous.is_some());
+        match &s.transition {
+            Some(Transition::Stage(next)) => {
+                ensure!(!s.trial && stable(&next.version)? > stable(&s.highest)?)
+            }
+            Some(Transition::Rollback) => ensure!(s.previous.is_some()),
+            Some(Transition::Promote) => ensure!(s.layout == Layout::Legacy && !s.trial),
+            None => (),
+        }
         Ok(s)
     }
     pub fn save(&self, root: &Path) -> Result<()> {
@@ -172,22 +218,103 @@ impl State {
         let path = tmp.into_temp_path();
         publish(&path, &root.join(STATE), true)
     }
+    fn commit(&mut self, root: &Path, next: Self) -> Result<()> {
+        next.save(root)?;
+        *self = next;
+        Ok(())
+    }
+    fn begin(&mut self, root: &Path, transition: Transition) -> Result<()> {
+        ensure!(self.transition.is_none());
+        self.commit(
+            root,
+            Self {
+                transition: Some(transition),
+                ..self.clone()
+            },
+        )
+    }
+    // The intent is durable before either directory rename. On restart undo
+    // incomplete staging, but finish a requested rollback or same-build move.
+    pub fn recover(&mut self, root: &Path) -> Result<()> {
+        let mut next = self.clone();
+        let Some(intent) = next.transition.take() else {
+            return Ok(());
+        };
+        let active = root.join("current");
+        let retired = match intent {
+            Transition::Stage(candidate) => {
+                restore(
+                    root,
+                    &self.current,
+                    self.layout == Layout::Legacy,
+                    &candidate,
+                )?;
+                Some(candidate)
+            }
+            Transition::Rollback => {
+                let old = next.previous.take().context("Chybí záložní verze.")?;
+                let legacy = self.layout != Layout::Current;
+                if self.layout == Layout::Legacy {
+                    old.checked_app(root)?;
+                } else {
+                    restore(root, &old, legacy, &self.current)?;
+                }
+                next.layout = if legacy {
+                    Layout::Legacy
+                } else {
+                    Layout::Current
+                };
+                next.current = old;
+                next.trial = false;
+                Some(self.current.clone())
+            }
+            Transition::Promote => {
+                let archived = self.current.path(root)?;
+                if archived.try_exists()? {
+                    self.current.checked_app(root)?;
+                    publish(&archived, &active, false)?;
+                }
+                self.current.check_in(&active)?;
+                next.layout = if self.previous.is_some() {
+                    Layout::Bridge
+                } else {
+                    Layout::Current
+                };
+                None
+            }
+        };
+        self.commit(root, next)?;
+        if let Some(slot) = retired {
+            let _ = slot.retire(root);
+        }
+        Ok(())
+    }
+    pub fn promote(&mut self, root: &Path) -> Result<()> {
+        if self.layout == Layout::Legacy {
+            ensure!(
+                !root.join("current").try_exists()?,
+                "Složka current je obsazená."
+            );
+            self.checked_app(root)?;
+            self.begin(root, Transition::Promote)?;
+            self.recover(root)?;
+        }
+        Ok(())
+    }
     pub fn rollback(&mut self, root: &Path) -> Result<()> {
-        let old = self.previous.clone().context("Chybí záložní verze.")?;
+        let old = self.previous.as_ref().context("Chybí záložní verze.")?;
         old.checked_app(root)
             .context("Nelze ověřit ani předchozí verzi.")?;
-        let failed = self.current.clone();
-        let recovered = Self {
-            current: old,
-            highest: self.highest.clone(),
-            previous: None,
-            trial: false,
-        };
-        recovered.save(root)?;
-        engine::event(root, &failed.version, "Obnovena předchozí verze");
-        let _ = engine::record_exit(root, &recovered.current, false);
-        *self = recovered;
-        let _ = failed.retire(root);
+        if self.layout != Layout::Legacy {
+            ensure!(
+                !self.current.path(root)?.try_exists()?,
+                "Cílová složka je obsazená."
+            );
+        }
+        self.begin(root, Transition::Rollback)?;
+        self.recover(root)?;
+        engine::event(root, &self.current.version, "Obnovena předchozí verze");
+        let _ = engine::record_exit(root, &self.current, false);
         Ok(())
     }
     pub fn stage(&mut self, root: &Path, release: Release<'_>) -> Result<()> {
@@ -195,21 +322,67 @@ impl State {
             !self.trial && release.version > stable(&self.highest)?,
             "Vyžadována novější verze."
         );
-        self.current.checked_app(root)?;
+        self.checked_app(root)?;
+        let active = root.join("current");
+        let legacy = self.layout == Layout::Legacy;
+        let destination = if legacy {
+            active.clone()
+        } else {
+            root.join("versions").join(&self.current.version)
+        };
+        ensure!(!destination.try_exists()?, "Cílová složka je obsazená.");
         let slot = unpack(root, &release.version.to_string(), release.package)?;
+        let candidate = slot.path(root)?;
         let next = Self {
-            current: slot,
+            current: slot.clone(),
             highest: release.version.to_string(),
             previous: Some(self.current.clone()),
             trial: true,
+            layout: if legacy {
+                Layout::Bridge
+            } else {
+                Layout::Current
+            },
+            transition: None,
         };
-        next.save(root)?;
-        if let Some(obsolete) = self.previous.take() {
+        let obsolete = self.previous.clone();
+        self.begin(root, Transition::Stage(slot))?;
+        let result = (|| {
+            if !legacy {
+                publish(&active, &destination, false)?;
+            }
+            publish(&candidate, &active, false)?;
+            next.checked_app(root)?;
+            self.commit(root, next)
+        })();
+        if let Err(e) = result {
+            self.recover(root)?;
+            return Err(e);
+        }
+        if let Some(obsolete) = obsolete {
             let _ = obsolete.retire(root);
         }
-        *self = next;
         Ok(())
     }
+}
+
+fn restore(root: &Path, old: &Slot, legacy: bool, failed: &Slot) -> Result<()> {
+    let active = root.join("current");
+    let backup = old.path(root)?;
+    if !legacy && !backup.try_exists()? {
+        // Either the first rename never happened, or recovery already finished it.
+        old.check_in(&active)?;
+        return Ok(());
+    }
+    old.checked_app(root)?;
+    if active.try_exists()? {
+        plain(&active, true)?;
+        publish(&active, &failed.path(root)?, false)?;
+    }
+    if !legacy {
+        publish(&backup, &active, false)?;
+    }
+    Ok(())
 }
 
 pub fn unpack(root: &Path, version: &str, bytes: &[u8]) -> Result<Slot> {

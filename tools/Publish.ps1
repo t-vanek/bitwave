@@ -14,23 +14,23 @@ $version=(Select-String '^version = "([^"]+)"' "$root/Cargo.toml").Matches[0].Gr
 $targetDir=(Resolve-Path -LiteralPath $Target).Path
 $out=(New-Item -ItemType Directory -Path $Releases).FullName
 $stage=(New-Item -ItemType Directory -Path (Join-Path $targetDir ("stage-"+[guid]::NewGuid()))).FullName
-$app=(New-Item -ItemType Directory -Path "$stage/versions/$version").FullName
+$app=(New-Item -ItemType Directory -Path "$stage/current").FullName
+$null=New-Item -ItemType Directory -Path "$stage/versions"
 $media=(New-Item -ItemType Directory -Path "$app/media").FullName
 Copy-Item -LiteralPath "$targetDir/release/bitwave-engine.exe" -Destination "$stage/BitWave.exe"
 Copy-Item -LiteralPath "$targetDir/release/bitwave.exe" -Destination "$app/BitWave.exe"
 foreach ($path in "$stage/BitWave.exe","$app/BitWave.exe") {
     if ((Get-Item -LiteralPath $path).VersionInfo.ProductVersion -cne $version) { throw 'Build version mismatch.' }
 }
-$klipy = Start-Process -FilePath "$app/BitWave.exe" -ArgumentList '--verify-klipy' -WindowStyle Hidden -PassThru
-if (!$klipy.WaitForExit(15000)) { throw 'Vypršel čas kontroly KLIPY. Ověř verzi klienta.' }
-if ($klipy.ExitCode -ne 0) { throw 'Kontrola KLIPY selhala. Ověř aplikační klíč a sestav klienta znovu.' }
 Copy-Item -LiteralPath "$root/README.md" -Destination $app
+& "$root/media/Verify-Kit.ps1" -Media "$targetDir/release/media/BitWave.Media.dll"
+Copy-Item -LiteralPath "$targetDir/release/media/BitWave-FFmpeg.zip" -Destination $out
 Copy-Item -LiteralPath "$targetDir/release/media/BitWave.Media.dll" -Destination $media
 Copy-Item -LiteralPath "$root/vendor/speexdsp/COPYING" -Destination "$media/SpeexDSP-LICENSE.txt"
 Copy-Item -LiteralPath "$root/vendor/cpal/LICENSE" -Destination "$media/CPAL-LICENSE.txt"
-Copy-Item -LiteralPath "$root/docs/nnnoiseless-COPYING.txt","$root/media/NOTICE.md" -Destination $media
+Copy-Item -LiteralPath "$root/docs/nnnoiseless-COPYING.txt","$targetDir/release/media/NOTICE.md" -Destination $media
 $slot=@{version=$version;app=(Get-FileHash "$app/BitWave.exe").Hash;media=(Get-FileHash "$media/BitWave.Media.dll").Hash}
-@{current=$slot;previous=$null;trial=$false;highest=$version} | ConvertTo-Json -Compress | Set-Content "$stage/current.json" -Encoding utf8NoBOM
+@{layout="current";current=$slot;previous=$null;trial=$false;highest=$version} | ConvertTo-Json -Compress | Set-Content "$stage/current.json" -Encoding utf8NoBOM
 
 $payload="$out/BitWave-payload.zip"
 [IO.Compression.ZipFile]::CreateFromDirectory($app,$payload)

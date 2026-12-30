@@ -4,7 +4,7 @@ MSIX pro Windows 11 24H2 x64 a novější spouští přímo desktopového klient
 
 ## Zkušební balíček
 
-Na Windows použij PowerShell 7.2 nebo novější, Windows SDK s MakeAppx a SignTool x64 a stejné nástroje jako při běžném sestavení. Nejdřív připrav závislosti Cargo, lokální aplikační klíč KLIPY a `target/release/media/BitWave.Media.dll`. Výstupní adresář musí být nový.
+Na Windows použij PowerShell 7.2 nebo novější, Windows SDK s MakeAppx a SignTool x64 a stejné nástroje jako při běžném sestavení. Nejdřív připrav závislosti Cargo a spusť `./media/Build-Media.ps1 -Destination target/release/media -TestParser`. Do MSIX se vedle knihovny BitWave.Media.dll přibalí licenční text NOTICE.md a odpovídající archiv BitWave-FFmpeg.zip se zdroji a podklady pro nové sestavení. Výstupní adresář musí být nový.
 
 ```powershell
 ./tools/Build-Msix.ps1 -Preview -Output ./target/msix-test

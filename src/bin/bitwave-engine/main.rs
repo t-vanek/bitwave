@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod diagnostics;
 mod engine;
+#[path = "../../journal.rs"]
+mod journal;
 mod layout;
 #[path = "../../bue_package.rs"]
 mod package;
@@ -83,11 +85,11 @@ fn run() -> Result<()> {
         return Ok(());
     }
     let mut state = State::read(root)
-        .context("Rozbal celý ZIP včetně souboru current.json a složky versions.")?;
+        .context("Rozbal celý ZIP včetně souboru current.json a složky current.")?;
     // Restoration is a disposable subprocess, not a launch or activation.
     // Preserve its isolated working directory, its pipes and the exact exit code.
     if args.first().is_some_and(|arg| arg == "--verify-room-copy") {
-        let status = Command::new(state.current.checked_app(root)?)
+        let status = Command::new(state.checked_app(root)?)
             .args(&args)
             .env_remove("BITWAVE_TRIAL")
             .status()?;
@@ -119,13 +121,14 @@ fn run() -> Result<()> {
             "Nejdřív ukonči BitWave i v oznamovací oblasti."
         );
         // The child enforces the application-wide single-instance mutex.
-        Command::new(state.current.checked_app(root)?)
+        Command::new(state.checked_app(root)?)
             .args(args)
             .spawn()?;
         return Ok(());
     }
     state = State::read(root)?;
     if uninstall {
+        state.recover(root)?;
         return setup::uninstall(root, &state, lock);
     }
     guard::transact(|trust| {
@@ -148,6 +151,7 @@ fn run() -> Result<()> {
         }
         Ok(((), changed))
     })?;
+    state.recover(root)?;
     if args.first().is_some_and(|s| s == "--repair") {
         setup::repair_cached(root, &state)?;
         dialog("Oprava BitWave je dokončena.", MB_ICONINFORMATION);
@@ -188,7 +192,7 @@ fn supervise(
 ) -> Result<()> {
     if state.trial
         || (state.previous.is_some()
-            && (state.current.checked_app(root).is_err()
+            && (state.checked_app(root).is_err()
                 || engine::failures(root, &state.current) >= 3))
     {
         state.rollback(root)?;
@@ -211,7 +215,7 @@ fn launch(
             args.iter().any(|a| a == "--safe-mode") || engine::failures(root, &state.current) >= 3;
         let started = Instant::now();
         let start = || -> Result<std::process::Child> {
-            let path = state.current.checked_app(root)?;
+            let path = state.checked_app(root)?;
             let mut cmd = Command::new(&path);
             engine::configure(&mut cmd, safe);
             cmd.current_dir(path.parent().unwrap())
@@ -293,6 +297,10 @@ fn launch(
             return Ok(());
         }
         if let Err(e) = prepare(root, &mut state) {
+            // A late policy write failure must never launch the uncommitted trial.
+            if state.trial || state.transition.is_some() {
+                return Err(e);
+            }
             notify(&format!(
                 "Aktualizace se nezdařila. Spustí se původní verze.\n{e:#}"
             ));

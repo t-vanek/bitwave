@@ -52,7 +52,7 @@ fn fixture_client() {
         if Path::new("fail").exists() {
             std::process::exit(19)
         }
-        let ready = Path::new("../../ready");
+        let ready = Path::new("../ready");
         fs::write(ready, nonce).unwrap();
         for _ in 0..100 {
             if !ready.exists() {
@@ -62,6 +62,139 @@ fn fixture_client() {
         }
         panic!("no health acknowledgement")
     }
+}
+
+#[test]
+fn skip_releases_keep_one_backup_and_run_the_same_path() -> Result<()> {
+    let (_temp, root, bytes) = fresh()?;
+    let mut state = State::read(&root)?;
+    state.current.version = "1.0.0".into();
+    state.highest = state.current.version.clone();
+    state.save(&root)?;
+    let path = root.join("current").join(APP);
+    assert_eq!(state.checked_app(&root)?, path);
+    let versions = root.join("versions");
+    assert_eq!(fs::read_dir(&versions)?.count(), 0);
+    for (from, to) in [("1.0.0", "3.0.0"), ("3.0.0", "5.10.1")] {
+        state.stage(
+            &root,
+            Release {
+                version: stable(to)?,
+                package: &bytes,
+            },
+        )?;
+        assert_eq!(state.checked_app(&root)?, path);
+        assert_eq!(
+            state.previous.as_ref().unwrap().checked_app(&root)?,
+            versions.join(from).join(APP)
+        );
+        assert_eq!(fs::read_dir(&versions)?.count(), 1);
+        assert!(!versions.join("2.0.0").exists());
+        launch(&root, state, &[], |s| panic!("{s}"))?;
+        state = State::read(&root)?;
+        assert!(!state.trial);
+        assert_eq!(state.current.version, to);
+        // The fixture uses this file to prove the actual working directory.
+        fs::remove_file(root.join("current/started"))?;
+    }
+    state.rollback(&root)?;
+    assert_eq!(state.current.version, "3.0.0");
+    assert_eq!(state.checked_app(&root)?, path);
+    assert_eq!(fs::read_dir(versions)?.count(), 0);
+    Ok(())
+}
+
+fn legacy_install(root: &Path) -> Result<State> {
+    let state = State::read(root)?;
+    let mut doc = serde_json::to_value(&state)?;
+    doc.as_object_mut().unwrap().remove("layout");
+    fs::write(root.join(STATE), serde_json::to_vec(&doc)?)?;
+    fs::rename(
+        root.join("current"),
+        root.join("versions").join(&state.current.version),
+    )?;
+    let legacy = State::read(root)?;
+    assert_eq!(legacy.layout, Layout::Legacy);
+    legacy.checked_app(root)?;
+    Ok(legacy)
+}
+
+#[test]
+fn old_launcher_layout_upgrades_and_can_restore_an_old_client() -> Result<()> {
+    let (_temp, root, bytes) = fresh()?;
+    let old = legacy_install(&root)?;
+    let original = old.checked_app(&root)?;
+    let mut state = stage(&root, &bytes)?;
+    assert_eq!(state.layout, Layout::Bridge);
+    assert_eq!(state.checked_app(&root)?, root.join("current/BitWave.exe"));
+    state.rollback(&root)?;
+    assert_eq!(state.checked_app(&root)?, original);
+    assert!(!root.join("current").exists());
+    assert_eq!(state.current, old.current);
+    Ok(())
+}
+
+#[test]
+fn repair_migrates_a_compatible_legacy_install_without_clobbering_files() -> Result<()> {
+    let (_temp, root, _) = fresh()?;
+    let mut legacy = legacy_install(&root)?;
+    fs::create_dir(root.join("current"))?;
+    let foreign = root.join("current/personal.txt");
+    fs::write(&foreign, b"keep")?;
+    assert!(legacy.promote(&root).is_err());
+    assert_eq!(fs::read(&foreign)?, b"keep");
+    fs::rename(root.join("current"), root.join("personal"))?;
+    let receipt = legacy.current.receipt()?;
+    legacy.promote(&root)?;
+    assert_eq!(
+        State::read(&root)?.checked_app(&root)?,
+        root.join("current/BitWave.exe")
+    );
+    assert_eq!(legacy.current.receipt()?, receipt);
+    Ok(())
+}
+
+#[test]
+fn interrupted_directory_moves_recover_before_during_and_after_switch() -> Result<()> {
+    let (_temp, root, bytes) = fresh()?;
+    let original = State::read(&root)?;
+    let active = root.join("current");
+    let archive = root.join("versions").join(&original.current.version);
+    let candidate = root.join("versions/3.0.0");
+    fs::write(active.join("mine.txt"), b"keep")?;
+    for step in 0..=2 {
+        let mut state = original.clone();
+        let slot = unpack(&root, "3.0.0", &bytes)?;
+        state.transition = Some(Transition::Stage(slot));
+        state.save(&root)?;
+        if step >= 1 {
+            publish(&active, &archive, false)?;
+        }
+        if step >= 2 {
+            publish(&candidate, &active, false)?;
+        }
+        let mut cold = State::read(&root)?;
+        assert!(cold.checked_app(&root).is_err());
+        cold.recover(&root)?;
+        assert_eq!(State::read(&root)?, original);
+        assert_eq!(fs::read(active.join("mine.txt"))?, b"keep");
+        assert!(!archive.exists() && !candidate.exists());
+    }
+    let mut trial = stage(&root, &bytes)?;
+    trial.transition = Some(Transition::Rollback);
+    trial.save(&root)?;
+    publish(
+        &active,
+        &root.join("versions").join(&trial.current.version),
+        false,
+    )?;
+    let mut cold = State::read(&root)?;
+    cold.recover(&root)?;
+    assert_eq!(cold.checked_app(&root)?, active.join(APP));
+    assert_eq!(cold.current, original.current);
+    assert_eq!(cold.highest, trial.highest);
+    assert_eq!(fs::read(active.join("mine.txt"))?, b"keep");
+    Ok(())
 }
 
 #[test]
@@ -102,7 +235,7 @@ fn malformed_update_and_downgrade_leave_state_unchanged() -> Result<()> {
     assert!(prepare(&root, &mut state).is_err());
     assert_eq!(fs::read(root.join(STATE))?, before);
     assert!(!root.join("escaped").exists());
-    state.current.checked_app(&root)?;
+    state.checked_app(&root)?;
     Ok(())
 }
 #[test]
@@ -110,12 +243,7 @@ fn crash_before_confirmation_restarts_previous_binary() -> Result<()> {
     let (_t, root, bytes) = fresh()?;
     let old = State::read(&root)?.current;
     let trial = stage(&root, &bytes)?;
-    let bad_dir = trial
-        .current
-        .checked_app(&root)?
-        .parent()
-        .unwrap()
-        .to_owned();
+    let bad_dir = trial.checked_app(&root)?.parent().unwrap().to_owned();
     fs::write(bad_dir.join("fail"), b"")?;
     fs::write(root.join("ready"), b"stale")?;
     let messages = Cell::new(0);
@@ -127,8 +255,13 @@ fn crash_before_confirmation_restarts_previous_binary() -> Result<()> {
         stage(&root, &bytes).is_err(),
         "an automatic rollback must not authorize replay"
     );
-    assert!(old.checked_app(&root)?.with_file_name("started").exists());
-    assert!(!bad_dir.join(APP).exists());
+    assert!(
+        State::read(&root)?
+            .checked_app(&root)?
+            .with_file_name("started")
+            .exists()
+    );
+    assert!(!bad_dir.join("fail").exists());
     Ok(())
 }
 #[test]
@@ -141,7 +274,7 @@ fn healthy_trial_persists_then_corruption_recovers() -> Result<()> {
     assert!(!good.trial);
     assert_eq!(good.current, next);
     fs::write(
-        next.checked_app(&root)?
+        good.checked_app(&root)?
             .with_file_name("media")
             .join("BitWave.Media.dll"),
         b"corrupt",
@@ -201,21 +334,16 @@ fn three_bad_launches_restore_recorded_slot_and_clear_counter() -> Result<()> {
 fn repair_only_replaces_known_files_and_preserves_receipt() -> Result<()> {
     let (_t, root, bytes) = fresh()?;
     let state = State::read(&root)?;
-    let dir = state
-        .current
-        .checked_app(&root)?
-        .parent()
-        .unwrap()
-        .to_owned();
+    let dir = state.checked_app(&root)?.parent().unwrap().to_owned();
     fs::write(dir.join("notes.txt"), b"mine")?;
     fs::write(dir.join(APP), b"broken")?;
     fs::remove_file(dir.join(MEDIA))?;
-    assert!(state.current.checked_app(&root).is_err());
+    assert!(state.checked_app(&root).is_err());
     assert!(setup::restore_files(&root, &state, &payload(Some("../other"))?).is_err());
     setup::restore_files(&root, &state, &bytes)?;
     assert_eq!(fs::read(dir.join("notes.txt"))?, b"mine");
     assert_eq!(State::read(&root)?.current, state.current);
-    state.current.checked_app(&root)?;
+    state.checked_app(&root)?;
     assert_eq!(setup::detect_mode(&root), Some(false));
     assert!(setup::existing(&root, true).is_err());
     assert!(setup::existing(&root, false)?.is_some());
@@ -270,6 +398,8 @@ fn setup_release_transition_and_repair() -> Result<()> {
         let previous = unpack(&root, &original, v.release.package)?;
         State {
             current: previous.clone(),
+            layout: Layout::Legacy,
+            transition: None,
             previous: None,
             trial: false,
             highest: original,
@@ -289,7 +419,9 @@ fn setup_release_transition_and_repair() -> Result<()> {
         setup::deploy(&bundle, &options, |_| {})?;
     }
     let state = State::read(&root)?;
-    let app = state.current.checked_app(&root)?;
+    let app = state.checked_app(&root)?;
+    assert_eq!(app, root.join("current/BitWave.exe"));
+    assert!(root.join("versions").is_dir());
     fs::write(&app, b"damaged")?;
     let cache = root.join(engine::CACHE);
     let mut tampered = package.clone();
@@ -299,10 +431,10 @@ fn setup_release_transition_and_repair() -> Result<()> {
     assert_eq!(fs::read(&app)?, b"damaged");
     fs::write(&cache, &package)?;
     setup::repair_cached(&root, &state)?;
-    state.current.checked_app(&root)?;
+    state.checked_app(&root)?;
     fs::remove_file(&app)?;
     setup::deploy(&bundle, &options, |_| {})?;
-    state.current.checked_app(&root)?;
+    state.checked_app(&root)?;
     let scan = diagnostics::Scan::check(&root, true, &report)?;
     assert_eq!(scan.checked, FILES.len() + 2);
     assert!(scan.issues.is_empty());
@@ -320,14 +452,14 @@ fn setup_release_transition_and_repair() -> Result<()> {
         false,
     )?;
     let installed = State::read(&account)?;
-    installed.current.checked_app(&account)?;
+    installed.checked_app(&account)?;
     assert!(!setup::removal::remove_test_copy(
         &account,
         &installed,
         || Ok(())
     )?);
     assert!(!account.exists());
-    state.current.checked_app(&root)?;
+    state.checked_app(&root)?;
     Ok(())
 }
 
@@ -335,12 +467,7 @@ fn setup_release_transition_and_repair() -> Result<()> {
 fn setup_scan_zip_manifest_and_repair_preserve_uppercase_receipt() -> Result<()> {
     let (_temp, root, bytes) = fresh()?;
     let mut state = State::read(&root)?;
-    let dir = state
-        .current
-        .checked_app(&root)?
-        .parent()
-        .unwrap()
-        .to_owned();
+    let dir = state.checked_app(&root)?.parent().unwrap().to_owned();
     let mut doc = serde_json::to_value(&state.current)?;
     for key in ["app", "media"] {
         doc[key] = doc[key].as_str().unwrap().to_uppercase().into();
@@ -381,7 +508,7 @@ fn repair_sharing_violation_restores_first_file_and_keeps_foreign_data() -> Resu
     use std::os::windows::fs::OpenOptionsExt;
     let (_temp, root, bytes) = fresh()?;
     let state = State::read(&root)?;
-    let app = state.current.checked_app(&root)?;
+    let app = state.checked_app(&root)?;
     let media = app.parent().unwrap().join(MEDIA);
     fs::write(&app, b"old content")?;
     fs::write(&media, b"damaged media")?;
@@ -397,7 +524,7 @@ fn repair_sharing_violation_restores_first_file_and_keeps_foreign_data() -> Resu
     assert_eq!(State::read(&root)?, state);
     drop(locked);
     setup::restore_files(&root, &state, &bytes)?;
-    state.current.checked_app(&root)?;
+    state.checked_app(&root)?;
     Ok(())
 }
 #[test]

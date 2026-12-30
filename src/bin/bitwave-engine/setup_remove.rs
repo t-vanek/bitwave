@@ -22,7 +22,9 @@ fn validate(root: &Path) -> Result<State> {
         plain(parent, true)?;
     }
     ensure!(read_file(&root.join(MARKER), 32)? == b"BitWave/1", CHANGED);
-    State::read(root)
+    let state = State::read(root)?;
+    ensure!(state.transition.is_none(), CHANGED);
+    Ok(state)
 }
 
 pub(crate) fn detected() -> Option<(PathBuf, State)> {
@@ -81,6 +83,17 @@ fn present(path: &Path, dir: bool) -> Result<bool> {
     }
 }
 
+fn installed_dirs(root: &Path, state: &State) -> Result<Vec<PathBuf>> {
+    let mut dirs = vec![state.active_dir(root)];
+    let versions = root.join("versions");
+    if present(&versions, true)?
+        && let Some(previous) = &state.previous
+    {
+        dirs.push(versions.join(&previous.version));
+    }
+    Ok(dirs)
+}
+
 fn manifest(root: &Path, state: &State) -> Result<Vec<PathBuf>> {
     let mut list = Vec::new();
     let mut add = |path: PathBuf| -> Result<()> {
@@ -90,18 +103,14 @@ fn manifest(root: &Path, state: &State) -> Result<Vec<PathBuf>> {
         Ok(())
     };
     add(root.join(APP))?;
-    let versions = root.join("versions");
-    if present(&versions, true)? {
-        for slot in std::iter::once(&state.current).chain(&state.previous) {
-            let dir = versions.join(&slot.version);
-            if !present(&dir, true)? {
-                continue;
-            }
-            let media = present(&dir.join("media"), true)?;
-            for name in FILES {
-                if media || !name.starts_with("media/") {
-                    add(dir.join(name))?;
-                }
+    for dir in installed_dirs(root, state)? {
+        if !present(&dir, true)? {
+            continue;
+        }
+        let media = present(&dir.join("media"), true)?;
+        for name in FILES {
+            if media || !name.starts_with("media/") {
+                add(dir.join(name))?;
             }
         }
     }
@@ -180,16 +189,14 @@ pub(super) fn remove_locked(
         }
     }
     let _ = fs::remove_dir(&staging);
-    let versions = root.join("versions");
-    if plain(&versions, true).is_ok() {
-        for slot in std::iter::once(&state.current).chain(&state.previous) {
-            let dir = versions.join(&slot.version);
+    if let Ok(dirs) = installed_dirs(root, state) {
+        for dir in dirs {
             if plain(&dir, true).is_ok() {
                 let _ = fs::remove_dir(dir.join("media"));
                 let _ = fs::remove_dir(dir);
             }
         }
-        let _ = fs::remove_dir(&versions);
+        let _ = fs::remove_dir(root.join("versions"));
     }
     drop(lock);
     clean &= fs::remove_file(root.join("engine.lock")).is_ok();
@@ -220,7 +227,7 @@ mod tests {
     fn removes_only_known_files_in_both_slots_and_keeps_user_data() -> Result<()> {
         let (temp, root, bytes) = fresh()?;
         let state = stage(&root, &bytes)?;
-        let current = state.current.checked_app(&root)?;
+        let current = state.checked_app(&root)?;
         let previous = state.previous.as_ref().unwrap().checked_app(&root)?;
         let keep = [
             root.join("notes.txt"),
@@ -285,7 +292,7 @@ mod tests {
         refuse(&newer);
         assert!(root.join(APP).is_file());
         state.current.checked_app(&root)?;
-        newer.current.checked_app(&root)?;
+        newer.checked_app(&root)?;
         Ok(())
     }
 
@@ -307,7 +314,7 @@ mod tests {
         for (file, bytes) in files.iter().zip(before) {
             assert_eq!(fs::read(file)?, bytes);
         }
-        let app = state.current.checked_app(&root)?;
+        let app = state.checked_app(&root)?;
         fs::remove_file(app)?;
         assert!(!remove_test_copy(&root, &state, || Ok(()))?);
         assert!(!root.exists());
@@ -319,12 +326,12 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let (_temp, root, _) = fresh()?;
         let state = State::read(&root)?;
-        let app = state.current.checked_app(&root)?;
+        let app = state.checked_app(&root)?;
         let file = fs::OpenOptions::new().read(true).share_mode(1).open(app)?;
         assert!(remove_test_copy(&root, &state, || panic!("locked file")).is_err());
         drop(file);
         assert_eq!(fs::read(root.join(APP))?, b"MZ test launcher");
-        state.current.checked_app(&root)?;
+        state.checked_app(&root)?;
         assert_eq!(validate(&root)?, state);
         Ok(())
     }

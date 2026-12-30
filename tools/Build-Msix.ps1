@@ -14,6 +14,8 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath "$PSScriptRoot/..").Path
 $target = Join-Path $root 'target/store-build'
 $mediaFile = (Resolve-Path -LiteralPath $Media).Path
+& "$root/media/Verify-Kit.ps1" -Media $mediaFile
+$mediaFolder = Split-Path -LiteralPath $mediaFile
 $sdk = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin/*/x64/makeappx.exe') |
     Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
 if (!$sdk) { throw 'Windows SDK with MakeAppx.exe is required.' }
@@ -67,7 +69,7 @@ if ((Get-Item "$stage/BitWave.exe").VersionInfo.ProductVersion -cne $version) { 
 Copy-Item -LiteralPath $mediaFile -Destination "$bridge/BitWave.Media.dll"
 Copy-Item -LiteralPath "$root/vendor/speexdsp/COPYING" -Destination "$bridge/SpeexDSP-LICENSE.txt"
 Copy-Item -LiteralPath "$root/vendor/cpal/LICENSE" -Destination "$bridge/CPAL-LICENSE.txt"
-Copy-Item -LiteralPath "$root/docs/nnnoiseless-COPYING.txt","$root/media/NOTICE.md" -Destination $bridge
+Copy-Item -LiteralPath "$root/docs/nnnoiseless-COPYING.txt","$mediaFolder/NOTICE.md","$mediaFolder/BitWave-FFmpeg.zip" -Destination $bridge
 
 # Render the existing application icon at the exact sizes used by the shell.
 $ico = [Icon]::new("$root/src/BitWave.ico", 256, 256)

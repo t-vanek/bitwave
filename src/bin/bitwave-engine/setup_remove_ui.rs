@@ -592,7 +592,7 @@ mod tests {
             }],
         );
         assert!(!w.removing() && w.step == 0 && w.completed_at.is_none());
-        State::read(&root)?.current.checked_app(&root)?;
+        State::read(&root)?.checked_app(&root)?;
         Ok(())
     }
 

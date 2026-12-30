@@ -207,6 +207,35 @@ fn same_version_substitution_and_downgrade_fail_after_restart() -> Result<()> {
     Ok(())
 }
 #[test]
+fn signed_full_release_can_skip_intermediate_versions_and_key_rotations() -> Result<()> {
+    let (first, roots, _) = start();
+    let quorum = [&roots[0], &roots[1]];
+    let owner = Pair::new();
+    let second = next(
+        &first,
+        Some(&Pair::new()),
+        first.initial.roots.clone(),
+        &quorum,
+    );
+    let third = next(&second, Some(&owner), first.initial.roots.clone(), &quorum);
+    let mut trust = Trust::fresh(&first.initial);
+    trust.record_install(&stable("1.0.0")?)?;
+    let data = package(&third, &owner, "3.0.0", 3);
+    let verified = verify_with(&data, &first.initial)?;
+    trust.admit(&verified, true)?;
+    trust.record_install(&verified.release.version)?;
+    assert_eq!(trust.installed, "3.0.0");
+    assert_eq!(trust.chain.head().generation, 3);
+    let older = package(&third, &owner, "2.0.0", 2);
+    assert!(
+        trust
+            .admit(&verify_with(&older, &first.initial)?, true)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn invalid_components_or_noncontiguous_steps_are_rejected() {
     let (c, r, _) = start();
     let mut trust = Trust::fresh(&c.initial);

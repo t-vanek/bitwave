@@ -43,6 +43,11 @@ impl Wizard {
                 "Vyber složku, do které může tvůj účet zapisovat.",
                 "Choose a folder your account can write to.",
             )
+        } else if reason.contains("current directory is occupied") {
+            l(
+                "Složka current je obsazená. Zkontroluj její obsah před aktualizací.",
+                "The current folder is occupied. Check its contents before updating.",
+            )
         } else if reason.contains("Drive missing") {
             l(
                 "Připoj chybějící disk nebo vyber jinou složku.",

@@ -174,16 +174,30 @@ pub fn engine_root() -> Option<PathBuf> {
     if crate::store::EDITION {
         return None;
     }
-    let exe = std::env::current_exe().ok()?;
-    let version = exe.parent()?;
-    let versions = version.parent()?;
-    let root = versions.parent()?;
-    (std::env::var_os("BITWAVE_SUPERVISED").is_some()
-        && versions.file_name()? == "versions"
-        && version.file_name()? == CURRENT
-        && root.join(STATE).is_file()
-        && root.join("BitWave.exe").is_file())
-    .then(|| root.to_owned())
+    std::env::var_os("BITWAVE_SUPERVISED")?;
+    installation_root(&std::env::current_exe().ok()?)
+}
+
+pub fn legacy_layout() -> bool {
+    std::env::current_exe().is_ok_and(|exe| {
+        exe.parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == CURRENT)
+    })
+}
+
+fn installation_root(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let parent = dir.parent()?;
+    let root = if dir.file_name()? == "current" {
+        parent
+    } else if dir.file_name()? == CURRENT && parent.file_name()? == "versions" {
+        // A pre-migration launcher can still install a new client package.
+        parent.parent()?
+    } else {
+        return None;
+    };
+    (root.join(STATE).is_file() && root.join("BitWave.exe").is_file()).then(|| root.to_owned())
 }
 
 // A trial is acknowledged only after the UI has survived several frames.
@@ -409,15 +423,7 @@ impl Settings {
         Ok(s)
     }
     pub fn save(self) -> Result<()> {
-        use std::io::Write;
-        let path = Self::path()?;
-        let dir = path.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        let mut t = tempfile::NamedTempFile::new_in(dir)?;
-        t.write_all(&serde_json::to_vec(&self)?)?;
-        t.as_file().sync_all()?;
-        t.persist(path)?;
-        Ok(())
+        crate::vault::save_settings(&Self::path()?, &self)
     }
     pub fn apply(self, media: bool) {
         MEDIA.store(self.pause && media, Ordering::Release);
@@ -644,6 +650,25 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("MSIX"));
         assert!(install(true).is_err() && repair().is_err());
         assert!(!restart_requested());
+    }
+
+    #[test]
+    fn supervised_paths_support_current_and_matching_legacy_version_only() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("versions").join("BitWave");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("BitWave.exe"), b"launcher")?;
+        let current = root.join("current/BitWave.exe");
+        assert!(installation_root(&current).is_none());
+        fs::write(root.join(STATE), b"{}")?;
+        assert_eq!(installation_root(&current), Some(root.clone()));
+        let archive = root.join("versions");
+        assert_eq!(
+            installation_root(&archive.join(CURRENT).join("BitWave.exe")),
+            Some(root)
+        );
+        assert!(installation_root(&archive.join("0.0.1/BitWave.exe")).is_none());
+        Ok(())
     }
 
     #[test]

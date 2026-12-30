@@ -80,7 +80,7 @@ impl Batch {
             restored.same_files(&state.current),
             "Zdroj opravy se liší od nainstalovaného vydání. / Repair version mismatch."
         );
-        let target = root.join("versions").join(&restored.version);
+        let target = state.active_dir(root);
         let source = self.temp.path().join("versions").join(&restored.version);
         for dir in [root.join("versions"), target.clone(), target.join("media")] {
             if !dir.try_exists()? {
