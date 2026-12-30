@@ -75,6 +75,10 @@ try {
         'media/NOTICE.md','media/SpeexDSP-LICENSE.txt','media/nnnoiseless-COPYING.txt')
     $expected=@('BitWave.exe','current.json','BitWave.bwkeys','versions/') + @($files | ForEach-Object { "current/$_" })
     if (Compare-Object -CaseSensitive $expected @($portable.Entries.FullName)) {throw 'Unexpected portable files'}
+    if ((Get-BitWaveEntryHash $portable.GetEntry('current/README.md')) -cne
+        (Get-FileHash -LiteralPath "$PSScriptRoot/../README.md").Hash) {
+        throw 'Portable README differs from this checkout'
+    }
     if ((Get-BitWaveEntryHash $portable.GetEntry("current/media/NOTICE.md")) -cne
         (Get-FileHash -LiteralPath "$build/release/media/NOTICE.md").Hash) {
         throw 'Portable FFmpeg notice mismatch'

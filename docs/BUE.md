@@ -37,7 +37,7 @@ if ($LASTEXITCODE) { throw 'Neplatný dokument' }
 if ($LASTEXITCODE) { throw 'Chybí návaznost' }
 ```
 
-Podepsaný dokument lze přetáhnout do klienta nebo načíst pomocí `BitWave.exe --import-keys cesta\2.bwkeys`. Předej ho i nezávisle na P2P, zejména při mimořádném odvolání. Pro obnovení vydávání vytvoř třetí generaci s novým vydavatelem. Vyřazené klíče ani jejich jednotlivé součásti nelze vrátit. Vydání připrav podle README s aktuálním dokumentem a odpovídajícím soukromým klíčem. Číslo verze pro nový obsah vždy zvyš.
+Podepsaný dokument lze přetáhnout do klienta nebo načíst pomocí `BitWave.exe --import-keys cesta\2.bwkeys`. Předej ho i nezávisle na P2P, zejména při mimořádném odvolání. Pro obnovení vydávání vytvoř třetí generaci s novým vydavatelem. Vyřazené klíče ani jejich jednotlivé součásti nelze vrátit. Postupuj podle [návodu k vydání](Vydani.md) s aktuálním dokumentem a odpovídajícím soukromým klíčem. Číslo verze pro nový obsah vždy zvyš.
 
 ## Rozložení instalace a přímé aktualizace
 
