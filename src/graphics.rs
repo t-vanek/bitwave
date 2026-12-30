@@ -112,7 +112,7 @@ fn run_window(lost: &AtomicBool, safe: bool, create: eframe::AppCreator<'_>) -> 
             {
                 std::panic::resume_unwind(payload);
             }
-            launch_log("Při vykreslování bylo ztraceno zařízení DirectX 12");
+            crate::event_log::record("Video a sdílení", "ERROR", "Při vykreslování bylo ztraceno zařízení DirectX 12");
             lost.store(true, Ordering::Release);
             Ok(())
         }
@@ -213,7 +213,7 @@ pub(super) fn run(
                 "Opakovaná ztráta zařízení DirectX 12.".into(),
             ));
         }
-        launch_log("Ztráta GPU, uvolňuji video před novým vytvořením okna");
+        crate::event_log::record("Video a sdílení", "WARN", "Ztráta GPU, uvolňuji video před novým vytvořením okna");
         shared.borrow_mut().suspend_graphics();
         if !safe {
             av1::unbind().map_err(|e| eframe::Error::AppCreation(e.into()))?;

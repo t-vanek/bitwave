@@ -6,10 +6,12 @@ mod audio;
 mod av1;
 mod bue_package;
 mod design;
+mod display;
 mod emoji;
+mod event_log;
+mod journal;
 mod files;
 mod graphics;
-mod klipy;
 #[cfg(test)]
 mod live_tests;
 mod metrics;
@@ -31,43 +33,16 @@ unsafe extern "C" {
     fn wr_claim_instance(silent: i32) -> i32;
 }
 static STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-fn launch_log(stage: &str) {
-    use std::io::Write;
-    static BEGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let elapsed = BEGIN
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis();
-    let Ok(dir) = vault::root() else {
-        return;
-    };
-    let path = dir.join("start.log");
-    if path.metadata().is_ok_and(|m| m.len() > 65536) {
-        let _ = std::fs::rename(&path, dir.join("start.previous.log"));
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(
-            f,
-            "{}  v{}  pid={}  +{}ms  {}",
-            chrono::Local::now().format("%F %T%.3f"),
-            env!("CARGO_PKG_VERSION"),
-            std::process::id(),
-            elapsed,
-            stage
-        );
-    }
+fn launch_log(stage: &'static str) {
+    event_log::startup("INFO", stage);
 }
 fn startup_error(text: &str) {
     let mut msg = text.to_owned();
-    if vault::root().is_ok_and(|dir| dir.join("start.log").is_file()) {
+    if vault::root().is_ok_and(|dir| dir.join("Logs").join(journal::name(journal::today())).is_file()) {
         msg.push_str(if store::EDITION {
-            "\n\nProtokol spuštění je ve složce balíčku LocalState\\BitWave\\start.log."
+            "\n\nDnešní protokol je ve složce balíčku LocalState\\BitWave\\Logs."
         } else {
-            "\n\nProtokol spuštění najdeš v %LOCALAPPDATA%\\BitWave\\start.log."
+            "\n\nDnešní protokol najdeš v %LOCALAPPDATA%\\BitWave\\Logs."
         });
     }
     let wide: Vec<_> = msg.encode_utf16().chain(Some(0)).collect();
@@ -96,17 +71,18 @@ fn main() -> eframe::Result<()> {
     {
         Some("--verify-room-copy") => std::process::exit(net::archive::backup::verify_child()),
         // Offline packaging check, before starting the UI or opening a profile.
-        Some("--verify-klipy") => std::process::exit(i32::from(klipy::app_key().is_err())),
-        Some("--verify-msix") => std::process::exit(i32::from(
-            !store::EDITION || klipy::app_key().is_err() || !av1::bridge_loaded(),
-        )),
+        Some("--verify-msix") => {
+            std::process::exit(i32::from(!store::EDITION || !av1::bridge_loaded()))
+        }
         _ => {}
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| {
         if STARTING.swap(false, std::sync::atomic::Ordering::Relaxed) {
-            launch_log("Selhání inicializace okna");
+            event_log::startup("ERROR", "Selhání inicializace okna");
             startup_error("Nepodařilo se inicializovat okno BitWave.");
+        } else {
+            event_log::panic_event();
         }
         previous(p);
     }));
@@ -153,6 +129,7 @@ fn main() -> eframe::Result<()> {
         }
     };
     // Logging must not create the destination before the profile is moved.
+    let _log = vault::root().ok().map(event_log::start);
     launch_log(if tray_start {
         "Automatický start do tray"
     } else {
@@ -174,7 +151,7 @@ fn main() -> eframe::Result<()> {
             .enable_all()
             .build();
         if !profile_ok || runtime.is_err() || !av1::bridge_loaded() {
-            launch_log(
+            event_log::startup("ERROR",
                 "Zkušební start selhal při kontrole profilu, síťové vrstvy nebo knihovny videa.",
             );
             return Ok(());
@@ -201,10 +178,14 @@ fn main() -> eframe::Result<()> {
         }
     }
     if let Err(e) = &result {
-        launch_log("Chyba spuštění grafického rozhraní");
+        event_log::startup("ERROR", "Chyba spuštění grafického rozhraní");
         startup_error(&format!("Okno BitWave nelze otevřít. {e}"));
     }
+    if result.is_ok() {
+        event_log::record("Spuštění", "INFO", "Ukončení aplikace");
+    }
     if result.is_ok() && updates::restart_requested() {
+        drop(_log);
         drop(_profile_guard);
         std::process::exit(if updates::repair_requested() {
             68
@@ -222,6 +203,6 @@ fn wake_background() {
     unsafe extern "C" {
         fn wr_wake();
     }
-    // Posts a coalesced window message only while minimized or in the tray.
+    // A single outstanding event wakes the active window or the tray session.
     unsafe { wr_wake() }
 }

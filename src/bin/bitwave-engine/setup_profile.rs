@@ -156,6 +156,13 @@ fn child(kind: Item, name: &str, directory: bool) -> Option<Item> {
                 | "notifications.json"
                 | "media.json"
                 | "updates.json"
+                | "media.before-migration.json"
+                | "notifications.before-migration.json"
+                | "updates.before-migration.json"
+                | "logging.json"
+                | "logging.last.json"
+                | "logging.lock"
+                | "bitwave.log"
                 | "start.log"
                 | "start.previous.log"
                 | "bitwave.bwupdate"
@@ -214,6 +221,21 @@ fn walk(dir: &Path, kind: Item, erase: bool) -> Result<()> {
         {
             if !erase {
                 checked(&path, false, false)?;
+            }
+            continue;
+        }
+        if kind == Item::Root && name.eq_ignore_ascii_case("Logs") && entry.file_type()?.is_dir() {
+            let folder = checked(&path, true, false)?;
+            for entry in fs::read_dir(&path)? {
+                let entry = entry?;
+                if entry.file_name().to_str().and_then(crate::journal::day).is_some() {
+                    let log = checked(&entry.path(), false, false)?;
+                    if erase { discard(&log)?; }
+                }
+            }
+            if erase && fs::read_dir(&path)?.next().is_none() {
+                drop(folder);
+                fs::remove_dir(&path)?;
             }
             continue;
         }
@@ -336,6 +358,9 @@ mod tests {
             "rooms.drafts",
             "media.json",
             "notifications.json",
+            "media.before-migration.json",
+            "notifications.before-migration.json",
+            "updates.before-migration.json",
             "endpoint.dpapi",
             "vault.request",
             "vault.lock",
@@ -345,6 +370,11 @@ mod tests {
             "spelling.dpapi",
             "compose.dpapi",
             "updates.json",
+            "BitWave.log",
+            "logging.json",
+            "logging.last.json",
+            "logging.lock",
+            "Logs/BitWave_2026-12-30.log",
             "start.log",
             "start.previous.log",
             "BitWave.bwupdate",

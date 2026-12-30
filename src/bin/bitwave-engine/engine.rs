@@ -21,17 +21,14 @@ pub fn atomic(root: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     t.as_file().sync_all()?;
     publish(t.path(), &root.join(name), true)
 }
-pub fn event(root: &Path, version: &str, what: &str) {
-    let mut history = read_file(&root.join(LOG), 65536)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .unwrap_or_default();
-    let stamp = chrono::Local::now().format("%d.%m.%Y %H:%M");
-    history = format!(
-        "{stamp}   {version}   {what}\n{}",
-        history.lines().take(19).collect::<Vec<_>>().join("\n")
-    );
-    let _ = atomic(root, LOG, history.as_bytes());
+pub fn event(_root: &Path, version: &str, what: &'static str) {
+    // Never create a profile before migration or log test installs to a real profile.
+    if cfg!(test) { return; }
+    let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
+    if !base.is_absolute() { return; }
+    let dir = base.join("BitWave");
+    let row = journal::line(journal::UPDATES, "INFO", version, what);
+    let _ = journal::append(&dir, &row, false);
 }
 pub fn failures(root: &Path, slot: &Slot) -> u8 {
     let Some((version, count)) = read_file(&root.join(FAILURES), 512)
@@ -57,6 +54,9 @@ pub fn serve(root: &Path, mut state: State, args: &[std::ffi::OsString]) -> Resu
     // No path or executable is selected by a downloaded client manifest.
     if !state.trial && root.join(QUEUE).try_exists()? {
         if let Err(e) = prepare_file(root, &mut state, QUEUE) {
+            if state.trial || state.transition.is_some() {
+                return Err(e);
+            }
             event(
                 root,
                 &state.current.version,
