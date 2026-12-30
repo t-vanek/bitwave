@@ -190,11 +190,6 @@ fn choose_button(
         )
     });
     let p = ui.painter();
-    let base = if hit.hovered() {
-        theme.field
-    } else {
-        theme.panel
-    };
     let t = if motion && ui.style().animation_time > 0. {
         ui.ctx().animate_bool_with_time(
             id.with("select"),
@@ -204,21 +199,16 @@ fn choose_button(
     } else {
         if selected { 1. } else { 0. }
     };
-    let bg = base.lerp_to_gamma(badge.color, 0.12 * t);
+    let bg = theme.panel.lerp_to_gamma(badge.color, 0.12 * t);
     let fg = if selected { badge.color } else { theme.text };
-    panel(
-        p,
-        r,
-        5,
-        bg,
-        if hit.has_focus() {
-            theme.accent
-        } else if selected {
-            bg.lerp_to_gamma(badge.color, 0.55)
-        } else {
-            bg
-        },
-    );
+    let edge = if selected {
+        bg.lerp_to_gamma(badge.color, 0.55)
+    } else {
+        bg
+    };
+    let (fill, border) = controls::interaction_tinted(&hit, bg, edge, badge.color);
+    panel(p, r, 5, fill, border);
+    controls::reveal(p, &hit, r);
     let mut area = r.shrink2(vec2(9., 0.));
     if tab {
         let shortcut = Rect::from_center_size(pos2(r.right() - 23., r.center().y), vec2(34., 20.));
@@ -251,9 +241,10 @@ fn cycle(ui: &Ui, id: Id, r: Rect, right: bool) -> bool {
         "Předchozí návrh (↑)"
     };
     hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    if hit.hovered() || hit.has_focus() {
-        ui.painter().rect_filled(r, 5, swatch().field);
-    }
+    let (fill, border) = controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
+    ui.painter()
+        .rect(r, 5, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
+    controls::reveal(ui.painter(), &hit, r);
     let c = r.center();
     let x = if right { 2.5 } else { -2.5 };
     ui.painter().add(Shape::line(

@@ -119,7 +119,7 @@ impl Book {
             ui,
             "Slova se uloží šifrovaně jen do tohoto profilu. Platí pro všechny chaty bez ohledu na velikost písmen.",
         );
-        if self.failed && ui.button("Načíst znovu").clicked() {
+        if self.failed && ui.action_button("Načíst znovu").clicked() {
             self.loaded = false;
             self.failed = false;
             self.load();
@@ -127,13 +127,15 @@ impl Book {
         ui.add_enabled_ui(!self.failed, |ui| {
             ui.horizontal(|ui| {
                 ui.add(
-                    TextEdit::singleline(&mut self.new_word)
-                        .hint_text("Nové slovo")
-                        .char_limit(64)
-                        .desired_width((ui.available_width() - 90.).clamp(72., 280.)),
+                    TextBox::new(&mut self.new_word, 64)
+                        .hint("Nové slovo")
+                        .width((ui.available_width() - 90.).max(72.)),
                 );
                 if ui
-                    .add_enabled(!self.new_word.trim().is_empty(), Button::new("Přidat"))
+                    .add_enabled(
+                        !self.new_word.trim().is_empty(),
+                        controls::secondary("Přidat"),
+                    )
                     .clicked()
                     && self.change(&self.new_word.clone(), true)
                 {
@@ -145,11 +147,17 @@ impl Book {
                     CollapsingHeader::new(format!("Uložená slova · {}", self.words.len()))
                         .id_salt("words")
                         .show(ui, |ui| {
-                            ui.add(
-                                TextEdit::singleline(&mut self.filter)
-                                    .hint_text("Hledat i bez diakritiky…")
-                                    .char_limit(128)
-                                    .desired_width(ui.available_width()),
+                            let (area, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), TEXT_BOX_HEIGHT),
+                                Sense::hover(),
+                            );
+                            search_field(
+                                ui,
+                                area,
+                                &mut self.filter,
+                                "Hledat i bez diakritiky…",
+                                128,
+                                None,
                             );
                             let matches = self.filtered();
                             if matches.is_empty() {
@@ -167,7 +175,7 @@ impl Book {
                                                 vec2((width - 105.).max(60.), 30.),
                                                 Label::new(word).truncate(),
                                             );
-                                            if ui.button("Odebrat").clicked() {
+                                            if ui.action_button("Odebrat").clicked() {
                                                 remove = Some(word.to_owned())
                                             }
                                         });
@@ -190,7 +198,7 @@ impl Book {
             );
             settings_ui::hint(ui,"Četnosti · Hermit Dave, FrequencyWords, OpenSubtitles 2018 · CC BY-SA 4.0. UD Czech CAC a GECCC · CC BY-SA 4.0. Tatoeba · CC BY 2.0 FR. Zdroje, autoři a licence jsou v exportu. Osobní slova se neexportují.");
             if ui
-                .button("Uložit zdrojové soubory slovníku a licenci")
+                .action_button("Uložit zdrojové soubory slovníku a licenci")
                 .clicked()
                 && let Some(path) = crate::files::choose_save("cs_CZ.zip")
             {

@@ -27,9 +27,10 @@ impl BitWave {
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(format!("{status}\nZprávy, hovory i obraz vyžadují šifrování. Kliknutím zobrazíš ověření svých spojení i hlášení ostatních členů."));
         let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
-        if res.hovered() {
-            p.rect_filled(area, radius(6), swatch().field);
-        }
+        res.widget_info(|| WidgetInfo::labeled(WidgetType::Button, res.enabled(), &status));
+        let (fill, edge) = controls::interaction(&res, Color32::TRANSPARENT, Color32::TRANSPARENT);
+        panel(&p, area, 6, fill, edge);
+        controls::reveal(&p, &res, area);
         icon(
             &p,
             area.left_center() + vec2(10., 0.),

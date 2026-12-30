@@ -1,15 +1,22 @@
 use super::*;
 mod attachments;
 mod clipboard;
-pub(super) use clipboard::{private_files, take_shortcut};
-mod klipy_store;
-mod online;
+mod gif_cache;
+mod giphy;
+#[cfg(test)]
+mod playback_tests;
+pub(super) use clipboard::{
+    prefer_media, read as read_clipboard, sequence as clipboard_sequence, take_shortcut,
+};
+pub(super) use gif_cache::clear as clear_gif_cache;
+pub(super) use legacy_media::parse as legacy_caption;
+mod legacy_media;
 use crate::{
     files,
     net::archive::{Cursor, Direction as HistoryDirection, Page, Post, Scan},
     picture::{self, Picture},
 };
-use attachments::Selected;
+pub(super) use attachments::Selected;
 pub(super) use attachments::download_notice;
 use std::{
     io::Read,
@@ -53,9 +60,6 @@ pub(super) struct Panel {
     pub(super) unread: Option<Cursor>,
     pub(super) read_at: Option<Instant>,
     pub(super) at_end: bool,
-    pub(super) emoji: bool,
-    emoji_index: Option<usize>,
-    online: online::Online,
     pub(super) reply: Option<crate::net::archive::Hash>,
     pub(super) focus: bool,
     pub(super) system: bool,
@@ -77,15 +81,27 @@ pub(super) struct Panel {
     pub(super) test_destination: Option<(PathBuf, u64)>,
     zoom: Option<Bytes>,
     opening: Option<mpsc::Receiver<anyhow::Result<Vec<Selected>>>>,
+    pub(super) layouts: rich::Layouts,
+    pub(super) images: ImageCache,
+    pub(super) pause_chat: bool,
+}
+#[derive(Default)]
+pub(super) struct ImageCache {
+    sizes: VecDeque<(std::sync::Weak<Vec<u8>>, Option<[usize; 2]>)>,
     decoding: Option<mpsc::Receiver<Rendered>>,
     cache: VecDeque<Rendered>,
+    // Positions survive a tab change without retaining any pixels or textures.
+    positions: VecDeque<(Id, u64)>,
 }
-struct Rendered {
-    bytes: Bytes,
+pub(super) struct Rendered {
+    pub(super) bytes: Bytes,
     pic: Option<Picture>,
     texture: Option<TextureHandle>,
     frame: usize,
     next: Instant,
+    last_visible: Option<u64>,
+    manual: bool,
+    message: Option<Id>,
 }
 impl Rendered {
     fn new(bytes: Bytes, pic: Option<Picture>) -> Self {
@@ -95,6 +111,9 @@ impl Rendered {
             texture: None,
             frame: 0,
             next: Instant::now(),
+            last_visible: None,
+            manual: false,
+            message: None,
         }
     }
     // Keep total GIF playback time when lowering the preview frame rate.
@@ -109,8 +128,8 @@ impl Rendered {
                 }
                 p.frames.push(f);
             }
-            self.frame = 0;
-            self.next = Instant::now();
+            self.frame /= 2;
+            self.texture = None;
         }
     }
     fn memory(&self) -> usize {
@@ -119,9 +138,12 @@ impl Rendered {
                 p.frames.iter().map(|f| f.pixels.len()).sum::<usize>()
             })
     }
-    fn paint(&mut self, ui: &Ui, r: Rect) -> Rect {
-        self.paint_playing(ui, r, true)
+    pub(super) fn paint_draft(&mut self, ui: &mut Ui, r: Rect, active: bool) -> bool {
+        let active = active && motion::visible(ui, r);
+        let dest = self.paint_playing(ui, r, active);
+        active && ImageCache::play_button(ui, self, dest)
     }
+
     fn paint_playing(&mut self, ui: &Ui, r: Rect, playing: bool) -> Rect {
         let Some(pic) = &mut self.pic else {
             center(
@@ -133,7 +155,34 @@ impl Rendered {
             );
             return r;
         };
+        // Test the fitted image, not its row. A long caption or an empty
+        // letterbox can remain visible after the GIF itself has scrolled out.
+        let [w, h] = pic.size;
+        let size = vec2(w as f32, h as f32);
+        let dest = Rect::from_center_size(
+            r.center(),
+            size * (r.width() / size.x).min(r.height() / size.y),
+        );
+        if !visible_pixels(ui, dest) {
+            return dest;
+        }
+        let playing = playing && motion::visible(ui, dest);
         let now = Instant::now();
+        // egui increments the frame number once per window update, including
+        // updates where scrolling or a different chat skips this image.
+        if pic.frames.len() > 1 {
+            let frame = ui.ctx().cumulative_frame_nr();
+            if self
+                .last_visible
+                .is_some_and(|last| !playing || frame > last.saturating_add(1))
+            {
+                self.manual = true;
+            }
+            if playing {
+                self.last_visible = Some(frame);
+            }
+        }
+        let playing = playing && !self.manual;
         if self.texture.is_none() || (playing && pic.frames.len() > 1 && now >= self.next) {
             if self.texture.is_some() {
                 self.frame = (self.frame + 1) % pic.frames.len();
@@ -155,15 +204,9 @@ impl Rendered {
             pic.frames[0].pixels = Vec::new();
         }
         if playing && pic.frames.len() > 1 {
-            ui.ctx()
-                .request_repaint_after(self.next.saturating_duration_since(now));
+            motion::schedule(ui, self.next.saturating_duration_since(now));
         }
         let tex = self.texture.as_ref().unwrap();
-        let size = tex.size_vec2();
-        let dest = Rect::from_center_size(
-            r.center(),
-            size * (r.width() / size.x).min(r.height() / size.y),
-        );
         ui.painter().image(
             tex.id(),
             dest,
@@ -175,7 +218,7 @@ impl Rendered {
 }
 // Compact each image before decoding the next. A failed selection never
 // replaces earlier drafts or silently sends just part of the selection.
-fn prepare_many<T>(
+pub(super) fn prepare_many<T>(
     items: Vec<T>,
     capacity: usize,
     prepare: impl Fn(T) -> anyhow::Result<Selected>,
@@ -199,17 +242,22 @@ impl Panel {
         self.files = Default::default();
         self.mentions = Default::default();
         self.roster = Default::default();
-        self.read_at = None;
-        self.cache.clear();
-        self.portraits = Default::default();
-        self.room_icons = Default::default();
+        self.park_chat();
         self.zoom = None;
-        self.delivery.close();
-        self.hover = Default::default();
         self.menu = None;
         self.reaction = None;
-        self.emoji = false;
-        self.online = Default::default();
+        self.system = false;
+    }
+
+    // Hide the room while keeping any unsaved edit in its own room.
+    pub(super) fn park_chat(&mut self) {
+        self.read_at = None;
+        self.images.park();
+        self.layouts = Default::default();
+        self.portraits = Default::default();
+        self.room_icons = Default::default();
+        self.delivery.close();
+        self.hover = Default::default();
     }
     pub(super) fn attachment_menu(
         &mut self,
@@ -263,7 +311,7 @@ impl Panel {
     }
 
     pub(super) fn modal_open(&self) -> bool {
-        self.zoom.is_some() || self.emoji
+        self.zoom.is_some()
     }
 
     pub(super) fn has_attachment(&self) -> bool {
@@ -304,7 +352,7 @@ impl Panel {
             self.jump = Some(*id);
         }
         self.history.apply(lines, page);
-        self.cache.retain(|i| {
+        self.images.cache.retain(|i| {
             lines.iter().any(|l| {
                 l.meta
                     .as_ref()
@@ -339,7 +387,139 @@ impl Panel {
             ctx.request_repaint();
         });
     }
-    fn paint(&mut self, ui: &mut Ui, r: Rect, bytes: &Bytes, align_right: bool) -> Rect {
+    fn paint_zoom(&mut self, ui: &mut Ui, r: Rect, bytes: &Bytes) {
+        self.images.paint(ui, r, bytes, false, None, true);
+    }
+}
+fn visible_pixels(ui: &Ui, r: Rect) -> bool {
+    ui.is_rect_visible(r)
+        && r.intersect(ui.clip_rect()).is_positive()
+        && !ui.input(|i| i.viewport().minimized.unwrap_or(false))
+}
+
+impl ImageCache {
+    // Weak keys never pin the attachment in memory after history eviction.
+    pub(super) fn preview_size(&mut self, bytes: &Bytes, limit: Vec2) -> Vec2 {
+        let dims = if let Some((_, size)) = self
+            .sizes
+            .iter()
+            .find(|(weak, _)| weak.as_ptr() == Arc::as_ptr(bytes))
+        {
+            *size
+        } else {
+            let size = crate::picture::preview_size(bytes).ok();
+            self.sizes.retain(|(key, _)| key.strong_count() > 0);
+            if self.sizes.len() >= 96 {
+                self.sizes.pop_front();
+            }
+            self.sizes.push_back((Arc::downgrade(bytes), size));
+            size
+        };
+        let Some([w, h]) = dims else {
+            return limit;
+        };
+        let ratio = w as f32 / h as f32;
+        vec2(limit.x.min(limit.y * ratio), limit.y.min(limit.x / ratio))
+    }
+
+    pub(super) fn park(&mut self) {
+        self.sizes.clear();
+        self.decoding = None;
+        self.cache.clear();
+    }
+
+    fn bind(&self, item: &mut Rendered, id: Id) {
+        if item.message == Some(id) {
+            return;
+        }
+        item.message = Some(id);
+        if let Some((_, time)) = self.positions.iter().find(|(key, _)| *key == id)
+            && let Some(pic) = &item.pic
+            && pic.frames.len() > 1
+        {
+            item.manual = true;
+            let mut elapsed = *time;
+            for (i, frame) in pic.frames.iter().enumerate() {
+                if elapsed < frame.delay {
+                    item.frame = i;
+                    break;
+                }
+                elapsed = elapsed.saturating_sub(frame.delay);
+            }
+        }
+    }
+
+    fn remember(&mut self, item: &Rendered) {
+        if let Some(id) = item.message
+            && item.last_visible.is_some()
+            && let Some(pic) = &item.pic
+            && pic.frames.len() > 1
+        {
+            let elapsed = pic.frames.iter().take(item.frame).map(|s| s.delay).sum();
+            self.positions.retain(|(key, _)| *key != id);
+            if self.positions.len() >= 128 {
+                self.positions.pop_front();
+            }
+            self.positions.push_back((id, elapsed));
+        }
+    }
+
+    // Only the central button restarts a stopped GIF. Keep the surrounding
+    // image available for zoom and avoid dispatching both actions on one click.
+    fn play_button(ui: &mut Ui, item: &mut Rendered, dest: Rect) -> bool {
+        if !item.manual || !visible_pixels(ui, dest) {
+            return false;
+        }
+        let center = dest.center();
+        let side = dest.width().min(dest.height()).clamp(20., 46.);
+        let button = Rect::from_center_size(center, Vec2::splat(side));
+        let id = ui.id().with(("play-gif", item.message));
+        let response = ui
+            .interact(button, id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Přehrát GIF")
+        });
+        let response = response.on_hover_text("Přehrát GIF");
+        let hot = response.hovered() || response.has_focus();
+        let color = if hot { swatch().accent } else { Color32::WHITE };
+        let p = ui.painter();
+        let (fill, border) =
+            controls::interaction(&response, Color32::from_black_alpha(202), Color32::WHITE);
+        p.circle_filled(center, side * 0.49, fill);
+        controls::reveal_circle(p, &response, center, side * 0.49);
+        p.circle_stroke(center, side * 0.47, Stroke::new(1_f32, border));
+        p.add(Shape::convex_polygon(
+            vec![
+                center + vec2(-0.115, -0.2) * side,
+                center + vec2(0.21, 0.) * side,
+                center + vec2(-0.115, 0.2) * side,
+            ],
+            color,
+            Stroke::NONE,
+        ));
+        if response.clicked() {
+            item.manual = false;
+            item.next = Instant::now();
+            ui.ctx().request_repaint();
+            return true;
+        }
+        ui.input(|i| i.pointer.hover_pos().is_some_and(|p| button.contains(p)))
+    }
+
+    pub(super) fn paint(
+        &mut self,
+        ui: &mut Ui,
+        r: Rect,
+        bytes: &Bytes,
+        align_right: bool,
+        message: Option<Id>,
+        playing: bool,
+    ) -> (Rect, bool) {
+        if !visible_pixels(ui, r) {
+            return (r, true);
+        }
+        let playing = playing && motion::visible(ui, r);
         ui.painter().rect_filled(r, radius(7), swatch().bg);
         if let Some(rx) = &self.decoding {
             match rx.try_recv() {
@@ -370,13 +550,19 @@ impl Panel {
                 Err(_) => {}
             }
         }
-        if let Some(i) = self.cache.iter().position(|v| Arc::ptr_eq(&v.bytes, bytes)) {
+        if let Some(i) = self.cache.iter().position(|v| {
+            Arc::ptr_eq(&v.bytes, bytes)
+                && (message.is_none() || v.message.is_none() || message == v.message)
+        }) {
             let mut item = self.cache.remove(i).unwrap();
+            if let Some(id) = message {
+                self.bind(&mut item, id);
+            }
             // Align thumbnails with the caption once the decoder supplies
             // dimensions. The zoom viewer still centers the whole picture.
             let mut r = r;
             if swatch().fluent
-                && self.zoom.is_none()
+                && message.is_some()
                 && let Some(pic) = &item.pic
             {
                 let [w, h] = pic.size;
@@ -387,9 +573,14 @@ impl Panel {
                     r.max.x = r.left() + fit;
                 }
             }
-            let dest = item.paint(ui, r);
+            let dest = item.paint_playing(ui, r, playing);
+            let handled = playing && Self::play_button(ui, &mut item, dest);
+            self.remember(&item);
             self.cache.push_back(item);
-            return dest;
+            return (dest, handled);
+        }
+        if !playing {
+            return (r, true);
         }
         if self.decoding.is_none() {
             let (tx, rx) = mpsc::channel();
@@ -403,14 +594,20 @@ impl Panel {
             });
         }
         center(
-            ui.painter(),
+            &ui.painter().with_clip_rect(r.intersect(ui.clip_rect())),
             r.center(),
-            "Načítám obrázek…",
+            if r.width() > 135. {
+                "Načítám obrázek…"
+            } else {
+                "…"
+            },
             14.,
             swatch().sub,
         );
-        r
+        (r, false)
     }
+}
+impl Panel {
     pub(super) fn thumbnail(
         &mut self,
         ui: &mut Ui,
@@ -422,12 +619,16 @@ impl Panel {
         if self.zoom.is_some() {
             return;
         }
-        let dest = self.paint(ui, r, bytes, align_right);
-        if ui
-            .interact(dest, id, Sense::click())
-            .on_hover_cursor(CursorIcon::ZoomIn)
-            .on_hover_text("Zvětšit obrázek")
-            .clicked()
+        let (dest, handled) =
+            self.images
+                .paint(ui, r, bytes, align_right, Some(id), !self.pause_chat);
+        if !handled
+            && !self.pause_chat
+            && ui
+                .interact(dest, id, Sense::click())
+                .on_hover_cursor(CursorIcon::ZoomIn)
+                .on_hover_text("Zvětšit obrázek")
+                .clicked()
         {
             self.zoom = Some(bytes.clone());
         }
@@ -499,7 +700,10 @@ impl BitWave {
                 && let Some(data) = meta.image.take()
             {
                 meta.details.missing_image = true;
-                self.media.cache.retain(|i| !Arc::ptr_eq(&i.bytes, &data));
+                self.media
+                    .images
+                    .cache
+                    .retain(|i| !Arc::ptr_eq(&i.bytes, &data));
                 if self
                     .media
                     .zoom
@@ -589,12 +793,17 @@ impl BitWave {
 
     // Reading older pages can advance the cursor without reaching the end.
     pub(super) fn chat_visible(&self) -> bool {
-        !self.room_dialog_open()
+        self.alerts.focused && self.chat_exposed()
+    }
+
+    // A visible chat on a second monitor can animate without marking it read.
+    pub(super) fn chat_exposed(&self) -> bool {
+        !self.social.open
+            && !self.room_dialog_open()
             && !self.hub.sidebar.drawer
             && !self.hub.sidebar.sections_expanded
             && !self.members_drawer
             && !self.hub.background
-            && self.alerts.focused
             && !self.alerts.hidden
             && !self.expanded
             && !(self.watching() && self.view.viewer.members)
@@ -635,7 +844,6 @@ impl BitWave {
                 .as_ref()
                 .is_some_and(|m| m.details.id == post.details.id)
         }) {
-            self.media.online.changed(&post);
             let mut next = Line::from(post);
             if let (Some(old), Some(new)) = (&line.meta, &mut next.meta) {
                 if self.media.moving
@@ -653,7 +861,10 @@ impl BitWave {
                 if new.details.deleted
                     && let Some(data) = &old.image
                 {
-                    self.media.cache.retain(|i| !Arc::ptr_eq(&i.bytes, data));
+                    self.media
+                        .images
+                        .cache
+                        .retain(|i| !Arc::ptr_eq(&i.bytes, data));
                     if self
                         .media
                         .zoom
@@ -727,12 +938,16 @@ impl BitWave {
             && !crate::net::media_blocked()
     }
 
-    fn accepts_attachment_shortcut(&self, ui: &Ui) -> bool {
+    fn attachment_target(&self, ui: &Ui) -> bool {
         let draft = ui.make_persistent_id("Napiš zprávu…");
         ui.is_enabled()
             && self.paste_available()
             && self.room_shortcuts_enabled(ui.ctx())
             && ui.memory(|m| m.focused().is_none_or(|id| id == draft))
+    }
+
+    fn accepts_attachment_shortcut(&self, ui: &Ui) -> bool {
+        self.attachment_target(ui)
             // TextEdit handles text and rich selections with a text fallback.
             && ui.input(|i| {
                 i.focused && !i.events.iter().any(|e| matches!(e, eframe::egui::Event::Paste(_)))
@@ -740,6 +955,9 @@ impl BitWave {
     }
 
     pub(super) fn paste_shortcut(&mut self, ui: &Ui, sequence: u32) {
+        if self.attachment_target(ui) && ui.input(|i| i.focused) {
+            prefer_media(ui.ctx(), sequence);
+        }
         if self.accepts_attachment_shortcut(ui) {
             self.media.stage(ui.ctx(), move |capacity| {
                 clipboard::read(sequence, capacity)
@@ -755,12 +973,24 @@ impl BitWave {
         }
     }
 
-    pub(super) fn media_buttons(&mut self, ui: &mut Ui, composer: Rect) {
+    pub(super) fn media_buttons(
+        &mut self,
+        ui: &mut Ui,
+        composer: Rect,
+        layout: &composer::Controls,
+    ) {
         let y = composer.center().y - 20.;
-        let (attach, emoji) = if swatch().fluent {
+        let (attach, emoji) = if layout.compact || swatch().fluent {
+            let side = layout.emoji.min(40.);
             (
-                rect(composer.left() + 3., y, 40., 40.),
-                rect(composer.right() - 95., y, 40., 40.),
+                Rect::from_center_size(
+                    composer.left_center() + vec2(layout.attach / 2., 0.),
+                    Vec2::splat(side),
+                ),
+                Rect::from_center_size(
+                    composer.right_center() - vec2(layout.send + layout.emoji / 2., 0.),
+                    Vec2::splat(side),
+                ),
             )
         } else {
             let attach = rect(composer.right() - 146., y, 40., 40.);
@@ -797,14 +1027,15 @@ impl BitWave {
             if self.media.has_attachment() {
                 "Přidat emoji do popisku"
             } else {
-                "Emoji, GIFy, memy a samolepky"
+                "Emoji a GIFy Windows · Win + ."
             },
             swatch().card,
             swatch().sub,
         ) && !self.media.modal_open()
         {
-            self.media.emoji_index = None;
-            self.media.emoji = true;
+            self.media.system = true;
+            self.media.focus = true;
+            ui.ctx().request_repaint();
         }
     }
     pub(super) fn drop_attachment(&mut self, ctx: &Context) {
@@ -859,16 +1090,14 @@ impl BitWave {
                 Err(_) => {}
             }
         }
-        if self.media.emoji {
-            self.emoji_dialog(ctx);
-        } else if let Some(bytes) = self.media.zoom.clone() {
+        if let Some(bytes) = self.media.zoom.clone() {
             let mut close = false;
             let modal = Self::dialog("image-zoom").show(ctx, |ui| {
                 Self::dialog_style(ui);
                 let (r, _) =
                     ui.allocate_exact_size(ctx.content_rect().size() * 0.78, Sense::hover());
-                self.media.paint(ui, r, &bytes, false);
-                close = ui.button("Zavřít").clicked();
+                self.media.paint_zoom(ui, r, &bytes);
+                close = ui.action_button("Zavřít").clicked();
             });
             if close || modal.should_close() {
                 self.media.zoom = None;
@@ -974,11 +1203,11 @@ impl Offline {
             ui.horizontal(|ui| {
                 ui.heading(&self.title);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    close = ui.button("Zavřít").clicked();
-                    if ui.button("Připnuté").clicked() {
+                    close = ui.action_button("Zavřít").clicked();
+                    if ui.action_button("Připnuté").clicked() {
                         self.media.search.begin(true);
                     }
-                    if ui.button("Hledat").clicked() {
+                    if ui.action_button("Hledat").clicked() {
                         self.media.search.begin(false);
                     }
                 });
@@ -987,8 +1216,8 @@ impl Offline {
             ui.separator();
             if let Some(bytes) = self.media.zoom.clone() {
                 let (r, _) = ui.allocate_exact_size(vec2(area.x, area.y - 95.), Sense::hover());
-                self.media.paint(ui, r, &bytes, false);
-                if ui.button("Zpět na zprávy").clicked() {
+                self.media.paint_zoom(ui, r, &bytes);
+                if ui.action_button("Zpět na zprávy").clicked() {
                     self.media.zoom = None;
                 }
             } else if self.opening {
@@ -1000,6 +1229,7 @@ impl Offline {
             } else if self.lines.is_empty() {
                 ui.label("Na tomto zařízení zatím nejsou uložené zprávy.");
             } else {
+                self.media.pause_chat = self.media.search.open;
                 let scroll = history::show(
                     ui,
                     area.x,

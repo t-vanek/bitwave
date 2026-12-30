@@ -5,7 +5,7 @@ use crate::{
     audio::Soundscape,
     net::{archive::Hash, custom::*},
 };
-use settings_ui::{card, heading, hint};
+use settings_ui::{card, heading, hint, inline_switch, slider, switch};
 use std::sync::Arc;
 mod art;
 mod clips;
@@ -27,12 +27,11 @@ fn sample(i: u8) -> alerts::Cue {
 }
 fn input(ui: &mut Ui, label: &str, v: &mut String, n: usize, lines: usize) {
     ui.label(label);
-    let edit = if lines == 1 {
-        TextEdit::singleline(v)
+    ui.add(if lines == 1 {
+        TextBox::new(v, n)
     } else {
-        TextEdit::multiline(v).desired_rows(lines)
-    };
-    ui.add(edit.char_limit(n).desired_width(f32::INFINITY));
+        TextBox::multiline(v, n, lines)
+    });
 }
 fn color(rgb: [u8; 3]) -> Color32 {
     let c = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
@@ -45,7 +44,7 @@ fn color(rgb: [u8; 3]) -> Color32 {
 fn role_text(ui: &Ui, role: &Role, r: Rect, motion: bool) {
     let mut c = color(role.color);
     if let Some(other) = role.gradient {
-        let f = if motion {
+        let f = if motion && motion::visible(ui, r) {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
             ui.input(|i| 0.5 + 0.5 * (i.time * 2.).sin() as f32)
         } else {
@@ -77,6 +76,7 @@ pub(super) struct Studio {
     loader: art::Loader,
     selected: usize,
     pending: Option<Instant>,
+    pub(super) preview_only: bool,
     pub migrate: bool,
     pub done: bool,
 }
@@ -88,6 +88,29 @@ fn empty(k: Slot) -> Value {
         Slot::Wall => Value::Wall(Default::default()),
         Slot::Pack => Value::Pack(Default::default()),
         Slot::Profile(_) => Value::Profile(Default::default()),
+    }
+}
+fn validation_hint(value: &Value) -> &'static str {
+    match value {
+        Value::Style(s) if s.tag.len() > 4 || !s.tag.bytes().all(|c| c.is_ascii_alphanumeric()) => {
+            "Značka může mít až 4 znaky. Použij jen A–Z, a–z nebo 0–9 bez mezer."
+        }
+        Value::Style(s) if !s.title.is_empty() && !crate::net::valid_title(&s.title) => {
+            "Název v záhlaví může mít až 24 znaků. Odstraň mezery na okrajích a řídicí znaky."
+        }
+        Value::Style(_) => "Zkontroluj ikonu, banner a nastavení motivu místnosti.",
+        Value::Policy(p) if p.members.len() > 128 => {
+            "Vlastní roli můžeš přiřadit nejvýše 128 členům. U ostatních zvol výchozí roli."
+        }
+        Value::Policy(_) => {
+            "Každá role potřebuje jedinečný název o 1 až 24 znacích bez mezer na okrajích. Názvy Zakladatel a Vlastník jsou vyhrazené."
+        }
+        Value::Welcome(_) => "Odstraň řídicí znaky z uvítací karty a zkontroluj pozadí pozvánky.",
+        Value::Wall(_) => "Pozadí chatu se nepodařilo načíst. Vyber jiný obrázek.",
+        Value::Pack(_) => {
+            "Emoji a zvuky potřebují názvy o 1 až 24 znacích bez mezer na okrajích. Vlastní zvuky mohou mít dohromady nejvýše 1 s."
+        }
+        Value::Profile(_) => "Odstraň řídicí znaky z pole „O mně“ a zkontroluj profilový banner.",
     }
 }
 impl Studio {
@@ -162,6 +185,15 @@ impl BitWave {
     }
     pub(super) fn studio_actions(&mut self, ui: &mut Ui) {
         let Some(me) = self.my_room_key() else { return };
+        let profile = self.preferences.editor.studio.active(me) == Some(Slot::Profile(me));
+        let badge_change = profile && self.badge_dirty();
+        let badge_valid = !badge_change
+            || (!self.find.rooms.portrait.busy()
+                && self.me.is_some_and(|id| {
+                    self.room
+                        .checked_name(id, &self.find.rooms.nickname)
+                        .is_ok()
+                }));
         let editor = &mut self.preferences.editor;
         let s = &mut editor.studio;
         if s.pending
@@ -175,20 +207,29 @@ impl BitWave {
         let editable = s.pending.is_none() && !s.loader.busy();
         let save = editable
             && self.media.board.allows(me, k)
-            && s.changed(me)
+            && (s.changed(me) || badge_change)
+            && badge_valid
             && v.valid()
             && self.media.board.id(k) == s.source.id(k)
             && self.media.board.id(Slot::Policy) == s.source.id(Slot::Policy);
         if ui
             .add_enabled(
                 save,
-                Button::new(RichText::new("Zveřejnit").color(swatch().ink))
-                    .fill(swatch().accent)
-                    .min_size(vec2(112., 34.)),
+                settings_ui::primary("Zveřejnit").min_size(vec2(112., TEXT_BOX_HEIGHT)),
             )
             .clicked()
         {
-            let change = s.source.edit(me, v.clone());
+            let change = s.changed(me).then(|| s.source.edit(me, v.clone()));
+            if badge_change && let Err(e) = self.commit_public_profile() {
+                self.preferences.editor.error = Some(e.to_string());
+                return;
+            }
+            let Some(change) = change else {
+                self.close_tabs();
+                return;
+            };
+            let editor = &mut self.preferences.editor;
+            let s = &mut editor.studio;
             if self.session.as_ref().is_some_and(|session| {
                 session
                     .tx
@@ -199,11 +240,22 @@ impl BitWave {
                 editor.error = None;
                 s.done = false;
             } else {
-                editor.error = Some("Změnu se nepodařilo odeslat.".into());
+                editor.error = Some(
+                    if badge_change {
+                        "Jméno nebo obrázek byly odeslány. Zbytek profilu se nepodařilo odeslat."
+                    } else {
+                        "Změnu se nepodařilo odeslat."
+                    }
+                    .into(),
+                );
             }
+            return;
         }
         if ui
-            .add_enabled(editable && s.changed(me), Button::new("Zahodit změny"))
+            .add_enabled(
+                editable && (s.changed(me) || badge_change),
+                controls::secondary("Zahodit změny"),
+            )
             .clicked()
         {
             self.request_room_action(room_settings::Action::Reset);
@@ -214,7 +266,8 @@ impl BitWave {
             ui.label("Čekám na ověření identity…");
             return;
         };
-        let b = &self.media.board;
+        let board = self.media.board.clone();
+        let b = &board;
         let mut s = std::mem::take(&mut self.preferences.editor.studio);
         if s.draft.is_none() || s.source.scope != b.scope {
             s.select(
@@ -235,8 +288,12 @@ impl BitWave {
                 s.source = b.clone();
             }
         }
+        if matches!(k, Slot::Profile(_)) {
+            self.find.rooms.portrait.poll(ui.ctx());
+        }
         let locked = s.pending.is_some() || s.loader.busy();
         let modified = s.changed(me);
+        let badge_dirty = self.badge_dirty();
         if b.owner().is_none() {
             card(ui, |ui| {
                 heading(ui, "Správa vyžaduje ověřeného vlastníka");
@@ -244,10 +301,19 @@ impl BitWave {
                     ui,
                     "Starší místnost nemá důkaz zakladatele nebo se ještě synchronizuje. Nová místnost dostane vlastní pozvánku. Tato místnost i její historie zůstanou beze změny.",
                 );
+                let processing = locked || self.find.rooms.portrait.busy();
+                if processing {
+                    hint(
+                        ui,
+                        "S přípravou nové místnosti počkej na dokončení zpracování.",
+                    );
+                } else if modified || badge_dirty {
+                    hint(ui, "Nejdřív zveřejni nebo zahoď rozepsané změny profilu.");
+                }
                 if ui
                     .add_enabled(
-                        !modified && !locked,
-                        Button::new("Připravit novou spravovanou místnost…"),
+                        !modified && !badge_dirty && !processing,
+                        controls::secondary("Připravit novou spravovanou místnost…"),
                     )
                     .clicked()
                 {
@@ -266,11 +332,8 @@ impl BitWave {
                 "Nastavení se mezitím změnilo. Zkopíruj si rozepsaný text a zvol „Zahodit změny“.",
             );
         } else if !v.valid() {
-            ui.colored_label(
-                ROSE,
-                "Zkontroluj názvy a role. Každá role musí mít jedinečný název.",
-            );
-        } else if modified {
+            ui.colored_label(ROSE, validation_hint(v));
+        } else if modified || (matches!(k, Slot::Profile(_)) && badge_dirty) {
             hint(ui, "Změny uvidí ostatní až po zveřejnění.");
         } else if s.done {
             ui.colored_label(
@@ -291,10 +354,59 @@ impl BitWave {
         if !s.loader.error.is_empty() {
             ui.colored_label(ROSE, &s.loader.error);
         }
+        let single = ui.available_width() < 665.;
+        if single {
+            ui.horizontal(|ui| {
+                if tab_button(ui, 133., "Upravit", !s.preview_only).clicked() {
+                    s.preview_only = false;
+                }
+                if tab_button(ui, 148., "Živý náhled", s.preview_only).clicked() {
+                    s.preview_only = true;
+                }
+            });
+        }
+        if let Value::Policy(policy) = &*v
+            && modified
+        {
+            let original = match b.get(Slot::Policy) {
+                Some(Value::Policy(p)) => p.clone(),
+                _ => Policy::default(),
+            };
+            let mut changes = Vec::new();
+            for (i, role) in policy.roles.iter().enumerate() {
+                let old = original.roles.get(i).map_or(0, |r| r.rights);
+                for (flag, label) in [
+                    (DESIGN, "vzhled"),
+                    (WELCOME, "uvítání"),
+                    (PACK, "emoji a zvuky"),
+                    (SHARE, "sdílení"),
+                ] {
+                    if (old ^ role.rights) & flag != 0 {
+                        changes.push(format!(
+                            "{} {} {label}",
+                            role.name,
+                            if role.rights & flag != 0 { "+" } else { "−" }
+                        ));
+                    }
+                }
+            }
+            for role in original.roles.iter().skip(policy.roles.len()) {
+                changes.push(format!("− role {}", role.name));
+            }
+            if original.default != policy.default {
+                changes.push("Změna výchozí role".into());
+            }
+            if original.members != policy.members {
+                changes.push("Změna přiřazení členů".into());
+            }
+            if !changes.is_empty() {
+                ui.label(format!("Po zveřejnění · {}", changes.join("  ·  ")));
+            }
+        }
         let height = (ui.clip_rect().bottom() - ui.cursor().top() - 6.).max(146.);
         let mut audition = None;
-        let mut badge = false;
-        ui.columns(2, |cols| {
+        ui.columns(if single{1}else{2}, |cols| {
+            if !single||!s.preview_only{
             ScrollArea::vertical()
                 .id_salt(("editor", k))
                 .auto_shrink([false, true])
@@ -303,6 +415,12 @@ impl BitWave {
                     form.set_width((form.available_width() - 10.).max(200.));
                     form.add_enabled_ui(can && s.pending.is_none(), |ui| {
                         card(ui, |ui| {
+                            if matches!(k,Slot::Profile(_)){
+                                heading(ui,"Moje jméno a avatar");
+                                hint(ui,"Členové uvidí nové jméno a avatar i u dřívějších zpráv. Změny profilu se odesílají jednotlivě.");
+                                self.badge_settings(ui);
+                                ui.separator();
+                            }
                             edit_card(
                                 ui,
                                 v,
@@ -312,26 +430,38 @@ impl BitWave {
                                 b.owner(),
                                 &self.media.art,
                             );
-                            if matches!(k, Slot::Profile(_)) {
-                                badge = ui.link("Upravit přezdívku a avatar →").clicked();
-                            }
+
                         });
                     });
                 });
+            }
+            if !single||s.preview_only{
             ScrollArea::vertical()
                 .id_salt(("preview", k))
                 .auto_shrink([false, true])
                 .max_height(height)
-                .show(&mut cols[1], |right| {
+                .show(&mut cols[usize::from(!single)], |right| {
                     right.set_width((right.available_width() - 10.).max(200.));
                     card(right, |ui| {
-                        heading(ui, "Živý náhled");
+                        if !single{heading(ui, "Živý náhled");}
+                        if matches!(k,Slot::Profile(_)){
+                            let (area,_)=ui.allocate_exact_size(Vec2::splat(62.),Sense::hover());
+                            let editor=&self.find.rooms.portrait;
+                            if let Some(texture)=&editor.preview{portraits::paint(ui,area.center(),56.,texture);}
+                            else if editor.change.is_some()||!self.media.portraits.draw(ui,area.center(),56.,self.media.names.avatar(&me)){
+                                avatar(ui.painter(),area.center(),&self.find.rooms.nickname,self.me.unwrap_or_default());
+                            }
+                        }
+                        if k==Slot::Style {hint(ui,&format!("V seznamu · {}",self.find.title));
+                            if let Some(title)=crate::net::public_title(&self.ticket){hint(ui,&format!("Veřejný katalog · {title}"));}
+                            hint(ui,"Záhlaví");
+                        }
                         preview(
                             ui,
                             &self.media.art,
                             v,
                             b,
-                            &self.name,
+                            if matches!(k,Slot::Profile(_)){self.find.rooms.nickname.as_str()}else{&self.name},
                             self.preferences.appearance,
                             self.effects.moving,
                         );
@@ -341,7 +471,7 @@ impl BitWave {
                             if right
                                 .add_enabled(
                                     !self.local.quiet_pack,
-                                    Button::new(format!("Přehrát · {title}")),
+                                    controls::secondary(format!("Přehrát · {title}")),
                                 )
                                 .clicked()
                             {
@@ -349,15 +479,12 @@ impl BitWave {
                             }
                         }
                     }
-                });
+                });}
         });
         if let Some(pcm) = audition {
             self.alerts.play_clip(&pcm);
         }
         self.preferences.editor.studio = s;
-        if badge {
-            self.request_room_action(room_settings::Action::Page(personal::Section::Badge));
-        }
     }
 }
 fn edit_card(
@@ -373,14 +500,14 @@ fn edit_card(
         Value::Style(style) => style_editor(ui, style, loader),
         Value::Welcome(w) => {
             heading(ui, "Uvítací karta");
+            hint(
+                ui,
+                "Noví členové uvidí kartu po ověření vstupu. Kód pozvánky neobsahuje soukromá data.",
+            );
             input(ui, "Popis", &mut w.description, 180, 2);
             input(ui, "Uvítání", &mut w.greeting, 280, 2);
             input(ui, "Pravidla", &mut w.rules, 1200, 4);
             loader.picker(ui, &mut w.image, "Pozadí pozvánky…", true);
-            hint(
-                ui,
-                "Karta se zobrazí po ověření vstupu. Soukromá data se do kódu nevkládají.",
-            );
         }
         Value::Wall(w) => {
             heading(ui, "Pozadí konverzace");
@@ -396,7 +523,7 @@ fn edit_card(
             input(ui, "O mně", &mut profile.about, 240, 4);
             loader.picker(ui, &mut profile.banner, "Profilový banner…", true);
             rgb_choice(ui, "Vlastní barva", &mut profile.color);
-            ui.checkbox(&mut profile.shimmer, "Pulzující zvýraznění");
+            switch(ui, &mut profile.shimmer, "Pulzující zvýraznění");
             let mut tone = profile.chime.map_or(0, |x| x + 1);
             picker(
                 ui,
@@ -409,26 +536,34 @@ fn edit_card(
         Value::Pack(pack) => pack_ui(ui, pack, loader, cache),
     }
 }
+fn choice_row(ui: &mut Ui, label: &str, selected: &str, menu: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - 112.).max(96.);
+        let title = ui.label(label);
+        ui.add_space((ui.available_width() - width).max(0.));
+        settings_ui::combo(label)
+            .width(ui.available_width())
+            .selected_text(selected)
+            .show_ui(ui, menu)
+            .response
+            .labelled_by(title.id);
+    });
+}
 fn picker(ui: &mut Ui, label: &str, v: &mut u8, names: &[&str]) {
-    ui.horizontal_wrapped(|ui| {
-        ui.label(label);
-        ComboBox::from_id_salt(label)
-            .selected_text(names[*v as usize])
-            .show_ui(ui, |ui| {
-                for (i, s) in names.iter().enumerate() {
-                    ui.selectable_value(v, i as u8, *s);
-                }
-            });
+    choice_row(ui, label, names[*v as usize], |ui| {
+        for (i, s) in names.iter().enumerate() {
+            ui.selectable_value(v, i as u8, *s);
+        }
     });
 }
 fn rgb_choice(ui: &mut Ui, label: &str, v: &mut Option<[u8; 3]>) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let mut yes = v.is_some();
-        if ui.checkbox(&mut yes, label).changed() {
+        if inline_switch(ui, &mut yes, label).changed() {
             *v = yes.then_some([110, 225, 199]);
         }
         if let Some(color) = v {
-            ui.color_edit_button_srgb(color);
+            ui.color_edit_button_srgb(color).on_hover_text(label);
         }
     });
 }
@@ -466,7 +601,7 @@ fn style_editor(ui: &mut Ui, s: &mut Style, l: &mut art::Loader) {
     rgb_choice(ui, "Vlastní barva motivu", &mut s.tint);
     use crate::net::history::ambience::{Accent, Pattern, Theme};
     macro_rules! opt {($label:literal,$field:ident,$($v:path=>$name:literal),*)=>{
-        ComboBox::from_label($label).selected_text(match s.$field{None=>"Osobní",$(Some($v)=>$name,)*}).show_ui(ui,|ui|{
+        choice_row(ui,$label,match s.$field{None=>"Osobní",$(Some($v)=>$name,)*},|ui|{
             ui.selectable_value(&mut s.$field,None,"Osobní");
             $(ui.selectable_value(&mut s.$field,Some($v),$name);)*
         });
@@ -480,11 +615,13 @@ fn style_editor(ui: &mut Ui, s: &mut Style, l: &mut art::Loader) {
         ("Rychlost záře", &mut s.speed, 200),
     ] {
         let mut enabled = value.is_some();
-        if ui.checkbox(&mut enabled, name).changed() {
+        let control = switch(ui, &mut enabled, name);
+        if control.changed() {
             *value = enabled.then_some(80);
         }
         if let Some(n) = value {
-            ui.add(Slider::new(n, 0..=max).suffix(" %"));
+            ui.add(slider(Slider::new(n, 0..=max).suffix(" %")))
+                .labelled_by(control.id);
         }
     }
     let mut track = s.ambience.map_or(0, |x| x + 1);
@@ -513,9 +650,9 @@ fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, owner: Option<
     *i = (*i).min(p.roles.len() - 1);
     ui.horizontal_wrapped(|ui| {
         for (n, r) in p.roles.iter().enumerate() {
-            ui.selectable_value(i, n, &r.name);
+            settings_ui::choose(ui, i, n, r.name.as_str());
         }
-        if p.roles.len() < 12 && ui.button("+ Role").clicked() {
+        if p.roles.len() < 12 && ui.action_button("+ Role").clicked() {
             *i = p.roles.len();
             p.roles
                 .push(Role::new("Nová role", "✦", [117, 197, 245], 0));
@@ -525,26 +662,22 @@ fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, owner: Option<
     input(ui, "Název", &mut r.name, 24, 1);
     ui.horizontal(|ui| {
         ui.label("Symbol");
-        ui.add(
-            TextEdit::singleline(&mut r.icon)
-                .char_limit(3)
-                .desired_width(48.),
-        );
+        ui.add(TextBox::new(&mut r.icon, 3).width(68.));
         ui.label("Barva");
         ui.color_edit_button_srgb(&mut r.color);
     });
     rgb_choice(ui, "Přechod", &mut r.gradient);
     ui.add_space(3.);
     heading(ui, "Oprávnění role");
-    ui.spacing_mut().item_spacing.y = 5.;
-    for (flag, name) in [
+    let rights = [
         (DESIGN, "Upravit vzhled a pozadí"),
         (WELCOME, "Spravovat uvítání a pravidla"),
         (PACK, "Spravovat samolepky a zvuky"),
         (SHARE, "Sdílet obrazovku"),
-    ] {
+    ];
+    for (flag, name) in rights {
         let mut yes = r.rights & flag != 0;
-        if ui.checkbox(&mut yes, name).changed() {
+        if switch(ui, &mut yes, name).changed() {
             if yes {
                 r.rights |= flag;
             } else {
@@ -552,7 +685,7 @@ fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, owner: Option<
             }
         }
     }
-    ui.radio_value(&mut p.default, *i as u8, "Výchozí pro nové členy");
+    settings_ui::choose(ui, &mut p.default, *i as u8, "Výchozí pro nové členy");
     if p.roles[p.default as usize].rights & (DESIGN | WELCOME | PACK) != 0 {
         ui.colored_label(ROSE, "Výchozí role dává správu i novým členům.");
     }
@@ -561,7 +694,9 @@ fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, owner: Option<
             ("Výš", i.checked_sub(1)),
             ("Níže", (*i + 1 < p.roles.len()).then_some(*i + 1)),
         ] {
-            if ui.add_enabled(to.is_some(), Button::new(label)).clicked()
+            if ui
+                .add_enabled(to.is_some(), controls::secondary(label))
+                .clicked()
                 && let Some(n) = to
             {
                 p.roles.swap(*i, n);
@@ -580,7 +715,7 @@ fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, owner: Option<
             }
         }
         if ui
-            .add_enabled(*i != p.default as usize, Button::new("Odebrat"))
+            .add_enabled(*i != p.default as usize, controls::secondary("Odebrat"))
             .clicked()
         {
             p.roles.remove(*i);
@@ -625,14 +760,18 @@ fn roles(ui: &mut Ui, p: &mut Policy, i: &mut usize, room: &Room, owner: Option<
                 return;
             }
             let mut selected = p.members.get(&id).copied();
-            ComboBox::from_id_salt("assigned")
-                .selected_text(selected.map_or("Výchozí", |n| p.roles[n as usize].name.as_str()))
+            let role = selected.map_or("Výchozí", |n| p.roles[n as usize].name.as_str());
+            settings_ui::combo("assigned")
+                .width(ui.available_width())
+                .selected_text(role)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut selected, None, "Výchozí");
                     for (n, r) in p.roles.iter().enumerate() {
                         ui.selectable_value(&mut selected, Some(n as u8), &r.name);
                     }
-                });
+                })
+                .response
+                .on_hover_text(role);
             if let Some(v) = selected {
                 p.members.insert(id, v);
             } else {
@@ -648,12 +787,8 @@ fn pack_ui(ui: &mut Ui, p: &mut Pack, loader: &mut art::Loader, cache: &Cache) {
         ui.horizontal(|ui| {
             let (r, _) = ui.allocate_exact_size(Vec2::splat(38.), Sense::hover());
             cache.draw(ui, r, a, false, false, 255);
-            ui.add(
-                TextEdit::singleline(name)
-                    .char_limit(24)
-                    .desired_width(142.),
-            );
-            if ui.small_button("Odebrat").clicked() {
+            ui.add(TextBox::new(name, 24).width((ui.available_width() - 96.).clamp(72., 162.)));
+            if ui.action_button("Odebrat").clicked() {
                 remove = Some(i);
             }
         });
@@ -673,13 +808,9 @@ fn pack_ui(ui: &mut Ui, p: &mut Pack, loader: &mut art::Loader, cache: &Cache) {
     for (i, (label, data)) in p.clips.iter_mut().enumerate() {
         ui.push_id(i, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    TextEdit::singleline(label)
-                        .char_limit(24)
-                        .desired_width(120.),
-                );
+                ui.add(TextBox::new(label, 24).width(140.));
                 ui.label(format!("{} ms", data.len() / 12));
-                if ui.small_button("Odebrat").clicked() {
+                if ui.action_button("Odebrat").clicked() {
                     drop_clip = Some(i);
                 }
             });
@@ -691,12 +822,15 @@ fn pack_ui(ui: &mut Ui, p: &mut Pack, loader: &mut art::Loader, cache: &Cache) {
     let remaining = 12000 - p.clips.iter().map(|(_, data)| data.len()).sum::<usize>();
     hint(
         ui,
-        &format!("WAV · 16bitové PCM · zbývá {} ms z 1 000.", remaining / 12),
+        &format!(
+            "Zbývá {:.2} s · WAV, 16bitové PCM",
+            remaining as f32 / 12000.
+        ),
     );
     if ui
         .add_enabled(
             remaining >= 300 && p.clips.len() < 4,
-            Button::new("Přidat WAV…"),
+            controls::secondary("Přidat WAV…"),
         )
         .clicked()
     {
@@ -712,25 +846,19 @@ fn pack_ui(ui: &mut Ui, p: &mut Pack, loader: &mut art::Loader, cache: &Cache) {
     }
     heading(ui, "Vestavěné zvuky");
     hint(ui, "Výběr pro místní přehrání v kartě místnosti.");
-    Grid::new("sound-picks")
-        .num_columns(2)
-        .spacing(vec2(12., 5.))
-        .show(ui, |ui| {
-            for (i, name) in SAMPLES.iter().enumerate() {
-                let n = i as u8;
-                let mut on = p.sounds.contains(&n);
-                if ui.checkbox(&mut on, *name).changed() {
-                    if on {
-                        p.sounds.push(n);
-                    } else {
-                        p.sounds.retain(|a| *a != n);
-                    }
-                }
-                if i % 2 == 1 {
-                    ui.end_row();
+    settings_ui::switch_columns(ui, |cols| {
+        for (i, name) in SAMPLES.iter().enumerate() {
+            let n = i as u8;
+            let mut on = p.sounds.contains(&n);
+            if switch(&mut cols[i % 2], &mut on, name).changed() {
+                if on {
+                    p.sounds.push(n);
+                } else {
+                    p.sounds.retain(|a| *a != n);
                 }
             }
-        });
+        }
+    });
 }
 fn header(
     ui: &mut Ui,
@@ -770,14 +898,14 @@ fn header(
 fn profile(ui: &mut Ui, cache: &Cache, p: &Profile, name: &str, moving: bool) {
     header(ui, cache, name, &p.banner, None, swatch(), moving);
     let mut tint = p.color.map_or(swatch().accent, color);
-    if p.shimmer && moving {
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.), Sense::hover());
+    if p.shimmer && moving && motion::visible(ui, bar.expand2(vec2(0., 18.))) {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
         tint = tint.lerp_to_gamma(
             Color32::WHITE,
             ui.input(|i| 0.24 + 0.22 * (i.time * 2.).sin() as f32),
         );
     }
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 3.), Sense::hover());
     ui.painter().rect_filled(bar, 1, tint);
     ui.colored_label(tint, RichText::new(name).strong());
     if !p.about.is_empty() {
@@ -841,10 +969,12 @@ fn preview(
             p.rect_filled(r, 0, c.bg);
             let mut tint = c.accent;
             preview_palette(config, || {
-                let phase = (moving && config.animate_aurora && c.acrylic > 0).then(|| {
-                    ui.ctx().request_repaint_after(Duration::from_millis(60));
-                    ui.input(|i| (i.time * s.speed.unwrap_or(100) as f64 / 100.) as f32)
-                });
+                let phase =
+                    (moving && config.animate_aurora && c.acrylic > 0 && motion::visible(ui, side))
+                        .then(|| {
+                            ui.ctx().request_repaint_after(Duration::from_millis(60));
+                            ui.input(|i| (i.time * s.speed.unwrap_or(100) as f64 / 100.) as f32)
+                        });
                 if c.acrylic > 0 {
                     acrylic(ui, side, phase);
                 } else {
@@ -886,14 +1016,7 @@ fn preview(
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 168.), Sense::hover());
             ui.painter().rect_filled(r, 2, swatch().bg);
             cache.draw(ui, r, a, true, moving, 68);
-            text(
-                ui.painter(),
-                r.left() + 10.,
-                r.center().y,
-                "Zpráva na pozadí",
-                16.,
-                swatch().text,
-            );
+            personal::Look::default().preview_messages(ui, r);
         }
         Value::Profile(p) => profile(ui, cache, p, name, moving),
         Value::Policy(p) => {
@@ -960,7 +1083,7 @@ fn resolve(mut config: Appearance, s: &Style) -> Appearance {
     config.animate_aurora &= s.speed != Some(0);
     config
 }
-fn shared_look(mut look: personal::Look, s: &Style) -> personal::Look {
+pub(super) fn shared_look(mut look: personal::Look, s: &Style) -> personal::Look {
     if let Some(theme) = s.theme {
         look.theme = theme;
     }
@@ -981,6 +1104,9 @@ impl BitWave {
     }
     pub(super) fn room_appearance(&self) -> Appearance {
         let base = self.preferences.appearance;
+        if self.social.open {
+            return base;
+        }
         self.shared_style().map_or(base, |s| resolve(base, s))
     }
     pub(super) fn chat_look(&self) -> personal::Look {
@@ -1012,6 +1138,9 @@ impl BitWave {
         self.media.board.profile(id?)?.chime.map(sample)
     }
     pub(super) fn custom_dialog(&mut self, ctx: &Context) {
+        if self.social.open {
+            return;
+        }
         if self.media.welcome_pending
             && self.in_room()
             && !self.room_dialog_open()
@@ -1068,14 +1197,34 @@ impl BitWave {
                         ui.heading(&title);
                     }
                     hint(ui, &format!("V mém seznamu · {}", self.find.title));
-                    copy = ui.button("Kopírovat pozvánku").clicked();
+                    copy = ui.action_button("Kopírovat pozvánku").clicked();
                     if let Some(Value::Pack(pack)) = board.get(Slot::Pack) {
                         heading(ui, "Samolepky a zvuky");
                         ui.horizontal_wrapped(|ui| {
                             for (label, a) in &pack.emoji {
                                 let (area, hit) =
                                     ui.allocate_exact_size(Vec2::splat(48.), Sense::click());
-                                self.media.art.draw(ui, area, a, false, moving, 255);
+                                let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
+                                hit.widget_info(|| {
+                                    WidgetInfo::labeled(WidgetType::Button, hit.enabled(), label)
+                                });
+                                let (fill, edge) = controls::interaction(
+                                    &hit,
+                                    Color32::TRANSPARENT,
+                                    Color32::TRANSPARENT,
+                                );
+                                ui.painter().rect_filled(area, radius(8), fill);
+                                // Let the pressed state show through opaque stickers too.
+                                let pressed = hit.is_pointer_button_down_on() || hit.clicked();
+                                let alpha = if hit.enabled() && pressed { 196 } else { 255 };
+                                self.media.art.draw(ui, area, a, false, moving, alpha);
+                                controls::reveal(ui.painter(), &hit, area);
+                                ui.painter().rect_stroke(
+                                    area,
+                                    radius(8),
+                                    Stroke::new(1.5_f32, edge),
+                                    StrokeKind::Inside,
+                                );
                                 if hit
                                     .on_hover_text(format!("Vložit jako samolepku · {label}"))
                                     .clicked()
@@ -1088,7 +1237,7 @@ impl BitWave {
                             self.media.sticker.as_ref().map(|(name, _)| name.clone())
                         {
                             ui.horizontal(|ui| {
-                                if ui.button(format!("Odeslat · {name}")).clicked()
+                                if ui.action_button(format!("Odeslat · {name}")).clicked()
                                     && let Some((label, data)) = self.media.sticker.take()
                                 {
                                     if self.session.as_ref().is_some_and(|s| {
@@ -1099,7 +1248,7 @@ impl BitWave {
                                         self.error = "Samolepku nelze odeslat.".into();
                                     }
                                 }
-                                if ui.button("Zrušit").clicked() {
+                                if ui.action_button("Zrušit").clicked() {
                                     self.media.sticker = None;
                                 }
                             });
@@ -1107,7 +1256,7 @@ impl BitWave {
                         ui.horizontal_wrapped(|ui| {
                             for (label, data) in &pack.clips {
                                 if ui
-                                    .add_enabled(!self.local.quiet_pack, Button::new(label))
+                                    .add_enabled(!self.local.quiet_pack, controls::secondary(label))
                                     .on_hover_text("Přehrát jen u mě")
                                     .clicked()
                                 {
@@ -1118,7 +1267,7 @@ impl BitWave {
                                 if ui
                                     .add_enabled(
                                         !self.local.quiet_pack,
-                                        Button::new(SAMPLES[n as usize]),
+                                        controls::secondary(SAMPLES[n as usize]),
                                     )
                                     .on_hover_text("Přehrát jen u mě")
                                     .clicked()

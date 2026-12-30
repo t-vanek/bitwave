@@ -79,7 +79,7 @@ impl Cache {
 #[derive(Default)]
 pub(super) struct Editor {
     pub change: Option<Vec<u8>>,
-    preview: Option<TextureHandle>,
+    pub(super) preview: Option<TextureHandle>,
     loading: Option<mpsc::Receiver<anyhow::Result<Vec<u8>>>>,
     error: String,
 }
@@ -166,7 +166,7 @@ impl Editor {
                     if ui
                         .add_enabled(
                             !self.busy(),
-                            Button::new(if present {
+                            controls::secondary(if present {
                                 "Změnit obrázek…"
                             } else {
                                 "Vybrat obrázek…"
@@ -179,7 +179,7 @@ impl Editor {
                     }
                     if present
                         && ui
-                            .add_enabled(!self.busy(), Button::new("Odebrat"))
+                            .add_enabled(!self.busy(), controls::secondary("Odebrat"))
                             .clicked()
                     {
                         self.change = Some(vec![]);

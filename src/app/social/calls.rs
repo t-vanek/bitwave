@@ -177,7 +177,7 @@ impl BitWave {
                 return;
             }
             self.social.call = Some(Direct::new(peer, id, Phase::Incoming));
-            self.alerts.direct_notice(true);
+            self.alerts.direct_notice(peer, true);
             return;
         }
         let Some(call) = &mut self.social.call else {

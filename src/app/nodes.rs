@@ -155,7 +155,7 @@ impl BitWave {
             }
             CollapsingHeader::new("Vlastní TCP uzly").default_open(manual).show(ui,|ui|{
             hint(ui,"Zadejte všichni stejné adresy oddělené čárkou. Nejvýše tři IPv4 adresy nebo domény s volitelným portem. Výchozí port je 42541.");
-            if ui.add_enabled(!connected, TextEdit::singleline(&mut self.nodes.tcp).hint_text("Prázdné pole · automatický výběr").desired_width(f32::INFINITY).char_limit(780)).changed(){self.find.browser=None;}
+            if ui.add_enabled(!connected, TextBox::new(&mut self.nodes.tcp, 780).hint("Prázdné pole · automatický výběr")).changed(){self.find.browser=None;}
         });
         });
         card(ui, |ui| {
@@ -165,20 +165,21 @@ impl BitWave {
             let opts=&mut self.nodes.options;
             ui.label("STUN · až 4 adresy host:port oddělené čárkou. Prázdné pole zkusí Cloudflare a při výpadku Google. Pro vypnutí zadej off.");
             let enabled=!connected;
-            if ui.add_enabled(enabled,TextEdit::singleline(&mut opts.stun).desired_width(500.).char_limit(1040)).changed(){self.find.browser=None;}
+            if connected {hint(ui,"Pro změnu síťových parametrů nejprve opusť všechny připojené místnosti.");}
+            if ui.add_enabled(enabled, TextBox::new(&mut opts.stun, 1040)).changed(){self.find.browser=None;}
             if !opts.stun.trim().is_empty() && autonet::stun(&opts.stun).is_err(){ui.colored_label(ROSE,"Neplatný seznam. STUN nebude k dispozici.");}
             ui.label("Vstupní uzly DHT · až 8 adres IPv4:port oddělených čárkou. Prázdné pole ponechá veřejné výchozí uzly.");
-            if ui.add_enabled(enabled,TextEdit::singleline(&mut opts.bootstrap).desired_width(500.).char_limit(200)).changed(){self.find.browser=None;}
+            if ui.add_enabled(enabled, TextBox::new(&mut opts.bootstrap, 200)).changed(){self.find.browser=None;}
             if autonet::bootstrap(&opts.bootstrap).is_err(){ui.colored_label(ROSE,"Neplatné kontakty. DHT nebude k dispozici.");}
             ui.label("Nastavení STUN a vstupních uzlů DHT v proměnných prostředí má přednost. Změny platí po zavření nastavení pro nové připojení.");
-            ui.add_enabled(enabled,Checkbox::new(&mut opts.mapping,"Povolit dočasné mapování UDP portu přes PCP / NAT-PMP"));
+            ui.add_enabled_ui(enabled, |ui| switch(ui, &mut opts.mapping,"Povolit dočasné mapování UDP portu přes PCP / NAT-PMP"));
             ui.label("Router může zpřístupnit UDP port místnosti z internetu. Týká se jen přímého spojení, pravidla firewallu se nemění.");
         });
             ui.collapsing("Provoz vstupního uzlu DHT",|ui|{
             ui.label("Uzel odpovídá na veřejné požadavky Mainline na UDP 42542 a používá výše zadané kontakty. Spouští se jen ručně.");
             if self.nodes.seed.is_some(){
-                if ui.button("Zastavit uzel DHT").clicked(){self.nodes.seed=None;}
-            }else if ui.button("Spustit vstupní uzel DHT").clicked(){
+                if ui.action_button("Zastavit uzel DHT").clicked(){self.nodes.seed=None;}
+            }else if ui.action_button("Spustit vstupní uzel DHT").clicked(){
                 match crate::net::autonet::start_seed(&self.nodes.options.bootstrap){
                     Ok(seed)=>{self.nodes.seed=Some(seed);self.nodes.seed_error=None;}
                     Err(e)=>self.nodes.seed_error=Some(e.to_string()),
@@ -197,7 +198,7 @@ impl BitWave {
         if let Some(service) = &self.nodes.service {
             ui.label(service.status());
             if ui
-                .button(if service.active() {
+                .action_button(if service.active() {
                     "Zastavit uzel"
                 } else {
                     "Zavřít hlášení"
@@ -206,9 +207,9 @@ impl BitWave {
             {
                 self.nodes.service = None;
             }
-        } else if ui.button("Spustit TCP uzel bez zveřejnění v DHT").clicked() {
+        } else if ui.action_button("Spustit TCP uzel bez zveřejnění v DHT").clicked() {
             self.nodes.service = Some(Service::start(false));
-        } else if ui.button("Zveřejnit adresu a spustit uzel").clicked() {
+        } else if ui.action_button("Zveřejnit adresu a spustit uzel").clicked() {
             self.nodes.service = Some(Service::start(true));
         }
         });

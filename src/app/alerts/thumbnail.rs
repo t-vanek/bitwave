@@ -117,6 +117,8 @@ impl BitWave {
                 }
             }
             if self.in_room()
+                && !self.social.open
+                && self.role_allows_share()
                 && remote.is_none()
                 && !self.room.reconnecting
                 && self.room.sharing.is_none()
@@ -186,16 +188,18 @@ impl BitWave {
             Tool::Inbox => self.alerts.center_open = true,
             Tool::Unread => {
                 if let Some(target) = self.unread_target() {
-                    self.alerts.read_latest(Some(target));
+                    self.alerts.read_latest(target, Kind::Message);
                     self.follow_notice(target);
                 }
             }
-            Tool::Friends => self.open_friends(self.private_unread() != 0),
+            Tool::Friends => self.open_people(),
             Tool::OpenRoom => self.hub.jump(old.owner),
             Tool::Join => self.listen_to_room(false),
             Tool::Answer => {
                 self.answer_direct();
-                self.alerts.social_jump = true;
+                if let Some(peer) = self.direct_peer() {
+                    self.follow_notice(Target::Social(DirectCall(peer)));
+                }
             }
             Tool::Decline | Tool::Cancel => self.finish_direct(true),
             Tool::HangUp if self.social.call.is_some() => self.finish_direct(true),

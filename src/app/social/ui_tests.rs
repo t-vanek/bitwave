@@ -1,4 +1,4 @@
-//! Render the real modal at the minimum desktop size. No app polling, sessions
+//! Render the inline page at the minimum desktop size. No app polling
 //! or live profiles: Book::save validates in memory under cfg(test).
 use super::*;
 use eframe::egui::Event as E;
@@ -36,9 +36,13 @@ impl Desktop {
         };
         self.ctx.run(input, |ctx| {
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                self.app.social_button(ui, rect(260., 23., 116., 34.));
+                if self.app.social.open {
+                    self.app.people_page(ui);
+                } else {
+                    self.app.social_button(ui, rect(260., 23., 210., 34.));
+                }
             });
-            self.app.social_ui(ctx);
+            self.app.notices(ctx);
         })
     }
 
@@ -64,12 +68,13 @@ impl Desktop {
 
     #[track_caller]
     fn click(&mut self, label: &str) {
-        let pos = if label == "Zavřít" {
-            pos2(803., 52.)
-        } else {
-            self.label(label)
-        };
+        let pos = self.label(label);
         self.click_at(pos);
+    }
+
+    fn back_to_room(&mut self) {
+        self.click_at(pos2(89., 29.));
+        assert!(!self.app.social.open);
     }
 
     fn click_at(&mut self, pos: Pos2) {
@@ -91,7 +96,7 @@ impl Desktop {
 #[test]
 fn minimum_window_edits_status_and_changes_do_not_disturb() {
     let mut desktop = Desktop::new(1);
-    desktop.click("Přátelé");
+    desktop.click("Přátelé a zprávy");
     assert!(desktop.app.social.open);
     desktop.click("Moje zpráva pro přátele");
     desktop.frame(vec![E::Text("Na schůzce".into())]);
@@ -110,15 +115,14 @@ fn minimum_window_edits_status_and_changes_do_not_disturb() {
         desktop.app.social.presence(),
         Signal::Presence(Presence::Invisible, String::new())
     );
-    desktop.click("Zavřít");
-    assert!(!desktop.app.social.open);
+    desktop.back_to_room();
 }
 
 #[test]
 fn minimum_window_sends_and_accepts_a_friend_request() {
     let mut anna = Desktop::new(1);
     let mut bob = Desktop::new(2);
-    anna.click("Přátelé");
+    anna.click("Přátelé a zprávy");
     anna.click("Poslat žádost");
     anna.label("Znovu poslat");
     anna.label("Zrušit žádost");
@@ -127,7 +131,7 @@ fn minimum_window_sends_and_accepts_a_friend_request() {
     let token = request.secret;
 
     bob.app.room_signal(ANNA, Signal::Offer(token));
-    bob.click("Přátelé · 1");
+    bob.click("Přátelé a zprávy");
     bob.label("Odmítnout");
     bob.click("Přijmout");
     let accepted = &bob.app.social.book.people[&ANNA];
@@ -138,13 +142,65 @@ fn minimum_window_sends_and_accepts_a_friend_request() {
     anna.app.room_signal(BOB, Signal::Accept(accepted.secret));
     assert!(anna.app.social.book.people[&BOB].relation == Relation::Friend);
     for desktop in [&mut anna, &mut bob] {
-        desktop.click("Zavřít");
-        assert!(!desktop.app.social.open);
+        desktop.back_to_room();
         assert!(desktop.app.social.links.is_empty());
     }
 }
 
 impl BitWave {
+    pub(in crate::app) fn active_direct_fixture() -> Self {
+        let mut app = Self::direct_fixture();
+        app.direct_signal(BOB, Some(Signal::Ring(77)));
+        app.social.call.as_mut().unwrap().phase = Phase::Active;
+        app.leave_people();
+        app
+    }
+
+    pub(in crate::app) fn people_fixture() -> Self {
+        let mut app = Self::direct_fixture();
+        for (id, name, relation) in [
+            (3, "Klára", Relation::Friend),
+            (4, "Matěj", Relation::Friend),
+            (5, "Tereza", Relation::Incoming),
+            (6, "Jakub", Relation::Sent),
+        ] {
+            app.social.book.people.insert(
+                [id; 32],
+                Contact {
+                    name: name.into(),
+                    secret: rand::random(),
+                    relation,
+                },
+            );
+        }
+        app.ensure_links();
+        let stamp = app.social.links[&BOB].messages.back().unwrap().stamp;
+        for (id, name, body, age) in [
+            (3, "Klára", "Připojím se v osm.", 2),
+            (4, "Matěj", "Díky za fotky!", 43),
+        ] {
+            let key = [id; 32];
+            let chat = app.social.links.get_mut(&key).unwrap();
+            chat.unread = u32::from(id == 3);
+            chat.messages.push_back(crate::net::archive::Post {
+                details: crate::net::archive::Details {
+                    id: key,
+                    ..Default::default()
+                },
+                name: name.into(),
+                key,
+                stamp: stamp - 60_000 * age,
+                body: body.into(),
+                image: None,
+                mine: false,
+                historical: false,
+            });
+        }
+        app.open_friends(false);
+        app.social.choose(BOB);
+        app
+    }
+
     pub(in crate::app) fn direct_fixture() -> Self {
         use crate::net::{
             archive::{Details, Post},
@@ -235,8 +291,253 @@ fn private_desktop() -> Desktop {
     );
     app.ensure_links();
     app.draft = "Veřejný koncept".into();
-    desktop.click("Přátelé");
+    desktop.click("Přátelé a zprávy");
+    desktop.click("Napsat");
     desktop
+}
+
+#[test]
+fn pencil_selects_only_friends_and_opens_their_editor_directly() {
+    let mut desktop = private_desktop();
+    desktop.app.alerts.private = false;
+    for (id, name, relation) in [
+        (3, "Žaneta", Relation::Friend),
+        (4, "Evžen", Relation::Incoming),
+    ] {
+        desktop.app.social.book.people.insert(
+            [id; 32],
+            Contact {
+                name: name.into(),
+                secret: [id; 24],
+                relation,
+            },
+        );
+    }
+    desktop.app.ensure_links();
+    desktop.app.social.links.get_mut(&BOB).unwrap().draft = "Rozepsáno".into();
+    let y = desktop.label("Hledat podle jména").y;
+    let pencil = pos2(rooms::lobby_width(860.) - 12. - TEXT_BOX_HEIGHT * 0.5, y);
+    desktop.click_at(pencil);
+    desktop.label("Nová zpráva");
+    assert!(desktop.app.social.conversations);
+    assert_eq!(desktop.app.exposed_conversation(), None);
+    assert!(desktop.app.quick_conversation().is_none());
+    desktop.app.social.route_paste(Some(42));
+    assert!(desktop.app.social.paste.is_none());
+    desktop.label("Bob");
+    desktop.label("Žaneta");
+    let contains = |frame: FullOutput, text: &str| {
+        frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(label) if label.galley.text() == text))
+    };
+    assert!(!contains(desktop.frame(vec![]), "Evžen"));
+    desktop.frame(vec![E::Text("zane".into())]);
+    assert!(!contains(desktop.frame(vec![]), "Bob"));
+    desktop.click("Žaneta");
+    assert!(desktop.app.social.conversations);
+    assert_eq!(desktop.app.exposed_conversation(), Some([3; 32]));
+    desktop.frame(vec![E::Text("První zpráva".into())]);
+    assert_eq!(desktop.app.social.links[&[3; 32]].draft, "První zpráva");
+    assert_eq!(desktop.app.social.links[&BOB].draft, "Rozepsáno");
+}
+
+#[test]
+fn enter_confirms_only_one_matching_recipient_and_never_sends_the_draft() {
+    let mut desktop = private_desktop();
+    desktop.app.alerts.private = false;
+    desktop.app.social.links.get_mut(&BOB).unwrap().draft = "Rozepsáno".into();
+    let y = desktop.label("Hledat podle jména").y;
+    desktop.click_at(pos2(
+        rooms::lobby_width(860.) - 12. - TEXT_BOX_HEIGHT * 0.5,
+        y,
+    ));
+    desktop.frame(vec![E::Text("bob".into())]);
+    desktop.frame(vec![E::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert_eq!(desktop.app.exposed_conversation(), Some(BOB));
+    assert_eq!(desktop.app.social.links[&BOB].draft, "Rozepsáno");
+    assert!(desktop.app.social.links[&BOB].messages.is_empty());
+}
+
+#[test]
+fn escape_from_recipient_picker_restores_conversation_and_filter() {
+    let mut desktop = private_desktop();
+    let y = desktop.label("Hledat podle jména").y;
+    desktop.app.social.query = "Bob".into();
+    desktop.click_at(pos2(
+        rooms::lobby_width(860.) - 12. - TEXT_BOX_HEIGHT * 0.5,
+        y,
+    ));
+    desktop.label("Nová zpráva");
+    desktop.frame(vec![E::Key {
+        key: Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(desktop.app.social.open && desktop.app.social.recipient_query.is_none());
+    assert_eq!(desktop.app.social.query, "Bob");
+    assert_eq!(desktop.app.exposed_conversation(), Some(BOB));
+}
+
+#[test]
+fn incoming_call_keeps_people_tabs_and_search_in_place() {
+    let mut desktop = private_desktop();
+    let tabs = desktop.label("Zprávy");
+    let search = desktop.label("Hledat podle jména");
+    desktop.app.social.links.get_mut(&BOB).unwrap().connected = true;
+    desktop.app.direct_signal(BOB, Some(Signal::Ring(77)));
+    assert_eq!(tabs, desktop.label("Zprávy"));
+    assert_eq!(search, desktop.label("Hledat podle jména"));
+    assert!(desktop.label("Volá Bob").x > rooms::lobby_width(860.));
+    desktop.label("Přijmout");
+    desktop.click("Odmítnout");
+    assert!(desktop.app.social.call.is_none());
+    assert_eq!(search, desktop.label("Hledat podle jména"));
+}
+
+#[test]
+fn friends_is_a_profile_and_never_opens_or_reads_a_chat_implicitly() {
+    let mut desktop = private_desktop();
+    desktop.app.alerts.focused = true;
+    desktop.click("Soukromá zpráva…");
+    desktop.frame(vec![E::Text("Rozepsáno jen pro Boba".into())]);
+    desktop.click("Přátelé");
+    desktop.app.social.links.get_mut(&BOB).unwrap().unread = 3;
+    desktop.label("Napsat");
+    assert!(desktop.ctx.memory(|m| m.top_modal_layer().is_none()));
+    assert_eq!(desktop.app.exposed_conversation(), None);
+    assert_eq!(desktop.app.social.route_paste(Some(42)), None);
+    assert!(desktop.app.social.paste.is_none());
+    desktop.click("Zprávy");
+    desktop.label("Vyber konverzaci");
+    assert_eq!(desktop.app.private_unread(), 3);
+    desktop.click("Bob");
+    desktop.label("Rozepsáno jen pro Boba");
+    assert_eq!(desktop.app.private_unread(), 0);
+    assert_eq!(desktop.app.exposed_conversation(), Some(BOB));
+    desktop.back_to_room();
+    assert_eq!(desktop.app.draft, "Veřejný koncept");
+    desktop.app.social.links.get_mut(&BOB).unwrap().unread = 2;
+    desktop.app.open_people();
+    desktop.label("Vyber konverzaci");
+    assert_eq!(desktop.app.private_unread(), 2);
+    assert_eq!(
+        desktop.app.social.links[&BOB].draft,
+        "Rozepsáno jen pro Boba"
+    );
+}
+
+#[test]
+fn notices_select_the_right_person_and_only_messages_open_chat() {
+    let mut desktop = private_desktop();
+    let eva = [3; 32];
+    let app = &mut desktop.app;
+    app.social.book.people.insert(
+        eva,
+        Contact {
+            name: "Eva".into(),
+            secret: rand::random(),
+            relation: Relation::Friend,
+        },
+    );
+    app.ensure_links();
+    app.alerts.private = false;
+    app.alerts.focused = true;
+    app.alerts.prefs.previews = false;
+    app.social.links.get_mut(&BOB).unwrap().unread = 2;
+    app.social.links.get_mut(&eva).unwrap().unread = 1;
+    app.open_friends(false);
+    app.social.choose(BOB);
+    app.media.search.open = true;
+    app.alerts.direct_notice(eva, true);
+    desktop.click("Příchozí hovor");
+    desktop.app.poll_social_notice();
+    desktop.label("Napsat");
+    assert_eq!(desktop.app.social.chosen, Some(eva));
+    assert!(!desktop.app.social.conversations);
+    assert_eq!(desktop.app.private_unread(), 3);
+    desktop.app.alerts.stop_direct_ring();
+    desktop.app.alerts.direct_notice(eva, false);
+    desktop.click("Nová soukromá zpráva");
+    desktop.app.poll_social_notice();
+    desktop.label("Soukromá zpráva…");
+    assert_eq!(desktop.app.exposed_conversation(), Some(eva));
+    assert_eq!(desktop.app.private_unread_for(BOB), 2);
+    assert_eq!(desktop.app.private_unread_for(eva), 0);
+    desktop.back_to_room();
+    assert!(desktop.app.media.search.open);
+}
+
+#[test]
+fn a_new_request_reveals_its_own_profile_without_opening_a_chat() {
+    let mut desktop = private_desktop();
+    let app = &mut desktop.app;
+    app.alerts.private = false;
+    app.alerts.focused = true;
+    app.open_friends(false);
+    app.social.choose(BOB);
+    for id in 3..=17 {
+        app.social.book.people.insert(
+            [id; 32],
+            Contact {
+                name: format!("Příchozí {id:02}"),
+                secret: [id; 24],
+                relation: Relation::Incoming,
+            },
+        );
+    }
+    app.alerts.friend_request_notice([17; 32]);
+    desktop.click("Nová žádost o přátelství");
+    desktop.app.poll_social_notice();
+    assert_eq!(desktop.app.social.chosen, Some([17; 32]));
+    assert!(!desktop.app.social.conversations);
+    desktop.label("Přijmout");
+    assert_eq!(desktop.app.friend_requests(), 15);
+}
+
+#[test]
+fn dialog_focus_and_minimization_protect_private_unread() {
+    let mut desktop = private_desktop();
+    desktop.app.social.links.get_mut(&BOB).unwrap().unread = 2;
+    desktop.app.alerts.focused = true;
+    for i in 0..6 {
+        desktop.app.quick.open = i == 0;
+        desktop.app.alerts.center_open = i == 1;
+        desktop.app.downloads_open = i == 2;
+        desktop.app.was_minimized = i == 3;
+        desktop.app.preferences.tab = (i == 4).then_some(Tab::General);
+        desktop.app.alerts.focused = i != 5;
+        desktop.frame(vec![]);
+        assert_eq!(desktop.app.private_unread(), 2);
+    }
+    desktop.app.alerts.focused = true;
+    desktop.frame(vec![]);
+    assert_eq!(desktop.app.private_unread(), 0);
+}
+
+#[test]
+fn only_the_selected_tab_is_restored_from_preferences() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("media.json");
+    let mut desktop = private_desktop();
+    desktop.app.read_media(path.clone());
+    desktop.app.open_friends(false);
+    desktop.app.quick_message(BOB);
+    let mut app = BitWave::default();
+    app.read_media(path);
+    assert!(!app.social.open);
+    app.open_people();
+    assert!(app.social.conversations);
+    assert!(app.social.chosen.is_none() && app.social.query.is_empty());
 }
 
 #[test]
@@ -260,8 +561,18 @@ fn private_drop_uses_only_the_open_chat_and_cannot_consume_a_room_paste() {
             dropped_files: files,
             ..Default::default()
         },
-        |ctx| desktop.app.social_ui(ctx),
+        |ctx| {
+            CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| desktop.app.people_page(ui));
+        },
     );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while desktop.app.social.links[&BOB].opening.is_some() {
+        desktop.app.poll_social(&desktop.ctx);
+        assert!(Instant::now() < deadline, "private drop timeout");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     desktop.label("Dopis.txt");
     desktop.label("Výlet.mp4");
     assert_eq!(desktop.app.social.links[&BOB].attachment.count(), 2);
@@ -272,6 +583,110 @@ fn private_drop_uses_only_the_open_chat_and_cannot_consume_a_room_paste() {
     desktop.app.social.open = false;
     assert_eq!(desktop.app.social.route_paste(Some(43)), Some(43));
     assert!(desktop.app.social.paste.is_none());
+}
+
+#[test]
+fn private_square_photo_width_follows_image_on_both_sides() {
+    let mut desktop = Desktop {
+        ctx: Context::default(),
+        app: BitWave::direct_fixture(),
+    };
+    let mut right = Vec::new();
+    for mine in [false, true] {
+        let chat = desktop.app.social.links.get_mut(&BOB).unwrap();
+        let mut post = chat.messages.pop_front().unwrap();
+        chat.messages.clear();
+        post.mine = mine;
+        post.key = if mine { ANNA } else { BOB };
+        post.body.clear();
+        post.image = Some(std::sync::Arc::new(crate::picture::square_gif()));
+        chat.messages.push_back(post);
+        for _ in 0..4 {
+            desktop.frame(vec![]);
+        }
+        let out = desktop.frame(vec![]);
+        let rects: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| {
+                if let Shape::Rect(r) = &s.shape {
+                    Some(r)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let photo = rects
+            .iter()
+            .find(|r| {
+                // The modal fade changes its opacity. Compare the geometry,
+                // including the actual left/right padding, independently of color.
+                (r.rect.width() - r.rect.height()).abs() < 1. && r.rect.height() > 80.
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "private photo, mine={mine}, rectangles={:?}",
+                    rects.iter().map(|r| r.rect).collect::<Vec<_>>()
+                )
+            })
+            .rect;
+        let tile = rects
+            .iter()
+            .find(|r| {
+                r.rect.contains_rect(photo) && (r.rect.width() - photo.width() - 24.).abs() < 1.
+            })
+            .expect("tight private bubble")
+            .rect;
+        assert!(
+            (tile.left() + 12. - photo.left()).abs() < 1.
+                && (tile.right() - 12. - photo.right()).abs() < 1.
+        );
+        right.push(tile.right());
+    }
+    assert!(right[1] > right[0]);
+}
+
+#[test]
+fn private_gif_sends_inline_with_caption_and_keeps_animation() {
+    let mut desktop = private_desktop();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Animace.gif");
+    std::fs::write(&path, crate::picture::fixture(true)).unwrap();
+    let chat = desktop.app.social.links.get_mut(&BOB).unwrap();
+    chat.prepare_files(&desktop.ctx, vec![path]);
+    chat.draft = "Moje animace".into();
+    let end = Instant::now() + Duration::from_secs(10);
+    while desktop.app.social.links[&BOB].opening.is_some() {
+        desktop.app.poll_social(&desktop.ctx);
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    desktop.label("Animace.gif");
+    desktop.click("Odeslat obrázek");
+    loop {
+        desktop.app.poll_social(&desktop.ctx);
+        let chat = &desktop.app.social.links[&BOB];
+        assert!(
+            chat.failure.is_none() && chat.problem.is_empty(),
+            "{}",
+            chat.problem
+        );
+        if let Some(m) = chat.messages.iter().find(|m| m.body == "Moje animace") {
+            assert!(m.details.file.is_none());
+            assert_eq!(
+                crate::picture::decode(m.image.as_ref().unwrap())
+                    .unwrap()
+                    .frames
+                    .len(),
+                2
+            );
+            break;
+        }
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    desktop.label("Moje animace");
+    assert_eq!(desktop.app.draft, "Veřejný koncept");
 }
 
 #[test]
@@ -344,7 +759,7 @@ fn private_attachment_needs_confirmation_and_keeps_drafts_separate() {
     desktop.label("Do přesunutí");
     assert!(matches!(
         &desktop.app.social.links[&BOB].attachment,
-        attachments::Attachment::Pending { files, .. } if files[0].lifetime.original_only()
+        attachments::Attachment::Pending { files, .. } if matches!(&files[0], media::Selected::File{lifetime,..} if lifetime.original_only())
     ));
     desktop.label("Odeslat soubor");
     desktop.click("Popisek (nepovinný)…");
@@ -499,6 +914,7 @@ fn private_author_can_stop_a_file_offline_without_losing_a_draft() {
     desktop.label("Ukončit sdílení souboru?");
     desktop.label("Stažené kopie příjemci zůstanou.");
     desktop.click("Zpět");
+    assert!(desktop.app.social.open && desktop.app.social.conversations);
     assert_eq!(desktop.app.social.stopping, None);
     desktop.click("Ukončit sdílení");
     desktop.label("Poznámky.txt");
@@ -572,6 +988,33 @@ fn private_predictions_are_isolated_and_never_sent_by_tab() {
 }
 
 #[test]
+fn private_blank_enter_keeps_placeholder_and_allows_paragraphs_after_text() {
+    let mut desktop = private_desktop();
+    desktop.click("Soukromá zpráva…");
+    let initial = desktop.label("Soukromá zpráva…");
+    let enter = || {
+        [true, false]
+            .map(|pressed| E::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            })
+            .to_vec()
+    };
+    desktop.frame(enter());
+    assert!(desktop.app.social.links[&BOB].draft.is_empty());
+    assert_eq!(desktop.label("Soukromá zpráva…"), initial);
+    desktop.frame(vec![E::Text("První".into())]);
+    desktop.frame(enter());
+    desktop.frame(enter());
+    desktop.frame(vec![E::Text("Druhý".into())]);
+    assert_eq!(desktop.app.social.links[&BOB].draft, "První\n\nDruhý");
+    assert_eq!(desktop.app.draft, "Veřejný koncept");
+}
+
+#[test]
 fn private_composer_sends_only_to_the_pair_while_offline() {
     let mut desktop = private_desktop();
     desktop.click("Soukromá zpráva…");
@@ -582,7 +1025,7 @@ fn private_composer_sends_only_to_the_pair_while_offline() {
         physical_key: None,
         pressed: true,
         repeat: false,
-        modifiers: Modifiers::NONE,
+        modifiers: Modifiers::CTRL,
     }]);
     assert_eq!(desktop.app.social.links[&BOB].draft, "Jen pro Boba\n");
     desktop.frame(vec![
@@ -591,7 +1034,7 @@ fn private_composer_sends_only_to_the_pair_while_offline() {
             physical_key: None,
             pressed: false,
             repeat: false,
-            modifiers: Modifiers::NONE,
+            modifiers: Modifiers::CTRL,
         },
         E::Paste("\r\nDruhý odstavec".into()),
     ]);
@@ -604,7 +1047,7 @@ fn private_composer_sends_only_to_the_pair_while_offline() {
         physical_key: None,
         pressed: true,
         repeat: false,
-        modifiers: Modifiers::CTRL,
+        modifiers: Modifiers::NONE,
     }]);
     let end = Instant::now() + Duration::from_secs(8);
     loop {

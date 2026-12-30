@@ -1,9 +1,11 @@
 mod desktop;
 mod inbox;
-mod settings;
+pub(super) mod settings;
 mod sounds;
 mod thumbnail;
 use super::*;
+use crate::net::social::Profile;
+use SocialTarget::{Direct, DirectCall, Request};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 pub(super) use sounds::Cue;
 
@@ -26,7 +28,13 @@ pub(super) enum Kind {
 enum Target {
     Updates,
     Room(u64),
-    Friends,
+    Social(SocialTarget),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SocialTarget {
+    Direct(Profile),
+    DirectCall(Profile),
+    Request(Profile),
 }
 struct Toast {
     target: Target,
@@ -47,7 +55,7 @@ pub(super) struct Alerts {
     ringing: Option<(Target, Instant)>,
     pub(super) unread_mentions: u32,
     pub(super) quiet: bool,
-    pub(super) social_jump: bool,
+    social_jump: Option<SocialTarget>,
     pub attached: bool,
     pub private: bool,
     pub focused: bool,
@@ -55,9 +63,9 @@ pub(super) struct Alerts {
     pub hidden: bool,
     pub prefs: settings::Preferences,
     pub requested: bool,
-    dirty: bool,
+    pub(super) dirty: bool,
     autostart: bool,
-    save_error: Option<String>,
+    pub(super) save_error: Option<String>,
     startup_error: Option<String>,
     pub unread: u32,
     pub jump: bool,
@@ -120,6 +128,10 @@ impl Alerts {
         self.unread = count;
         self.unread_mentions = self.unread_mentions.min(count);
     }
+    pub(super) fn retry_save(&mut self) {
+        self.dirty = true;
+        self.flush_alerts();
+    }
     pub fn flush_alerts(&mut self) {
         if self.dirty {
             self.save_prefs();
@@ -134,7 +146,7 @@ impl Alerts {
         if self
             .toast
             .as_ref()
-            .is_some_and(|t| t.target != Target::Friends)
+            .is_some_and(|t| !matches!(t.target, Target::Social(_)))
         {
             self.toast = None;
         }
@@ -142,7 +154,7 @@ impl Alerts {
         self.initial_peers = false;
         self.jump = false;
         self.end_ringing(Target::Room(self.tab));
-        if !matches!(self.system_target, Some((Target::Friends, _))) {
+        if !matches!(self.system_target, Some((Target::Social(_), _))) {
             self.clear_system();
         }
         std::mem::take(self)
@@ -153,7 +165,7 @@ impl Alerts {
         self.reading = false;
         self.toast = None;
         self.jump = false;
-        self.social_jump = false;
+        self.social_jump = None;
         self.clear_system();
         self.ringing = None;
         if locked {
@@ -183,7 +195,19 @@ impl Alerts {
             );
         }
     }
-    pub(super) fn direct_notice(&mut self, call: bool) {
+    pub(super) fn friend_request_notice(&mut self, peer: Profile) {
+        if self.prefs.visuals && !self.private && !self.quiet {
+            let title = "Nová žádost o přátelství";
+            self.deliver(
+                Target::Social(Request(peer)),
+                Kind::Message,
+                title,
+                title.into(),
+                "Žádost najdeš v Přátelích.".into(),
+            );
+        }
+    }
+    pub(super) fn direct_notice(&mut self, peer: Profile, call: bool) {
         if self.private || self.quiet {
             return;
         }
@@ -196,7 +220,7 @@ impl Alerts {
         };
         if self.prefs.visuals {
             self.deliver(
-                Target::Friends,
+                Target::Social(if call { DirectCall(peer) } else { Direct(peer) }),
                 if call { Kind::Call } else { Kind::Message },
                 title,
                 title.into(),
@@ -375,11 +399,7 @@ impl Alerts {
             self.toast = None;
             return false;
         }
-        ctx.request_repaint_after(if self.prefs.reduced_motion {
-            Duration::from_secs_f32((3.61 - age).max(0.01))
-        } else {
-            Duration::from_millis(32)
-        });
+        ctx.request_repaint_after(Duration::from_secs_f32((3.61 - age).max(0.01)));
         let mut clicked = false;
         let mut dismiss = false;
         Area::new(Id::new("notice"))
@@ -411,6 +431,8 @@ impl Alerts {
                 p.circle_filled(at, 14., color.gamma_multiply(0.13));
                 if t.kind == Kind::Call {
                     icon(p, at, Icon::Phone, color);
+                } else if matches!(t.target, Target::Social(Request(_))) {
+                    icon(p, at, Icon::Members, color);
                 } else if t.kind == Kind::Message {
                     icon(p, at, Icon::Chat, color);
                 } else {
@@ -432,7 +454,8 @@ impl Alerts {
                 );
                 p.galley(r.min + vec2(46., 31.), body, swatch().text);
                 center(p, r.right_top() + vec2(-18., 19.), "×", 18., swatch().sub);
-                if !self.prefs.reduced_motion {
+                if !self.prefs.reduced_motion && motion::visible(ui, r) {
+                    ctx.request_repaint_after(Duration::from_millis(32));
                     let x = r.left() + 14.;
                     p.hline(
                         x..=x + (r.width() - 28.) * (1. - age / 3.6),
@@ -443,13 +466,13 @@ impl Alerts {
                 let mut hit = r;
                 hit.max.x -= 34.;
                 clicked = ui
-                    .interact(hit, ui.id().with("open"), Sense::click())
+                    .interact(hit, ui.id().with(("open", t.since)), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked();
                 dismiss = ui
                     .interact(
                         rect(hit.right(), r.top(), 34., 36.),
-                        ui.id().with("close"),
+                        ui.id().with(("close", t.since)),
                         Sense::click(),
                     )
                     .on_hover_text("Zavřít")
@@ -463,6 +486,31 @@ impl Alerts {
     }
 }
 impl BitWave {
+    // Apply the original destination after the desktop has loaded the contact book.
+    pub(super) fn poll_social_notice(&mut self) {
+        // The source picker belongs to the room. Keep it reachable until closed.
+        if self.confirm {
+            return;
+        }
+        let Some(target) = self.alerts.social_jump.take() else {
+            return;
+        };
+        if self.alerts.private || self.media_locked() || self.endpoint.updating() {
+            return;
+        }
+        if self.preferences.tab.is_some() {
+            self.guard_settings(settings_nav::Destination::Close);
+            if self.preferences.tab.is_some() {
+                return;
+            }
+        }
+        self.downloads_open = false;
+        match target {
+            Direct(peer) => self.quick_message(peer),
+            DirectCall(peer) => self.open_call_contact(peer),
+            Request(peer) => self.open_friend_request(peer),
+        }
+    }
     pub(super) fn attach_window(&mut self, cc: &eframe::CreationContext<'_>) {
         self.alerts.attached = false;
         if let Ok(handle) = cc.window_handle()
@@ -521,32 +569,10 @@ impl BitWave {
             return;
         }
         if self.alerts.jump && !was_jump {
-            let target = self
-                .alerts
-                .ringing
-                .map(|(t, _)| t)
-                .or_else(|| self.alerts.system_target.map(|(t, _)| t))
-                .or_else(|| self.unread_target());
-            self.alerts.clear_system();
-            self.alerts.read_latest(target);
-            match target {
-                Some(Target::Updates) => {
-                    self.alerts.jump = false;
-                    self.open_tab(Tab::Updates);
-                }
-                Some(Target::Friends) => {
-                    self.alerts.jump = false;
-                    self.alerts.social_jump = true;
-                }
-                Some(Target::Room(tab)) if tab != self.tab_id => {
-                    self.alerts.jump = false;
-                    self.hub.jump(tab);
-                }
-                _ => {}
-            }
+            self.desktop_notice_click();
         }
         if std::mem::take(&mut self.alerts.requested) {
-            self.open_tab(Tab::Notifications);
+            self.guard_settings(settings_nav::Destination::Page(Tab::Notifications, 0, ""));
         }
         if self.alerts.hidden {
             self.view.fullscreen = false;
@@ -556,6 +582,7 @@ impl BitWave {
             }
         }
         if self.alerts.jump {
+            self.leave_people();
             self.view.fullscreen = false;
             self.expanded = false;
         }
@@ -572,19 +599,20 @@ impl BitWave {
         if self.preferences.tab.is_some() || self.alerts.quiet {
             self.alerts.toast = None;
         }
-        let target = self.alerts.toast.as_ref().map(|t| t.target);
-        let right_inset = if self.in_room() && !self.view.fullscreen {
+        let target = self.alerts.toast.as_ref().map(|t| (t.target, t.kind));
+        let right_inset = if self.in_room() && !self.social.open && !self.view.fullscreen {
             self.room_layout(ctx.content_rect())
                 .members
                 .map_or(0., |r| r.width())
         } else {
             0.
         };
-        if self.alerts.overlay(ctx, right_inset) {
-            self.alerts.read_latest(target);
-            if let Some(target) = target {
-                self.follow_notice(target);
-            }
+        if self.alerts.overlay(ctx, right_inset)
+            && let Some((target, kind)) = target
+        {
+            self.alerts.read_latest(target, kind);
+            self.follow_notice(target);
+            ctx.request_repaint();
         }
     }
     pub(super) fn notify_chat(&mut self, name: &str, body: &str) {
@@ -701,16 +729,16 @@ fn mentions_and_direct_alerts_honor_redaction_and_do_not_disturb() {
     let toast = app.alerts.toast.take().unwrap();
     assert_eq!(toast.title, "Nová zmínka");
     assert!(!toast.text.contains("tajné"));
-    app.alerts.direct_notice(false);
+    app.alerts.direct_notice([2; 32], false);
     let toast = app.alerts.toast.take().unwrap();
-    assert_eq!(toast.target, Target::Friends);
+    assert_eq!(toast.target, Target::Social(Direct([2; 32])));
     assert_eq!(toast.title, "Nová soukromá zpráva");
     app.alerts.quiet = true;
     app.incoming_chat(2, "Pavel".into(), "@Žaneta".into());
     app.alerts.notify(Kind::Joined, "Pavel", "");
     app.alerts.notify(Kind::Left, "Pavel", "");
-    app.alerts.direct_notice(true);
-    app.alerts.direct_notice(false);
+    app.alerts.direct_notice([2; 32], true);
+    app.alerts.direct_notice([2; 32], false);
     assert!(app.alerts.toast.is_none());
     assert_eq!(app.alerts.unread, 3);
 }
@@ -813,8 +841,11 @@ fn muted_and_mentions_only_rooms_keep_unread_without_silencing_friends() {
     a.notify_inner(Kind::Message, "Eva", "zmínka", true);
     assert!(a.toast.is_none());
     assert_eq!(a.unread, 3);
-    a.direct_notice(false);
-    assert_eq!(a.toast.take().unwrap().target, Target::Friends);
+    a.direct_notice([3; 32], false);
+    assert_eq!(
+        a.toast.take().unwrap().target,
+        Target::Social(Direct([3; 32]))
+    );
     a.room.muted_until = 1;
     a.set_display_sharing(true);
     a.notify_inner(Kind::Message, "Eva", "citlivá zpráva", true);

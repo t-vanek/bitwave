@@ -231,8 +231,7 @@ fn receipts_private_opt_in_visible_only() {
     });
     let r = Revision::of(&a.social.links[&kb].messages[0]);
     b.preferences.chat.receipts.read = true;
-    b.social.open = true;
-    b.social.choose(ka);
+    b.quick_message(ka);
     b.alerts.focused = false;
     let ctx = Context::default();
     for i in 0..28 {
@@ -244,7 +243,11 @@ fn receipts_private_opt_in_visible_only() {
                 focused: i >= 14,
                 ..Default::default()
             },
-            |ctx| b.social_ui(ctx),
+            |ctx| {
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| b.people_page(ui));
+            },
         );
         if i == 13 {
             assert!(!b.social.links[&ka].delivery.has_pending());
@@ -403,8 +406,7 @@ fn friends_exchange_private_messages_presence_and_typing_separately_from_the_roo
     assert_eq!(bob.social.count(), 1);
     assert_eq!(alice.social.count(), 0);
 
-    alice.social.open = true;
-    alice.social.choose(kb);
+    alice.quick_message(kb);
     alice.alerts.focused = true;
     assert!(
         bob.social.links[&ka]

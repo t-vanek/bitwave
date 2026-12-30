@@ -7,7 +7,7 @@ use crate::net::{
         ambience::{Accent, Chime, Choice, Messages, Mode, Pattern, Theme},
     },
 };
-use settings_ui::{card, heading, hint};
+use settings_ui::{card, choice, choose, heading, hint, slider};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -113,12 +113,16 @@ impl Look {
         );
         let p = ui.painter();
         self.paint(p, r);
+        self.preview_messages(ui, r);
+    }
+    pub(super) fn preview_messages(self, ui: &Ui, r: Rect) {
+        let p = ui.painter();
         for (mine, label) in [(false, "Sejdeme se v osm?"), (true, "Platí, těším se!")] {
             let b = rect(
                 if mine {
-                    r.left() + 12.
-                } else {
                     r.right() - 167.
+                } else {
+                    r.left() + 12.
                 },
                 if mine { r.bottom() - 43. } else { 9. + r.top() },
                 155.,
@@ -150,6 +154,7 @@ pub(super) enum Section {
 }
 #[derive(Default)]
 pub(super) struct Editor {
+    pub advanced_video: bool,
     pub confirm: Option<room_settings::Action>,
     pub initial: (Personal, Choice),
     pub studio: studio::Studio,
@@ -178,17 +183,17 @@ pub(super) fn gear_when(
     resp.widget_info(|| {
         WidgetInfo::labeled(
             WidgetType::Button,
-            true,
+            resp.enabled(),
             format!("Nastavení místnosti {name}"),
         )
     });
-    let active = resp.hovered() || resp.has_focus();
+    let active = resp.hovered() || resp.has_focus() || resp.is_pointer_button_down_on();
     if !visible && !active {
         return resp.clicked();
     }
-    if active {
-        ui.painter().rect_filled(r, radius(8), swatch().action);
-    }
+    let (fill, edge) = controls::interaction(&resp, Color32::TRANSPARENT, Color32::TRANSPARENT);
+    panel(ui.painter(), r, 8, fill, edge);
+    controls::reveal(ui.painter(), &resp, r);
     icon(
         ui.painter(),
         r.center(),
@@ -220,7 +225,6 @@ impl BitWave {
         self.preferences.tab = Some(Tab::Room);
         self.preferences.editor.detached = Some((key, e.title.clone()));
         self.preferences.editor.section = Section::Look;
-        self.scan_room_video();
         self.prepare_personal();
     }
     pub(super) fn prepare_personal(&mut self) {
@@ -286,6 +290,17 @@ impl BitWave {
             self.studio_options(ui);
             return;
         }
+        if section == Section::Badge
+            && let Some(me) = self.my_room_key()
+        {
+            self.preferences.editor.section = Section::Shared;
+            self.preferences
+                .editor
+                .studio
+                .select(&self.media.board, crate::net::custom::Slot::Profile(me));
+            self.studio_options(ui);
+            return;
+        }
         if section == Section::Badge {
             card(ui, |ui| {
                 heading(ui, "Moje jméno a avatar");
@@ -294,13 +309,6 @@ impl BitWave {
                     "Po zveřejnění uvidí členové nové jméno a avatar i u tvých dřívějších zpráv.",
                 );
                 self.badge_settings(ui);
-                if let Some(key) = self.my_room_key()
-                    && ui.link("Upravit popis, banner a zvuk vstupu →").clicked()
-                {
-                    self.request_room_action(room_settings::Action::Card(
-                        crate::net::custom::Slot::Profile(key),
-                    ));
-                }
             });
             return;
         }
@@ -312,23 +320,35 @@ impl BitWave {
             self.room_options(ui);
             if let Some(room) = self.effects.room_key {
                 card(ui, |ui| {
+                    hint(
+                        ui,
+                        "Textové zkratky se ukládají hned. Zahození ostatních změn je nevrátí.",
+                    );
                     spell::room_shortcuts(&mut self.spellbook, ui, room)
                 });
             }
             return;
         }
-        let default = self.global_choice();
         let base = self.preferences.look;
         let mut editor = std::mem::take(&mut self.preferences.editor);
         ui.horizontal(|ui| {
-            hint(ui, "Výchozí volby se řídí nastavením aplikace.");
+            if matches!(section, Section::Look | Section::Ambient) {
+                hint(
+                    ui,
+                    if editor.detached.is_some() {
+                        "Offline · bez společných voleb místnosti."
+                    } else {
+                        "Vlastní volby mají přednost."
+                    },
+                );
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Obnovit výchozí na této kartě").clicked() {
+                if ui.action_button("Obnovit výchozí na této kartě").clicked() {
                     let p = &mut editor.draft;
                     match section {
                         Section::Look => {
                             p.ignore_style = false;
-                            p.quiet_pack = false;
+
                             p.theme = None;
                             p.pattern = None;
                             p.opacity = None;
@@ -349,10 +369,15 @@ impl BitWave {
                             p.fps = None;
                             p.kbps = None;
                             p.color = None;
-                            p.adaptive = None;
+                            p.codec = None;
+                            p.encoder = None;
+                            p.set_mode_override(None);
                             p.auto_pip = None;
                         }
-                        Section::Ambient => editor.choice = Default::default(),
+                        Section::Ambient => {
+                            editor.choice = Default::default();
+                            p.quiet_pack = false;
+                        }
                         Section::General | Section::Badge | Section::Access | Section::Shared => {}
                     }
                 }
@@ -369,15 +394,39 @@ impl BitWave {
                     )
                 });
                 card(ui, |ui| {
-                    ui.checkbox(&mut p.ignore_style, "Ignorovat společný vzhled a uvítání");
-                    ui.checkbox(
-                        &mut p.quiet_pack,
-                        "Vypnout zvuky, které vybrali členové místnosti",
-                    );
+                    let mut common = !p.ignore_style;
+                    if settings_ui::switch(ui, &mut common, "Použít společný vzhled a uvítání")
+                        .changed()
+                    {
+                        p.ignore_style = !common;
+                    }
+                    let shared = self.draft_style(p, editor.detached.is_some());
+                    let base = shared.map_or(base, |s| studio::shared_look(base, s));
                     base.resolve(*p).preview(ui);
-                    field(ui, "Motiv chatu", &mut p.theme, base.theme, theme_ui);
-                    field(ui, "Zvýraznění", &mut p.accent, base.accent, accent_ui);
-                    field(ui, "Vzor pozadí", &mut p.pattern, base.pattern, pattern_ui);
+                    inherited_field(
+                        ui,
+                        "Motiv chatu",
+                        &mut p.theme,
+                        base.theme,
+                        shared.is_some_and(|s| s.theme.is_some()),
+                        |ui, value, _| theme_ui(ui, value),
+                    );
+                    inherited_field(
+                        ui,
+                        "Zvýraznění",
+                        &mut p.accent,
+                        base.accent,
+                        shared.is_some_and(|s| s.accent.is_some()),
+                        |ui, value, _| accent_ui(ui, value),
+                    );
+                    inherited_field(
+                        ui,
+                        "Vzor pozadí",
+                        &mut p.pattern,
+                        base.pattern,
+                        shared.is_some_and(|s| s.pattern.is_some()),
+                        |ui, value, _| pattern_ui(ui, value),
+                    );
                     percent(ui, "Krytí vzoru", &mut p.opacity, base.opacity, 100);
                     percent(ui, "Jas pozadí", &mut p.intensity, base.intensity, 100);
                     flag(ui, "Kompaktní zprávy", &mut p.compact, base.compact);
@@ -391,77 +440,229 @@ impl BitWave {
             }
             Section::Alerts => self.room_alert_ui(ui, p),
             Section::Audio => self.room_audio_ui(ui, p),
-            Section::Video => self.room_video_ui(ui, p),
-            Section::Ambient => ambient_ui(ui, &mut editor.choice, default),
+            Section::Video => self.room_video_ui(ui, p, &mut editor.advanced_video),
+            Section::Ambient => {
+                settings_ui::switch(
+                    ui,
+                    &mut p.quiet_pack,
+                    "Ztišit zvuky vybrané členy místnosti",
+                );
+                let (default, shared) = self.ambient_base(p, editor.detached.is_some());
+                ambient_ui(ui, &mut editor.choice, default, shared);
+                let effective = editor.choice.resolve(default);
+                let allowed = effective.volume > 0
+                    && !self.voice_settings.silent()
+                    && self.room.sharing.is_none()
+                    && !self.requesting
+                    && !self.remote_media()
+                    && self.social.audio.is_none();
+                if ui.add_enabled(allowed,controls::secondary(if self.effects.preview{"Zastavit ukázku"}else{"Poslechnout · 5 s"})).on_disabled_hover_text("Zkontroluj hlasitost a poslech. Ukázka není dostupná při sdílení nebo jiném hovoru.").clicked(){
+                    self.effects.preview=!self.effects.preview;
+                    self.preferences.nav.sample_until=self.effects.preview.then(||Instant::now()+Duration::from_secs(5));
+                    ui.ctx().request_repaint_after(Duration::from_secs(5));
+                }
+            }
             Section::General | Section::Badge | Section::Access | Section::Shared => {}
         }
         self.preferences.editor = editor;
     }
 }
-fn field<T: Copy>(
+pub(super) fn notice_summary(
+    ui: &mut Ui,
+    n: crate::net::history::ambience::Notices,
+    g: alerts::settings::Preferences,
+) {
+    // The global exception list always shows each room's effective settings.
+    notice_details(ui, n, g, false);
+}
+fn notice_details(
+    ui: &mut Ui,
+    n: crate::net::history::ambience::Notices,
+    g: alerts::settings::Preferences,
+    collapsible: bool,
+) {
+    let messages = n.messages.unwrap_or(g.messages);
+    let visual = n.visuals.unwrap_or(g.visuals) && !n.muted() && messages != Messages::None;
+    let on = |yes| if yes { "ano" } else { "ne" };
+    let kind = if n.muted() {
+        "Ztišeno"
+    } else {
+        match messages {
+            Messages::All => "Všechny zprávy",
+            Messages::Mentions => "Zmínky a odpovědi",
+            Messages::None => "Žádné zprávy",
+        }
+    };
+    let summary = |ui: &mut Ui| {
+        hint(
+            ui,
+            &format!(
+                "{}  ·  V aplikaci {}  ·  Windows {}  ·  Odznaky {}  ·  Náhled {}  ·  Příchody {}",
+                kind,
+                on(visual),
+                on(visual && g.visuals && g.windows_toasts),
+                on(visual && g.visuals && (g.taskbar_badge || g.tray_badge)),
+                on(visual && n.previews.unwrap_or(g.previews)),
+                on(!n.muted()
+                    && n.visuals.unwrap_or(g.visuals)
+                    && n.presence.unwrap_or(g.presence))
+            ),
+        );
+    };
+    if visual && !g.previews && n.previews == Some(true) {
+        ui.colored_label(
+            ROSE,
+            "Tato výjimka dovoluje ukázat text zprávy i přes skrytí náhledů v aplikaci.",
+        );
+    }
+    if collapsible {
+        hint(ui, "Při sdílení monitoru zůstává obsah oznámení skrytý.");
+        ui.collapsing("Jak budou oznámení fungovat", summary);
+    } else {
+        summary(ui);
+    }
+}
+trait Inherited: Copy {
+    fn display(self, label: &str) -> String;
+}
+macro_rules! names {
+    ($t:ty,$($v:pat=>$s:literal),+) => {impl Inherited for $t {fn display(self,_:&str)->String{match self{$($v=>$s),+}.to_owned()}}};
+}
+names!(bool,true=>"Zapnuto",false=>"Vypnuto");
+names!(Theme,Theme::Midnight=>"Dle motivu",Theme::Plum=>"Švestka",Theme::Graphite=>"Grafit",Theme::Ocean=>"Oceán");
+names!(Accent,Accent::Mint=>"Dle motivu",Accent::Amber=>"Jantar",Accent::Blue=>"Modrá",Accent::Rose=>"Růže");
+names!(Pattern,Pattern::Plain=>"Čisté",Pattern::Dots=>"Tečky",Pattern::Lattice=>"Mřížka",Pattern::Lines=>"Linky");
+names!(Messages,Messages::All=>"Všechny",Messages::Mentions=>"Zmínky a odpovědi",Messages::None=>"Žádné");
+names!(Chime,Chime::Message=>"Zpráva",Chime::Join=>"Příchod",Chime::Connect=>"Spojení",Chime::Listen=>"Poslech");
+use crate::audio::Noise;
+names!(Noise,Noise::Off=>"Vypnuto",Noise::Mild=>"Mírné",Noise::Normal=>"Střední",Noise::Strong=>"Silné",Noise::Neural=>"RNNoise");
+impl Inherited for crate::video::EncoderChoice {
+    fn display(self, _: &str) -> String {
+        self.label().into()
+    }
+}
+impl Inherited for crate::video::VideoCodec {
+    fn display(self, _: &str) -> String {
+        self.label().into()
+    }
+}
+impl Inherited for crate::video::Color {
+    fn display(self, _: &str) -> String {
+        self.label().into()
+    }
+}
+impl Inherited for crate::metrics::RateMode {
+    fn display(self, _: &str) -> String {
+        self.label().into()
+    }
+}
+impl Inherited for u32 {
+    fn display(self, label: &str) -> String {
+        match label {
+            "Rozlišení" => format!("{}p", self),
+            "Snímky za sekundu" => format!("{} FPS", self),
+            _ => format!("{} Mb/s", performance::bitrate_number(self)),
+        }
+    }
+}
+impl Inherited for u8 {
+    fn display(self, label: &str) -> String {
+        if label == "Snímky za sekundu" {
+            format!("{} FPS", self)
+        } else {
+            format!("{} %", self)
+        }
+    }
+}
+fn field<T: Inherited>(
     ui: &mut Ui,
     label: &str,
     value: &mut Option<T>,
     base: T,
     edit: impl FnOnce(&mut Ui, &mut T),
 ) {
+    inherited_field(ui, label, value, base, false, |ui, value, _| {
+        edit(ui, value)
+    });
+}
+fn inherited_field<T: Inherited>(
+    ui: &mut Ui,
+    label: &str,
+    value: &mut Option<T>,
+    base: T,
+    shared: bool,
+    edit: impl FnOnce(&mut Ui, &mut T, Id),
+) {
     ui.push_id(label, |ui| {
         ui.horizontal(|ui| {
-            ui.add_sized(
-                [149., 30.],
-                Label::new(RichText::new(label).color(swatch().text)).halign(Align::Min),
-            );
+            let title_width = 149.;
+            let title_id = ui
+                .allocate_ui_with_layout(
+                    vec2(title_width, TEXT_BOX_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(title_width);
+                        ui.add(
+                            Label::new(RichText::new(label).color(swatch().text))
+                                .wrap()
+                                .halign(Align::Min),
+                        )
+                        .id
+                    },
+                )
+                .inner;
             let custom = value.is_some();
-            let b = Button::new(
-                RichText::new(if custom { "Vlastní" } else { "Výchozí" }).color(if custom {
-                    swatch().accent
-                } else {
-                    swatch().sub
-                }),
-            )
-            .fill(if custom {
-                swatch().selected
-            } else {
-                swatch().field
+            let b = choice(if custom { "Vrátit" } else { "Změnit" }, custom);
+            let action = match (custom, shared) {
+                (true, true) => "Převzít z místnosti",
+                (true, false) => "Převzít z aplikace",
+                _ => "Nastavit jen v této místnosti",
+            };
+            let hit = ui
+                .add_sized([81., TEXT_BOX_HEIGHT], b)
+                .on_hover_text(format!("{label} · {action}"));
+            hit.widget_info(|| {
+                WidgetInfo::labeled(
+                    WidgetType::Button,
+                    ui.is_enabled(),
+                    format!("{label} · {action}"),
+                )
             });
-            if ui
-                .add_sized([81., 28.], b)
-                .on_hover_text(if custom {
-                    "Převzít z aplikace"
-                } else {
-                    "Nastavit jen v této místnosti"
-                })
-                .clicked()
-            {
+            if hit.clicked() {
                 *value = if custom { None } else { Some(base) };
             }
-            let mut shown = value.unwrap_or(base);
-            ui.add_enabled_ui(value.is_some(), |ui| {
-                ui.spacing_mut().slider_width = 235.;
-                edit(ui, &mut shown);
-            });
-            if value.is_some() {
-                *value = Some(shown);
+            if let Some(shown) = value {
+                ui.spacing_mut().slider_width = (ui.available_width() - 93.).clamp(90., 235.);
+                ui.horizontal_wrapped(|ui| edit(ui, shown, title_id));
+            } else {
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        if shared { "Z místnosti" } else { "Z aplikace" },
+                        base.display(label)
+                    ))
+                    .color(swatch().text),
+                );
             }
         });
     });
 }
 fn flag(ui: &mut Ui, label: &str, v: &mut Option<bool>, base: bool) {
-    field(ui, label, v, base, |ui, n| {
-        ui.selectable_value(n, true, "Zapnuto");
-        ui.selectable_value(n, false, "Vypnuto");
+    inherited_field(ui, label, v, base, false, |ui, n, title_id| {
+        let state = n.display(label);
+        settings_ui::inline_switch(ui, n, &state).labelled_by(title_id);
     });
 }
 fn percent(ui: &mut Ui, label: &str, v: &mut Option<u8>, base: u8, top: u8) {
-    field(ui, label, v, base, |ui, n| {
-        ui.add(Slider::new(n, 0..=top).suffix(" %"));
+    inherited_field(ui, label, v, base, false, |ui, n, title| {
+        ui.add(slider(Slider::new(n, 0..=top).suffix(" %")))
+            .labelled_by(title);
     });
 }
 fn options<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, items: &[(T, &str)]) {
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().button_padding.x = 7.;
         for &(item, title) in items {
-            ui.selectable_value(value, item, title);
+            choose(ui, value, item, title);
         }
     });
 }
@@ -528,21 +729,37 @@ pub(super) fn defaults(ui: &mut Ui, look: &mut Look) {
     card(ui, |ui| {
         heading(ui, "Výchozí vzhled chatu");
         look.preview(ui);
+        ui.label("Motiv chatu");
         theme_ui(ui, &mut look.theme);
+        ui.label("Zvýraznění");
         accent_ui(ui, &mut look.accent);
+        ui.label("Vzor pozadí");
         pattern_ui(ui, &mut look.pattern);
-        ui.add(
-            Slider::new(&mut look.opacity, 0..=100)
-                .text("Krytí vzoru")
-                .suffix(" %"),
+        settings_ui::slider_row(
+            ui,
+            "Krytí vzoru",
+            Slider::new(&mut look.opacity, 0..=100).suffix(" %"),
         );
-        ui.add(
-            Slider::new(&mut look.intensity, 0..=100)
-                .text("Jas pozadí")
-                .suffix(" %"),
+        settings_ui::slider_row(
+            ui,
+            "Jas pozadí",
+            Slider::new(&mut look.intensity, 0..=100).suffix(" %"),
         );
         settings_ui::switch(ui, &mut look.compact, "Kompaktní zprávy");
     });
+}
+
+// Only the four values shown in the summary determine whether it is useful.
+fn mixed_video_values(p: &Personal) -> bool {
+    let custom = [
+        p.height.is_some(),
+        p.fps.is_some(),
+        p.kbps.is_some(),
+        p.color.is_some(),
+        p.codec.is_some(),
+        p.encoder.is_some(),
+    ];
+    custom.contains(&true) && custom.contains(&false)
 }
 
 impl BitWave {
@@ -552,16 +769,16 @@ impl BitWave {
         card(ui, |ui| {
             heading(ui, "Ztišit oznámení");
             ui.horizontal_wrapped(|ui| {
-                if ui.selectable_label(!n.muted(), "Neztišovat").clicked() {
+                if ui.add(choice("Neztišovat", !n.muted())).clicked() {
                     n.muted_until = 0;
                 }
                 for (title, hours) in [("1 hodinu", 1), ("8 hodin", 8), ("1 den", 24)] {
-                    if ui.button(title).clicked() {
+                    if ui.add(choice(title, false)).clicked() {
                         n.muted_until = chrono::Utc::now().timestamp() as u64 + hours * 3600;
                     }
                 }
                 if ui
-                    .selectable_label(n.muted_until == u64::MAX, "Trvale")
+                    .add(choice("Trvale", n.muted_until == u64::MAX))
                     .clicked()
                 {
                     n.muted_until = u64::MAX;
@@ -579,7 +796,9 @@ impl BitWave {
                     ),
                 );
             }
-            hint(ui, "Nepřečtené zprávy se počítají i při ztišení.");
+            if n.muted() {
+                hint(ui, "Nepřečtené zprávy se počítají i při ztišení.");
+            }
         });
         card(ui, |ui| {
             heading(ui, "Zprávy a upozornění");
@@ -587,7 +806,7 @@ impl BitWave {
             flag(ui, "Zobrazit oznámení", &mut n.visuals, g.visuals);
             flag(ui, "Náhled zprávy", &mut n.previews, g.previews);
             flag(ui, "Příchody a odchody", &mut n.presence, g.presence);
-            hint(ui, "Při sdílení monitoru zůstává obsah oznámení skrytý.");
+            notice_details(ui, *n, g, true);
         });
         card(ui, |ui| {
             heading(ui, "Zvuky");
@@ -618,14 +837,16 @@ impl BitWave {
             heading(ui, "Hlas a poslech");
             flag(
                 ui,
-                "Připojit k hovoru",
+                "Automaticky připojit k\u{a0}poslechu",
                 &mut p.auto_listen,
                 self.preferences.auto_listen,
             );
-            hint(
-                ui,
-                "Když někdo zahájí hovor v otevřeném chatu, připojíš se jen k poslechu.",
-            );
+            if p.auto_listen.unwrap_or(self.preferences.auto_listen) {
+                hint(
+                    ui,
+                    "Platí jen pro otevřený chat. Mikrofon i Push to Talk zůstanou vypnuté do ručního zapnutí.",
+                );
+            }
             percent(
                 ui,
                 "Poslech",
@@ -673,57 +894,111 @@ impl BitWave {
             flag(ui, "Prostorový zvuk", &mut a.spatial, spatial);
         });
     }
-    fn room_video_ui(&self, ui: &mut Ui, p: &mut Personal) {
-        use crate::video::{Color, MIN_HEIGHT, RATES};
+    fn room_video_ui(&mut self, ui: &mut Ui, p: &mut Personal, advanced: &mut bool) {
+        use crate::video::{Color, RATES};
         let q = self.quality;
-        let height = self
-            .sharing
-            .as_ref()
-            .and_then(|s| *s.video.native.lock().unwrap())
-            .or_else(|| self.gallery.as_ref().and_then(|g| g.native()))
-            .or(self.preferences.native)
-            .map(|(_, h)| h.min(8192) & !1)
-            .unwrap_or(MIN_HEIGHT);
-        let small_window = self.window_source() && height < MIN_HEIGHT;
+        let profile = self.video_profile(ui.ctx(), p.quality(q));
         card(ui, |ui| {
-            heading(ui, "Sdílení obrazovky · AV1");
+            heading(ui, "Sdílení obrazovky");
+            if mixed_video_values(p) {
+                let effective = p.quality(q);
+                ui.colored_label(
+                    swatch().accent,
+                    format!(
+                        "Pro tuto místnost · {} · {} · {} · {}",
+                        effective.codec.label(),
+                        effective.encoder.label(),
+                        effective.label(),
+                        effective.color.label()
+                    ),
+                );
+            }
             field(ui, "Rozlišení", &mut p.height, q.height, |ui, n| {
-                if small_window {
-                    ui.label("Automaticky podle velikosti okna");
-                    return;
-                }
-                let mut v = (*n).min(height.max(MIN_HEIGHT));
-                if ui
-                    .add(
-                        Slider::new(&mut v, MIN_HEIGHT..=height.max(MIN_HEIGHT))
-                            .step_by(2.)
-                            .suffix("p"),
-                    )
-                    .changed()
-                {
-                    *n = v & !1;
-                }
+                resolution::slider(ui, n, &profile);
             });
+            let current = p.quality(q);
             field(ui, "Snímky za sekundu", &mut p.fps, q.fps, |ui, n| {
                 for rate in RATES {
-                    ui.selectable_value(n, rate, rate.to_string());
+                    let color = if current.codec.supports(current.color) {
+                        current.color
+                    } else {
+                        Color::Sdr8
+                    };
+                    ui.add_enabled_ui(profile.rate_ok(current.height, color, rate), |ui| {
+                        choose(ui, n, rate, rate.to_string())
+                    })
+                    .inner
+                    .on_disabled_hover_text("Frekvenci omezuje zdroj nebo enkodér.");
                 }
             });
-            field(ui, "Datový tok", &mut p.kbps, q.kbps, |ui, n| {
-                let mut v = *n as f32 / 1000.;
-                if ui
-                    .add(Slider::new(&mut v, 0.5..=100.).step_by(0.5).suffix(" Mb/s"))
-                    .changed()
-                {
-                    *n = (v * 1000.).round() as u32;
+            settings_ui::switch(ui, advanced, "Pokročilé nastavení obrazu");
+            if !*advanced {
+                hint(ui, "Kodek, enkodér, datový tok a barvy");
+                return;
+            }
+            field(ui, "Kodek", &mut p.codec, q.codec, |ui, value| {
+                for kind in crate::video::VideoCodec::ALL {
+                    choose(ui, value, kind, kind.label());
                 }
             });
-            field(ui, "Barvy", &mut p.color, q.color, |ui, v| {
-                for c in [Color::Sdr8, Color::Sdr10, Color::Hdr10] {
-                    ui.selectable_value(v, c, c.label());
-                }
+            let current = p.quality(q);
+            field(ui, "Enkodér", &mut p.encoder, q.encoder, |ui, value| {
+                Self::encoder_options(ui, current.codec, value);
             });
-            flag(ui, "Adaptivní tok", &mut p.adaptive, q.adaptive);
+            inherited_field(
+                ui,
+                "Datový tok",
+                &mut p.kbps,
+                q.kbps,
+                false,
+                performance::bitrate_slider,
+            );
+            if !current.codec.supports(Color::Sdr10) {
+                hint(
+                    ui,
+                    "Tento kodek používá SDR 8 bitů. Volba barev pro ostatní kodeky zůstane uložená.",
+                );
+            } else {
+                field(ui, "Barvy", &mut p.color, q.color, |ui, v| {
+                    for c in [Color::Sdr8, Color::Sdr10, Color::Hdr10] {
+                        ui.add_enabled_ui(
+                            current.codec.supports(c) && profile.color_ok(current.height, c),
+                            |ui| choose(ui, v, c, c.label()),
+                        )
+                        .inner
+                        .on_disabled_hover_text(
+                            "Tento kodek používá SDR 8 bitů. Další režimy závisí na GPU a nastavení HDR.",
+                        );
+                    }
+                });
+            }
+            let mut custom = p.mode_override();
+            field(ui, "Režim toku", &mut custom, q.mode(), performance::modes);
+            if custom != p.mode_override() {
+                p.set_mode_override(custom);
+            }
+            hint(ui, p.quality(q).mode().hint());
+            if let Ok(offer) = profile.output(p.quality(q))
+                && let Some(kbps) = performance::recommend(ui, offer, p.quality(q).kbps)
+            {
+                p.kbps = Some(kbps);
+            }
+            let requested = p.quality(q);
+            profile.details(ui, requested);
+            match profile.output(requested) {
+                Ok(mode) => {
+                    let (w, h) = mode.dimensions();
+                    ui.colored_label(
+                        swatch().accent,
+                        format!("{w} × {h}  ·  {}", mode.apply(requested).label()),
+                    );
+                }
+                Err(reason) => {
+                    if profile.native.is_some() {
+                        hint(ui, reason);
+                    }
+                }
+            }
         });
         card(ui, |ui| {
             flag(
@@ -736,14 +1011,6 @@ impl BitWave {
                 ui,
                 "Při minimalizaci se sledovaný přenos otevře v plovoucím okně.",
             );
-            let mut effective = p.quality(q);
-            if small_window {
-                effective.height = height;
-            }
-            ui.colored_label(
-                swatch().accent,
-                format!("{}  ·  {}", effective.label(), effective.color.label()),
-            );
             hint(
                 ui,
                 "Výsledný obraz omezí rozlišení zdroje, schopnosti zařízení a síť. Zdroj i souhlas se sdílením zvuku vybíráš při každém spuštění.",
@@ -751,7 +1018,25 @@ impl BitWave {
         });
     }
 }
-fn ambient_ui(ui: &mut Ui, c: &mut Choice, base: Choice) {
+impl BitWave {
+    fn draft_style(&self, p: &Personal, detached: bool) -> Option<&crate::net::custom::Style> {
+        if detached || p.ignore_style || !self.in_room() {
+            return None;
+        }
+        self.media.board.style()
+    }
+    pub(super) fn ambient_base(&self, p: &Personal, detached: bool) -> (Choice, bool) {
+        let mut base = self.global_choice();
+        if !p.quiet_pack
+            && let Some(i) = self.draft_style(p, detached).and_then(|s| s.ambience)
+        {
+            base.track = crate::audio::Soundscape::ALL[i as usize];
+            return (base, true);
+        }
+        (base, false)
+    }
+}
+fn ambient_ui(ui: &mut Ui, c: &mut Choice, base: Choice, shared: bool) {
     card(ui, |ui| {
         heading(ui, "Zvukové pozadí");
         let effective = c.resolve(base);
@@ -769,12 +1054,33 @@ fn ambient_ui(ui: &mut Ui, c: &mut Choice, base: Choice) {
             c.track = effective.track;
         }
         let mut current = c.resolve(base);
+        let source = if c.mode == Mode::Inherit {
+            if shared && current.mode != Mode::Quiet {
+                "Skladba z místnosti, hlasitost z aplikace"
+            } else {
+                "Z aplikace"
+            }
+        } else {
+            "Pro tuto místnost"
+        };
+        ui.colored_label(
+            swatch().accent,
+            if current.mode == Mode::Quiet {
+                format!("{source} · vypnuto")
+            } else {
+                format!(
+                    "{source} · {} · {} %",
+                    current.track.label().0,
+                    current.volume
+                )
+            },
+        );
         ui.add_enabled_ui(c.mode == Mode::Custom, |ui| {
             ambience::tiles(ui, &mut current.track, current.mode == Mode::Quiet);
-            ui.add(
-                Slider::new(&mut current.volume, 0..=100)
-                    .suffix(" %")
-                    .text("Hlasitost"),
+            settings_ui::slider_row(
+                ui,
+                "Hlasitost",
+                Slider::new(&mut current.volume, 0..=100).suffix(" %"),
             );
         });
         if c.mode == Mode::Custom {
@@ -791,6 +1097,73 @@ fn ambient_ui(ui: &mut Ui, c: &mut Choice, base: Choice) {
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn collapsed_room_notices_keep_the_privacy_warning_and_global_details() {
+        let n = crate::net::history::ambience::Notices {
+            previews: Some(true),
+            ..Default::default()
+        };
+        let g = alerts::settings::Preferences {
+            previews: false,
+            visuals: true,
+            messages: Messages::All,
+            ..Default::default()
+        };
+        for room in [true, false] {
+            let frame = Context::default().run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    if room {
+                        notice_details(ui, n, g, true);
+                    } else {
+                        notice_summary(ui, n, g);
+                    }
+                });
+            });
+            let shown = |text: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|e| matches!(&e.shape, Shape::Text(t) if t.galley.text().contains(text)))
+            };
+            assert!(shown("Tato výjimka dovoluje ukázat text zprávy"));
+            assert_eq!(shown("V aplikaci ano"), !room);
+            assert_eq!(shown("Jak budou oznámení fungovat"), room);
+        }
+    }
+
+    #[test]
+    fn room_encoder_can_override_and_restore_global_choice() {
+        use crate::video::{EncoderChoice, Quality};
+        let global=Quality { encoder:EncoderChoice::D3d12, ..Default::default() };
+        let mut p=Personal::default();
+        assert_eq!(p.quality(global).encoder,EncoderChoice::D3d12);
+        p.encoder=Some(EncoderChoice::Auto);
+        let saved=serde_json::to_string(&p).unwrap();
+        let mut p:Personal=serde_json::from_str(&saved).unwrap();
+        assert_eq!(p.quality(global).encoder,EncoderChoice::Auto);
+        p.encoder=None;
+        assert_eq!(p.quality(global),global);
+    }
+
+    #[test]
+    fn video_summary_only_for_mixed_displayed_values() {
+        for mask in 0..64 {
+            let p = Personal {
+                encoder: (mask & 32 != 0).then_some(crate::video::EncoderChoice::Cpu),
+                height: (mask & 1 != 0).then_some(1080),
+                fps: (mask & 2 != 0).then_some(60),
+                kbps: (mask & 4 != 0).then_some(8_000),
+                color: (mask & 8 != 0).then_some(crate::video::Color::Sdr8),
+                codec: (mask & 16 != 0).then_some(crate::video::VideoCodec::H264),
+                auto_pip: Some(true),
+                adaptive: Some(false),
+                ..Default::default()
+            };
+            assert_eq!(mixed_video_values(&p), mask != 0 && mask != 63);
+        }
+    }
+
     #[test]
     fn overrides_follow_only_unset_globals_and_never_change_them() {
         let mut a = BitWave::default();

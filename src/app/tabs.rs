@@ -5,6 +5,7 @@ use crate::net::{archive::Cursor, nearby::Tag};
 use std::mem::swap;
 
 enum TabAction {
+    PickSource,
     Select,
     Settings,
     JumpToChat,
@@ -18,9 +19,11 @@ pub(super) struct Hub {
     pub(super) sidebar: rooms::Sidebar,
     rooms: Vec<Slot>,
     pub(super) pip: Option<pip::Pinned>,
+    pub(super) floating: bool,
     pub background: bool,
     serial: u64,
     pub(super) navigation: caption::Navigation,
+    pub(super) lobby_draft: Option<home::Draft>,
     owner_controls: bool,
     pending: Option<(u64, TabAction)>,
     pub(super) restore_audio: bool,
@@ -67,6 +70,7 @@ room_fields! {
     chat:VecDeque<Line>, draft:String, media:media::Panel, ledger:crate::net::identity::Status,
     read_room:Option<(Tag, Cursor)>, error:String, call:Option<Call>,
     sharing:Option<Share>, requesting:bool, source:screen::Source, sound:bool,
+    paused_share:Option<(screen::Target, bool)>,
     share_sound_muted:bool, playback:Option<crate::app_sound::Playback>,
 
 }
@@ -176,6 +180,9 @@ impl Hub {
     pub fn select(&mut self, id: u64) {
         self.pending = Some((id, TabAction::Select));
     }
+    pub fn pick_source(&mut self, id: u64) {
+        self.pending = Some((id, TabAction::PickSource));
+    }
     pub fn settings(&mut self, id: u64) {
         self.pending = Some((id, TabAction::Settings));
     }
@@ -252,6 +259,7 @@ impl BitWave {
     }
 
     pub(super) fn clear_pending_media(&mut self) {
+        self.hub.lobby_draft = None;
         self.hub.pending = None;
         self.hub.restore_audio = false;
     }
@@ -315,6 +323,7 @@ impl BitWave {
     }
     pub(super) fn return_from_pip(&mut self) {
         if self.pip_here() {
+            self.leave_people();
             self.close_pip();
         } else if let Some(pin) = &self.hub.pip {
             // Keep the parked decoder and texture alive until activate() has
@@ -329,7 +338,9 @@ impl BitWave {
         };
         // A parked tab only keeps decoding for as long as it is pinned.
         let parked = if pin.tab == self.tab_id {
-            self.session.as_ref().filter(|_| self.hub.background)
+            self.session
+                .as_ref()
+                .filter(|_| self.hub.background || self.social.open)
         } else {
             self.hub
                 .rooms
@@ -434,7 +445,7 @@ impl BitWave {
             self.media.discard_draft();
         }
         self.members_drawer = false;
-        self.hub.sidebar.clear();
+        self.hub.sidebar.dismiss();
         self.close_tabs();
         self.close_picker();
         self.access = Default::default();
@@ -470,11 +481,21 @@ impl BitWave {
         }
     }
     pub(super) fn add_room(&mut self) {
+        if self.park_active_room() {
+            self.restore_lobby_draft();
+        }
+    }
+
+    // A direct jump to a saved room must not inherit the nickname, privacy
+    // options or invite from a different, unfinished lobby form.
+    pub(super) fn park_active_room(&mut self) -> bool {
+        self.leave_people();
         if !self.in_room() {
-            return;
+            return false;
         }
         self.blur();
         self.park();
+        true
     }
     fn park(&mut self) {
         let mut saved = Slot::default();
@@ -488,12 +509,20 @@ impl BitWave {
         self.alerts.context = None;
     }
     pub(super) fn activate(&mut self, id: u64) {
+        if id == self.tab_id {
+            self.leave_people();
+            return;
+        }
         let Some(i) = self.hub.rooms.iter().position(|r| r.tab_id == id) else {
             return;
         };
         if self.session.is_some() && !self.in_room() && self.ticket.is_empty() {
             self.error = "Nejdřív dokonči nebo zruš připojování.".into();
             return;
+        }
+        self.leave_people();
+        if self.session.is_none() {
+            self.save_lobby_draft();
         }
         self.blur();
         self.exchange(i);
@@ -536,6 +565,12 @@ impl BitWave {
             self.activate(id);
             if self.tab_id == id {
                 match action {
+                    TabAction::PickSource => {
+                        if !self.media_locked() && !self.remote_media() && self.room.sharing.is_none()
+                            && !self.requesting && self.in_room() {
+                            self.choose_source();
+                        }
+                    }
                     TabAction::Settings => self.open_tab(Tab::Room),
                     TabAction::JumpToChat => self.alerts.jump = true,
                     TabAction::ReturnFromPip if self.pip_here() => self.close_pip(),
@@ -586,7 +621,7 @@ impl BitWave {
             self.restore_playback();
         }
         if self.hub.connected() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 
@@ -595,15 +630,26 @@ impl BitWave {
     }
 
     pub(super) fn draw_room_bar(&mut self, ui: &mut Ui, r: Rect, current: bool) -> Rect {
-        if !current && !self.hub.connected() {
+        let direct = !current && !self.social.open && self.dm_calling();
+        if !current && !self.hub.connected() && !direct {
             return r;
         }
-        if current && self.watching() && !self.remote_media() && self.social.call.is_none() {
+        if current
+            && !self.social.open
+            && self.watching()
+            && !self.remote_media()
+            && self.social.call.is_none()
+        {
             return r;
         }
-        if current && swatch().fluent && self.room_layout(r).members.is_some() {
-            // Profile and media controls are in the two side panels.
-            return r;
+        if current && !self.social.open && swatch().fluent {
+            let layout = self.room_layout(r);
+            if layout.members.is_some()
+                || (self.members_drawer && !layout.can_dock && !self.watching())
+            {
+                // The visible member panel also owns controls for a parked call.
+                return r;
+            }
         }
         let y = r.bottom() - 52.;
         let owner = self.hub.owner();
@@ -632,6 +678,20 @@ impl BitWave {
         p.hline(r.x_range(), y, Stroke::new(1_f32, swatch().border));
         let b = |x, w| rect(x, y + 9., w, 34.);
         let mut end = r.right() - 12.;
+        if direct {
+            // Share the footer with parked tabs, even at 860pt. Never cover
+            // the lower half of a form with a second row of call controls.
+            let left = if self.hub.connected() {
+                (end - 548.).max(r.left() + 210.)
+            } else {
+                r.left() + 12.
+            };
+            self.direct_bar(ui, rect(left, y + 2., end - left, 48.));
+            if !self.hub.connected() {
+                return r.with_max_y(y);
+            }
+            end = left - 12.;
+        }
         if let Some(i) = owner {
             let slot = &self.hub.rooms[i];
             let has_call = slot.call.is_some();
@@ -727,7 +787,11 @@ impl BitWave {
             }
             end -= 176.;
             let status = b(end, 176.);
-            p.rect_filled(status, radius(9), swatch().selected);
+            let owner_hit = ui.interact(status, ui.id().with("owner"), Sense::click());
+            let (fill, edge) =
+                controls::interaction(&owner_hit, swatch().selected, Color32::TRANSPARENT);
+            panel(&p, status, 9, fill, edge);
+            controls::reveal(&p, &owner_hit, status);
             icon(
                 &p,
                 status.left_center() + vec2(18., 0.),
@@ -770,8 +834,7 @@ impl BitWave {
                 12.,
                 swatch().accent,
             );
-            if ui
-                .interact(status, ui.id().with("owner"), Sense::click())
+            if owner_hit
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(format!(
                     "{detail} · {name}\nKliknutím se vrátíš do místnosti."
@@ -805,16 +868,6 @@ impl BitWave {
             }
         }
         if current {
-            if self.members_drawer && swatch().fluent && owner.is_none() {
-                center(
-                    &p,
-                    r.with_min_y(y).center(),
-                    "Ovládání hovoru je v panelu členů",
-                    14.,
-                    swatch().sub,
-                );
-                return r.with_max_y(y);
-            }
             let start = self.room_controls(ui, r.with_min_y(y), owner.is_some());
             if owner.is_none() {
                 let (short, full, color) = self.connection_status();
@@ -837,9 +890,15 @@ impl BitWave {
         }
         // The lobby has its own saved list. Keep all parked sessions reachable
         // there, including temporary rooms with no saved entry.
-        center(&p, b(12., 131.).center(), "Připojeno", 14., swatch().sub);
+        let start = if end - r.left() < 360. {
+            r.left() + 12.
+        } else {
+            center(&p, b(12., 131.).center(), "Připojeno", 14., swatch().sub);
+            r.left() + 153.
+        };
         let mut strip =
-            ui.new_child(UiBuilder::new().max_rect(rect(153., y + 8., end - 153., 42.)));
+            ui.new_child(UiBuilder::new().max_rect(rect(start, y + 8., end - start, 42.)));
+        strip.set_clip_rect(strip.max_rect().intersect(ui.clip_rect()));
         let mut tabs = self
             .hub
             .rooms
@@ -864,17 +923,15 @@ impl BitWave {
                         );
                         if ui.is_rect_visible(tile) {
                             let p = ui.painter();
-                            p.rect_filled(
-                                tile,
-                                9,
-                                if active {
-                                    swatch().selected
-                                } else if hit.hovered() {
-                                    swatch().action
-                                } else {
-                                    swatch().field
-                                },
-                            );
+                            let base = if active {
+                                swatch().selected
+                            } else {
+                                swatch().field
+                            };
+                            let (fill, edge) =
+                                controls::interaction(&hit, base, Color32::TRANSPARENT);
+                            p.rect(tile, 9, fill, Stroke::new(1_f32, edge), StrokeKind::Inside);
+                            controls::reveal(p, &hit, hit.rect);
                             p.circle_filled(
                                 tile.left_center() + vec2(12., 0.),
                                 3.5,
@@ -954,11 +1011,10 @@ mod tests {
                     if a.in_room() {
                         let layout =
                             room_layout::RoomLayout::new(area, a.hub.members_hidden, false);
-                        if a.room_sidebar(ui, &layout) {
-                            a.add_room();
-                        }
+                        a.room_sidebar(ui, &layout);
                     }
                 });
+                a.room_dialogs(ctx);
             },
         )
     }
@@ -982,6 +1038,34 @@ mod tests {
         }
         a.poll(ctx);
     }
+    #[test]
+    fn home_keeps_direct_controls_with_and_without_parked_rooms() {
+        let ctx = Context::default();
+        let mut app = BitWave::active_direct_fixture();
+        for parked in [false, true] {
+            if parked {
+                let mut slot = Slot {
+                    tab_id: 7,
+                    ..Default::default()
+                };
+                slot.find.title = "Projekty".into();
+                app.hub.rooms.push(slot);
+            }
+            let out = bar(&ctx, &mut app, vec![]);
+            let labels: Vec<_> = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(labels.contains(&"Zapnout mikrofon"), "{labels:?}");
+            assert!(labels.contains(&"Ukončit"));
+            assert_eq!(labels.contains(&"Projekty"), parked);
+        }
+    }
+
     #[test]
     fn footer_labels_fit_and_settings_stay_beside_the_profile() {
         let ctx = Context::default();
@@ -1033,7 +1117,7 @@ mod tests {
                 ],
             );
         }
-        assert_eq!(a.preferences.tab, Some(Tab::Voice));
+        assert_eq!(a.preferences.tab, Some(Tab::General));
     }
 
     #[test]
@@ -1055,9 +1139,25 @@ mod tests {
         bar(&ctx, &mut a, vec![]);
         click(&ctx, &mut a, 32., 36.);
         bar(&ctx, &mut a, vec![]);
-        bar(&ctx, &mut a, vec![]);
-        click(&ctx, &mut a, 240., 337.);
-        assert_eq!(a.tab_id, first);
+        // The share footer also names Alfa. Only the drawer contains its settings gear.
+        assert!(a.hub.sidebar.drawer);
+        let row_y = bar(&ctx, &mut a, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.pos.x < 240. && t.galley.text() == "Alfa" => {
+                    Some(t.pos.y + t.galley.size().y * 0.5 + 10.)
+                }
+                _ => None,
+            })
+            .expect("parked room in the sidebar");
+        bar(
+            &ctx,
+            &mut a,
+            vec![EventInput::PointerMoved(pos2(240., row_y))],
+        );
+        click(&ctx, &mut a, 240., row_y);
+        assert_eq!(a.tab_id, first, "sidebar gear at y={row_y}");
         assert_eq!(a.preferences.tab, Some(Tab::Room));
         assert_eq!(a.preferences.editor.draft.audio.volume, Some(29));
         assert!(a.alerts.room.muted());
@@ -1550,6 +1650,22 @@ mod tests {
         a.media.at_end = true;
         bar(&ctx, &mut a, vec![]);
         click(&ctx, &mut a, 32., 504.);
+        assert!(a.in_room() && a.find.rooms.adding);
+        bar(&ctx, &mut a, vec![]);
+        let create_button = bar(&ctx, &mut a, vec![])
+            .shapes
+            .into_iter()
+            .find_map(|entry| {
+                if let Shape::Text(t) = entry.shape
+                    && t.galley.text() == "Vytvořit místnost"
+                {
+                    Some(t.pos + t.galley.size() * 0.5)
+                } else {
+                    None
+                }
+            })
+            .expect("add-room menu");
+        click(&ctx, &mut a, create_button.x, create_button.y);
         assert!(a.session.is_none() && a.hub.connected());
         create(&ctx, &mut a, "Beta");
         let second = a.ticket.clone();
@@ -1642,6 +1758,42 @@ mod tests {
         a.set_share_sound_muted(true);
         a.leave_room();
         assert!(!a.share_sound_muted);
+    }
+
+    #[test]
+    fn pause_releases_video_and_app_sound_without_changing_call_or_other_tabs() {
+        let ctx = Context::default();
+        let mut a = BitWave::default();
+        create(&ctx, &mut a, "Prezentace");
+        let me = a.me.unwrap();
+        let viewer = Session::start("Posluchač".into(), Some(a.ticket.clone()));
+        crate::network_tests::full(&viewer, 2);
+        wait(&ctx, &mut a, |a| a.room.members.len() == 2 && a.room.members.values().all(|m| m.links == 1));
+        // A synthetic grant exercises the real session without opening a capture device.
+        assert!(a.send(Action::Call { listening: true, mic: true }));
+        assert!(a.send(Action::ShareWithSound));
+        wait(&ctx, &mut a, |a| a.room.sharing == Some(me) && a.room.sound && a.room.members[&me].mic);
+        let seen = |live| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while let Ok(event) = viewer.rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                if let Output::Report(Event::State(r)) = event
+                    && (r.sharing == Some(me)) == live && r.sound == live && r.members[&me].mic {
+                    return;
+                }
+            }
+            panic!("viewer did not observe sharing = {live}");
+        };
+        seen(true);
+        a.pause_share();
+        wait(&ctx, &mut a, |a| a.room.sharing.is_none() && !a.room.sound);
+        seen(false);
+        assert!(a.paused_share.is_some() && a.room.members[&me].mic && !a.requesting);
+        a.add_room();
+        assert!(a.paused_share.is_none());
+        assert!(a.hub.rooms[0].paused_share.is_some());
+        a.lock_media();
+        assert!(a.hub.rooms[0].paused_share.is_none());
+        a.unlock_media();
     }
 
     #[test]
@@ -1798,22 +1950,76 @@ mod tests {
     }
 
     #[test]
+    fn history_preserves_lobby_draft_without_restoring_credentials_or_discovery() {
+        let ctx = Context::default();
+        let mut a = BitWave::default();
+        a.find.ephemeral = true;
+        create(&ctx, &mut a, "Alfa");
+        let id = a.tab_id;
+        caption_frame(&ctx, &mut a, vec![]);
+        a.add_room();
+        a.new_managed_room("Večery".into(), true);
+        a.name = "Tom".into();
+        a.access.enabled = true;
+        caption_frame(&ctx, &mut a, vec![]);
+        caption_frame(&ctx, &mut a, travel_keys(Key::ArrowLeft));
+        assert_eq!(a.tab_id, id);
+        assert!(a.hub.lobby_draft.is_some());
+        caption_frame(&ctx, &mut a, travel_keys(Key::ArrowRight));
+        assert_eq!(a.find.title, "Večery");
+        assert_eq!(a.name, "Tom");
+        assert!(a.access.enabled && a.find.live_only && !a.find.active);
+        assert!(a.session.is_none() && a.find.browser.is_none());
+        a.activate(id);
+        assert!(a.park_active_room());
+        assert_ne!(a.name, "Tom");
+        assert!(!a.access.enabled);
+        assert!(a.hub.lobby_draft.is_some());
+        a.lock_media();
+        assert!(a.hub.lobby_draft.is_none());
+    }
+
+    #[test]
+    fn caption_returns_to_live_room_without_interrupting_a_share_or_a_draft() {
+        let ctx = Context::default();
+        let mut a = BitWave::default();
+        a.find.ephemeral = true;
+        create(&ctx, &mut a, "Alfa");
+        let id = a.tab_id;
+        a.requesting = true;
+        a.draft = "Rozepsáno v místnosti".into();
+        caption_frame(&ctx, &mut a, vec![]);
+        a.open_people();
+        caption_frame(&ctx, &mut a, vec![]);
+        assert!(a.social.open && !a.chat_exposed());
+        caption_frame(&ctx, &mut a, travel_keys(Key::ArrowLeft));
+        assert!(!a.social.open && a.requesting && a.in_room());
+        assert_eq!(a.tab_id, id);
+        caption_frame(&ctx, &mut a, travel_keys(Key::ArrowRight));
+        assert!(a.social.open && a.requesting && a.in_room());
+        assert_eq!(a.draft, "Rozepsáno v místnosti");
+        assert_eq!(a.tab_id, id);
+    }
+
+    fn travel_keys(key: Key) -> Vec<EventInput> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| EventInput::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::ALT,
+            })
+            .collect()
+    }
+
+    #[test]
     fn caption_history_traverses_live_rooms_and_home_without_moving_drafts_or_sharing() {
         let ctx = Context::default();
         let mut a = BitWave::default();
         let draw = |a: &mut BitWave, events| caption_frame(&ctx, a, events);
-        let key = |key| {
-            [true, false]
-                .into_iter()
-                .map(|pressed| EventInput::Key {
-                    key,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers: Modifiers::ALT,
-                })
-                .collect()
-        };
+        let key = travel_keys;
         draw(&mut a, vec![]);
         create(&ctx, &mut a, "Alfa");
         let first = a.tab_id;

@@ -20,7 +20,7 @@ fn upload_notice(original_only: bool) -> &'static str {
 }
 
 // The panel, pending selection, draft and reply move together with their room tab.
-pub(super) enum Selected {
+pub(in crate::app) enum Selected {
     Image {
         item: Rendered,
         from_pixels: bool,
@@ -36,43 +36,50 @@ pub(super) enum Selected {
 }
 
 impl Selected {
-    // Scale the first decoded frame once on the preparing thread, while retaining
-    // the original encoded bytes for sending and the optional full-size view.
+    // The draft keeps the full encoded bytes, but only a small, bounded
+    // animation for the composer. Thinning adds the omitted frame delays.
     pub(super) fn compact(mut self) -> Self {
-        if let Self::Image { item, .. } = &mut self
-            && let Some(pic) = &mut item.pic
-        {
-            pic.frames.truncate(1);
-            let [w, h] = pic.size;
-            if w > 192 || h > 192 {
-                let pixels = std::mem::take(&mut pic.frames[0].pixels);
-                let rgba = image::RgbaImage::from_raw(w as u32, h as u32, pixels)
-                    .expect("decoded RGBA dimensions");
-                let small = image::DynamicImage::ImageRgba8(rgba)
-                    .thumbnail(192, 192)
-                    .into_rgba8();
-                pic.size = [small.width() as usize, small.height() as usize];
-                pic.frames[0].pixels = small.into_raw();
+        if let Self::Image { item, .. } = &mut self {
+            while item.pic.as_ref().is_some_and(|p| p.frames.len() > 32) {
+                item.reduce_frames();
+            }
+            if let Some(pic) = &mut item.pic {
+                let [w, h] = pic.size;
+                let side = if pic.frames.len() > 1 { 72 } else { 192 };
+                if w > side || h > side {
+                    for slide in &mut pic.frames {
+                        let pixels = std::mem::take(&mut slide.pixels);
+                        let rgba = image::RgbaImage::from_raw(w as u32, h as u32, pixels)
+                            .expect("decoded RGBA dimensions");
+                        let small = image::imageops::thumbnail(
+                            &rgba,
+                            (w * side / w.max(h)).max(1) as u32,
+                            (h * side / w.max(h)).max(1) as u32,
+                        );
+                        pic.size = [small.width() as usize, small.height() as usize];
+                        slide.pixels = small.into_raw();
+                    }
+                }
             }
         }
         self
     }
 
-    pub(super) fn read(path: PathBuf) -> anyhow::Result<Self> {
+    pub(in crate::app) fn read(path: PathBuf) -> anyhow::Result<Self> {
         let (name, size) = files::inspect(&path)?;
         let inline = path
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|ext| {
-                ["png", "jpg", "jpeg", "gif"]
+                ["png", "jpg", "jpeg", "jfif", "gif", "webp", "bmp"]
                     .iter()
                     .any(|e| ext.eq_ignore_ascii_case(e))
             });
-        // Other formats and large images only need metadata for the confirmation.
-        if inline && size <= picture::LIMIT as u64 {
+        // Keep original bytes if they fit. Try a bounded conversion before falling back to a file.
+        if inline && size <= picture::IMPORT_LIMIT as u64 {
             let mut bytes = Vec::new();
             std::fs::File::open(&path)?
-                .take(picture::LIMIT as u64 + 1)
+                .take(picture::IMPORT_LIMIT as u64 + 1)
                 .read_to_end(&mut bytes)?;
             anyhow::ensure!(
                 bytes.len() as u64 == size,
@@ -82,6 +89,15 @@ impl Selected {
                 return Ok(Self::Image {
                     item: Rendered::new(Arc::new(bytes), Some(pic)),
                     from_pixels: false,
+                    name,
+                });
+            }
+            if let Ok(bytes) = picture::import(&bytes)
+                && let Ok(pic) = picture::decode(&bytes)
+            {
+                return Ok(Self::Image {
+                    item: Rendered::new(Arc::new(bytes), Some(pic)),
+                    from_pixels: true,
                     name,
                 });
             }
@@ -203,17 +219,15 @@ impl Panel {
         });
         let focus = enabled && (hit.hovered() || hit.has_focus());
         let p = ui.painter();
-        panel(
-            p,
-            r,
-            9,
-            swatch().bg,
-            if focus {
-                swatch().accent
-            } else {
-                swatch().border
-            },
-        );
+        let (fill, border) = if enabled {
+            controls::interaction(&hit, swatch().bg, swatch().border)
+        } else {
+            (swatch().bg, swatch().border)
+        };
+        panel(p, r, 9, fill, border);
+        if enabled {
+            controls::reveal(p, &hit, r);
+        }
         let inner = r.shrink2(vec2(9., if validity.is_empty() { 9. } else { 4. }));
         file_name(p, inner.with_max_y(inner.top() + 20.), &file.name);
         let small = r.width() < 188.;
@@ -382,6 +396,7 @@ impl BitWave {
         if !self.media.has_attachment() {
             return 0.;
         }
+        let active = self.chat_exposed();
         let media = &mut self.media;
         let count = media.pending.len() + usize::from(media.opening.is_some());
         let r = if count == 1 {
@@ -414,12 +429,13 @@ impl BitWave {
                         &files::size(item.bytes.len() as u64),
                         info,
                     );
-                    item.paint_playing(ui, thumb, false);
-                    if ui
-                        .interact(thumb, ui.id().with("draft-zoom"), Sense::click())
-                        .on_hover_cursor(CursorIcon::ZoomIn)
-                        .on_hover_text("Zvětšit náhled")
-                        .clicked()
+                    let handled = item.paint_draft(ui, thumb, active);
+                    if !handled
+                        && ui
+                            .interact(thumb, ui.id().with("draft-zoom"), Sense::click())
+                            .on_hover_cursor(CursorIcon::ZoomIn)
+                            .on_hover_text("Zvětšit náhled")
+                            .clicked()
                     {
                         media.zoom = Some(item.bytes.clone());
                     }
@@ -494,6 +510,7 @@ impl BitWave {
             return;
         }
         if let Err(error) = self.next_attachment() {
+            crate::app::Category::Chat.error("Odesílání příloh se zastavilo");
             let media = &mut self.media;
             self.error = format!("Odesílání příloh se zastavilo. {error}");
             media.pending = std::mem::take(&mut media.outbox);
@@ -915,11 +932,23 @@ mod tests {
             panic!()
         };
         assert_eq!(&*item.bytes, &bytes);
-        assert_eq!(item.pic.as_ref().unwrap().frames.len(), 1);
+        // The GIF signature wins even though this fixture has a PNG extension.
+        assert_eq!(item.pic.as_ref().unwrap().frames.len(), 2);
         assert!(!app.room_dialog_open());
         let out = frame(&mut app, vec![]);
         assert!(out.shapes.iter().any(|entry| matches!(&entry.shape,Shape::Text(t) if t.galley.text()=="náhled.PNG" && t.pos.y < 400.)));
         assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+        let Some(Selected::Image { item, .. }) = app.media.pending.front_mut() else {
+            panic!()
+        };
+        assert_eq!(item.frame, 0);
+        item.next = Instant::now();
+        frame(&mut app, vec![]);
+        let Some(Selected::Image { item, .. }) = app.media.pending.front() else {
+            panic!()
+        };
+        assert_eq!(item.frame, 1);
+        assert_eq!(&*item.bytes, &bytes);
         cancel(&mut app);
         let doc = temp.path().join("Dokument.txt");
         std::fs::write(&doc, b"example")?;
@@ -938,6 +967,7 @@ mod tests {
             ..Default::default()
         };
         app.find.ephemeral = true;
+        app.preferences.chat.enter_sends = false;
         let frame = |app: &mut BitWave, events| {
             app.poll(&ctx);
             let _ = ctx.run(

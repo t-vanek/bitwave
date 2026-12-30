@@ -232,13 +232,9 @@ impl Device {
         let enter = if matches!(self.page, Page::Confirm | Page::Recover) {
             ui.add_space(8.);
             let input = ui.add(
-                TextEdit::singleline(&mut *self.typed)
+                TextBox::secret(&mut self.typed, 96)
                     .id_salt(("recovery", self.entry_id))
-                    .hint_text("Obnovovací kód")
-                    .password(true)
-                    .char_limit(96)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(10, 9)),
+                    .hint("Obnovovací kód"),
             );
             ui.label(format!(
                 "{} / 64 znaků",
@@ -253,12 +249,7 @@ impl Device {
         }
         ui.add_space(10.);
         if ui
-            .add_sized(
-                [ui.available_width(), 40.],
-                Button::new(RichText::new(label).strong().color(swatch().ink))
-                    .fill(swatch().accent)
-                    .corner_radius(radius(10)),
-            )
+            .add_sized([ui.available_width(), 40.], controls::primary(label))
             .clicked()
             || enter
         {
@@ -274,7 +265,7 @@ impl Device {
                 if self.page == Page::Confirm && ui.link("Znovu zobrazit kód").clicked() {
                     self.change(Page::Save);
                 }
-                if ui.button("Zrušit aktivaci").clicked() {
+                if ui.action_button("Zrušit aktivaci").clicked() {
                     match vault::cancel_setup() {
                         Ok(()) => {
                             self.status = Status::Off;
@@ -384,7 +375,7 @@ impl BitWave {
                     ui,
                     "Ukonči BitWave přes nabídku u hodin a znovu ho otevři. Po ověření dostaneš obnovovací kód. Data dosud chrání původní ochrana účtu Windows.",
                 );
-                if ui.button("Zrušit plánovanou aktivaci").clicked() {
+                if ui.action_button("Zrušit plánovanou aktivaci").clicked() {
                     toggle = Some(false);
                 }
             } else {
@@ -413,7 +404,7 @@ impl BitWave {
                     if ui
                         .add_enabled(
                             e.hello == Some(true) && matches!(e.device.tpm, Some(Ok(()))),
-                            Button::new("Připravit šifrování při dalším spuštění…"),
+                            controls::secondary("Připravit šifrování při dalším spuštění…"),
                         )
                         .clicked()
                     {

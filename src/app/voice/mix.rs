@@ -62,22 +62,28 @@ fn stage(ui: &mut Ui, rows: &mut [Listener<'_>], selected: usize) -> Response {
 impl BitWave {
     pub(in crate::app) fn member_volume(&mut self, ui: &mut Ui, key: &[u8; 32]) {
         let temporary = self.find.ephemeral;
+        self.member_fader(ui, key, if temporary {
+            "Hlasitost pro tuto návštěvu"
+        } else {
+            "Hlasitost uživatele"
+        });
+    }
+
+    pub(in crate::app) fn member_fader(&mut self, ui: &mut Ui, key: &[u8; 32], caption: &str) {
+        let temporary = self.find.ephemeral;
         let mixer = self.session.as_ref().map(|session| &session.mixer);
         let mut value = mixer
             .filter(|_| temporary)
             .and_then(|mix| mix.temporary(key))
             .unwrap_or_else(|| self.voice_settings.mix.lock().unwrap().get(key));
-        let caption = if temporary {
-            "Hlasitost pro tuto návštěvu"
-        } else {
-            "Hlasitost uživatele"
-        };
-        ui.colored_label(swatch().sub, caption);
+        let title = ui.add(Label::new(RichText::new(caption).color(swatch().sub)).truncate())
+            .on_hover_text(caption);
         ui.spacing_mut().slider_width = ui.available_width() - 78.;
         let level = ui.add_enabled(
             !temporary || mixer.is_some(),
-            Slider::new(&mut value.volume, 0..=200).suffix(" %"),
+            settings_ui::slider(Slider::new(&mut value.volume, 0..=200).suffix(" %")),
         );
+        let level = level.labelled_by(title.id);
         if level.changed() {
             if temporary {
                 if let Some(mix) = mixer {
@@ -171,7 +177,7 @@ impl BitWave {
                             });
                         let name_response = ui
                             .add_sized(
-                                [name_width, 30.],
+                                [name_width, TEXT_BOX_HEIGHT],
                                 Label::new(name)
                                     .halign(Align::Min)
                                     .truncate()
@@ -182,13 +188,18 @@ impl BitWave {
                             selected = i;
                         }
                         ui.spacing_mut().slider_width = (ui.available_width() - 158.).max(40.);
-                        let level =
-                            ui.add(Slider::new(&mut row.value.volume, 0..=200).suffix(" %"));
+                        let level = ui.add(settings_ui::slider(
+                            Slider::new(&mut row.value.volume, 0..=200).suffix(" %"),
+                        ));
+                        let level = level.labelled_by(name_response.id);
                         if level.changed() {
                             selected = i;
                         }
                         if ui
-                            .add_enabled(row.value != Placement::default(), Button::new("Obnovit"))
+                            .add_enabled(
+                                row.value != Placement::default(),
+                                controls::secondary("Obnovit"),
+                            )
                             .on_hover_text("Vrátit hlasitost na 100 % a polohu na střed")
                             .clicked()
                         {
@@ -262,7 +273,7 @@ mod tests {
             }
             let frame = ctx.run(input, |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    settings_ui::style(ui);
+                    settings_ui::control_style(ui);
                     ui.set_width(550.);
                     a.voice_mix(ui);
                 });

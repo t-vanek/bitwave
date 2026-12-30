@@ -70,35 +70,31 @@ impl BitWave {
                 CursorIcon::Default
             })
             .on_hover_text(hint);
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, available, label));
-        let bg = if pinned {
-            swatch().selected
-        } else if response.hovered() && available {
-            swatch().action
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, available && response.enabled(), label)
+        });
+        let theme = swatch();
+        let (bg, edge) = if available {
+            controls::interaction(
+                &response,
+                if pinned { theme.selected } else { theme.field },
+                if pinned { theme.accent } else { theme.field },
+            )
         } else {
-            swatch().field
+            (theme.field, theme.field)
         };
         let fg = if pinned {
-            swatch().accent
+            theme.accent
         } else if available {
-            swatch().text
+            theme.text
         } else {
-            swatch().sub
+            theme.sub
         };
         let painter = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-        panel(
-            &painter,
-            r,
-            10,
-            bg,
-            if swatch().fluent && (response.has_focus() || pinned) {
-                swatch().accent
-            } else if response.has_focus() {
-                IRIS
-            } else {
-                bg
-            },
-        );
+        panel(&painter, r, 10, bg, edge);
+        if available {
+            controls::reveal(&painter, &response, r);
+        }
         let wide = r.width() > 100.;
         let c = if wide {
             r.left_center() + vec2(21., 0.)

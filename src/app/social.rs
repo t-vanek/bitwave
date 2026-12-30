@@ -17,6 +17,8 @@ mod ui;
 mod ui_tests;
 use calls::{Direct, Phase};
 
+pub(super) const PEOPLE_HEADER_HEIGHT: f32 = 58.;
+
 #[derive(Default)]
 pub(super) struct Social {
     pub(super) open: bool,
@@ -27,7 +29,15 @@ pub(super) struct Social {
     book: Book,
     note: String,
     chosen: Option<Profile>,
+    other_chosen: Option<Profile>,
+    reveal_chosen: bool,
+    query: String,
+    // The inline recipient picker has its own filter and never changes the
+    // previous recipient until the user explicitly selects a friend.
+    recipient_query: Option<String>,
     editing: Option<Profile>,
+    layouts: rich::Layouts,
+    images: media::ImageCache,
     paste: Option<(Profile, u32)>,
     retry: Option<Instant>,
     removing: Option<Profile>,
@@ -53,11 +63,18 @@ struct Chat {
     portraits: portraits::Cache,
     draft: String,
     attachment: attachments::Attachment,
+    opening: Option<attachments::Preparing>,
     downloads: crate::files::Downloads,
     downloads_bound: bool,
     unread: u32,
     failure: Option<Instant>,
     problem: String,
+}
+
+pub(super) struct SearchConversation<'a> {
+    pub(super) peer: Profile,
+    pub(super) name: &'a str,
+    pub(super) messages: &'a VecDeque<crate::net::archive::Post>,
 }
 
 #[derive(Default)]
@@ -99,11 +116,20 @@ impl Typing {
 }
 
 impl Social {
+    fn list_query(&self) -> &str {
+        self.recipient_query
+            .as_deref()
+            .unwrap_or(&self.query)
+            .trim()
+    }
+
     // Bind a paste to the conversation selected at the beginning of this frame.
     pub(super) fn route_paste(&mut self, sequence: Option<u32>) -> Option<u32> {
         self.paste = None;
         if self.open {
-            self.paste = self.chosen.zip(sequence);
+            if self.conversations && self.recipient_query.is_none() {
+                self.paste = self.chosen.zip(sequence);
+            }
             None
         } else {
             sequence
@@ -178,53 +204,160 @@ impl Social {
             .filter(|(_, p)| p.relation == Relation::Incoming)
             .map(|(key, _)| *key)
     }
-    pub(super) fn count(&self) -> u32 {
+    #[cfg(test)]
+    fn count(&self) -> u32 {
         self.unread().saturating_add(self.requests().count() as u32)
     }
     fn editing(&mut self, next: Option<Profile>, keep: bool) {
+        if self.editing != next {
+            self.images.park();
+            self.layouts = Default::default();
+        }
         if self.editing != next
-            && !keep
-            && let Some(chat) = self.editing.and_then(|k| self.links.get_mut(&k))
+            && let Some((peer, chat)) = self
+                .editing
+                .and_then(|k| self.links.get_mut(&k).map(|c| (k, c)))
         {
-            chat.draft.clear();
-            if matches!(chat.attachment, attachments::Attachment::Pending { .. }) {
-                chat.attachment = Default::default();
+            chat.typing.update(&chat.session, Some(peer), false, false);
+            if !keep {
+                chat.draft.clear();
+                chat.opening = None;
+                if matches!(chat.attachment, attachments::Attachment::Pending { .. }) {
+                    chat.attachment = Default::default();
+                }
             }
         }
         self.editing = next;
     }
 
     fn choose(&mut self, k: Profile) {
+        self.recipient_query = None;
         self.chosen = Some(k);
+        self.reveal_chosen = true;
         self.removing = None;
         self.stopping = None;
     }
 }
 
 impl BitWave {
+    // The social page shares the desktop and current room's media session.
+    // Keep an independent widget namespace for the list, editor and shortcuts.
+    pub(super) fn people_page(&mut self, ui: &mut Ui) {
+        let mut r = ui.max_rect();
+        if self.remote_media() || self.call.is_some() || self.sharing.is_some() || self.requesting {
+            r = self.room_bar(ui, r);
+        }
+        let mut page = ui.new_child(UiBuilder::new().id_salt("people-page").max_rect(r));
+        page.set_clip_rect(r);
+        if self.room_dialog_open() {
+            page.disable();
+        }
+        let escape = self.room_shortcuts_enabled(ui.ctx()) && !ui.ctx().wants_keyboard_input();
+        let split = r.left() + 60.;
+        let nav = r
+            .with_max_x(r.left() + rooms::lobby_width(r.width()))
+            .with_max_y(r.bottom() - 30.);
+        page.painter().rect_filled(r, 0, swatch().bg);
+        if swatch().fluent {
+            self.room_surface(&page, nav, fluent::Strip::List);
+        } else {
+            page.painter().rect_filled(nav, 0, swatch().panel);
+        }
+        self.people_rail(&mut page, r.with_max_x(split));
+        if self.social.open {
+            self.people_ui(&mut page, r.with_min_x(split), nav.with_min_x(split));
+            if escape
+                && self.room_shortcuts_enabled(ui.ctx())
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+            {
+                if self.social.removing.take().is_none() && self.social.stopping.take().is_none() {
+                    if self.social.query.is_empty() {
+                        self.people_back();
+                    } else {
+                        self.social.query.clear();
+                    }
+                }
+            }
+        }
+        if !self.social.open {
+            ui.ctx().request_repaint();
+        }
+    }
+
     pub(super) fn private_unread(&self) -> usize {
         self.social.unread() as usize
     }
+    pub(super) fn private_unread_for(&self, key: Profile) -> u32 {
+        self.social.links.get(&key).map_or(0, |chat| chat.unread)
+    }
+    pub(super) fn direct_peer(&self) -> Option<Profile> {
+        self.social.call.as_ref().map(|call| call.peer)
+    }
+    pub(super) fn open_direct_call(&mut self) {
+        if let Some(key) = self.direct_peer() {
+            self.open_call_contact(key);
+        }
+    }
+    // Answering or declining a call does not imply reading the caller's messages.
+    pub(super) fn open_call_contact(&mut self, key: Profile) {
+        if self.quick_friends().any(|(id, _)| id == key) {
+            self.open_friends(false);
+            self.social.choose(key);
+        }
+    }
     pub(super) fn friend_requests(&self) -> usize {
         self.social.requests().count()
+    }
+
+    pub(super) fn first_request(&self) -> Option<Profile> {
+        self.social.requests().next()
+    }
+
+    pub(super) fn has_request(&self, key: Profile) -> bool {
+        self.social
+            .book
+            .people
+            .get(&key)
+            .is_some_and(|p| p.relation == Relation::Incoming)
+    }
+
+    pub(super) fn open_friend_request(&mut self, peer: Profile) {
+        self.open_friends(false);
+        if let Some(key) = self
+            .has_request(peer)
+            .then_some(peer)
+            .or_else(|| self.first_request())
+        {
+            self.social.choose(key);
+        }
     }
     pub(super) fn dm_calling(&self) -> bool {
         self.social.call.is_some()
     }
 
-    pub(super) fn quick_friends(&self) -> impl Iterator<Item = (Profile, &str)> {
+    fn contact_owner(&self) -> Option<Profile> {
         let social = &self.social;
-        let owner = social.book.owner;
-        let available = !self.media_locked()
+        let owner = social.book.owner?;
+        (!self.media_locked()
             && !social.failed
-            && owner.is_some()
-            && self.room_profile().is_none_or(|key| owner == Some(key));
-        social
+            && self.room_profile().is_none_or(|key| owner == key))
+        .then_some(owner)
+    }
+
+    pub(super) fn quick_friend_name(&self, key: Profile) -> Option<&str> {
+        let owner = self.contact_owner()?;
+        let contact = self.social.book.people.get(&key)?;
+        (key != owner && contact.relation == Relation::Friend).then_some(contact.name.as_str())
+    }
+
+    pub(super) fn quick_friends(&self) -> impl Iterator<Item = (Profile, &str)> {
+        let owner = self.contact_owner();
+        self.social
             .book
             .people
             .iter()
             .filter_map(move |(&key, contact)| {
-                (available && Some(key) != owner && contact.relation == Relation::Friend)
+                (owner.is_some_and(|id| id != key) && contact.relation == Relation::Friend)
                     .then_some((key, contact.name.as_str()))
             })
     }
@@ -238,31 +371,141 @@ impl BitWave {
     }
 
     pub(super) fn quick_message(&mut self, key: Profile) {
-        if self.quick_friends().any(|(id, _)| id == key) {
+        if self.quick_friend_name(key).is_some() {
             self.open_friends(true);
             self.social.choose(key);
         }
     }
+
+    // The search overlay itself obscures the conversation. Resolve the
+    // selected identity without treating the modal as a read receipt.
+    pub(super) fn quick_conversation(&self) -> Option<SearchConversation<'_>> {
+        let social = &self.social;
+        if !social.open
+            || !social.conversations
+            || social.recipient_query.is_some()
+            || social.stopping.is_some()
+            || self.alerts.private
+            || self.alerts.hidden
+        {
+            return None;
+        }
+        let peer = social.chosen?;
+        let contact = self.quick_friend_name(peer)?;
+        let name = self
+            .room
+            .members
+            .values()
+            .find(|m| m.profile == Some(peer))
+            .map_or(contact, |m| m.name.as_str());
+        Some(SearchConversation {
+            peer,
+            name,
+            messages: &social.links.get(&peer)?.messages,
+        })
+    }
+
+    pub(super) fn seek_private_message(
+        &mut self,
+        peer: Profile,
+        cursor: crate::net::archive::Cursor,
+    ) {
+        if self.quick_conversation().is_some_and(|c| c.peer == peer)
+            && let Some(chat) = self.social.links.get_mut(&peer)
+        {
+            chat.pages.seek_loaded(&chat.messages, cursor);
+        }
+    }
+
+    pub(super) fn open_people(&mut self) {
+        let messages = self.preferences.people_messages.unwrap_or_else(|| {
+            self.friend_requests() == 0
+                && self.social.links.values().any(|chat| {
+                    chat.unread > 0 || !chat.messages.is_empty() || !chat.draft.is_empty()
+                })
+        });
+        self.open_friends(messages);
+    }
+
+    pub(super) fn leave_people(&mut self) {
+        if !self.social.open {
+            return;
+        }
+        self.social.editing(None, self.preferences.chat.keep_drafts);
+        self.social.open = false;
+        self.social.query.clear();
+        self.social.recipient_query = None;
+        self.social.paste = None;
+        self.social.removing = None;
+        self.social.stopping = None;
+        if let Some(session) = &self.session {
+            session.video_visible(true);
+        }
+    }
+
     pub(super) fn open_friends(&mut self, messages: bool) {
+        if self.media_locked() {
+            return;
+        }
+        let entering = !self.social.open;
+        if entering {
+            self.hub.sidebar.drawer = false;
+            self.hub.sidebar.sections_expanded = false;
+            self.members_drawer = false;
+            self.view.fullscreen = false;
+            self.alerts.reading = false;
+            self.media.park_chat();
+            if let Some(session) = &self.session {
+                self.typing.update(session, None, false, false);
+                session.video_visible(self.pip_here());
+            }
+        }
         let social = &mut self.social;
+        let changed = social.conversations != messages;
+        if changed {
+            social.editing(None, self.preferences.chat.keep_drafts);
+            std::mem::swap(&mut social.chosen, &mut social.other_chosen);
+            social.paste = None;
+        }
         social.open = true;
         social.conversations = messages;
+        social.query.clear();
+        social.recipient_query = None;
+        social.reveal_chosen = true;
         social.removing = None;
         social.stopping = None;
-        let next = if messages {
-            social.call.as_ref().map(|c| c.peer).or_else(|| {
-                social
-                    .links
-                    .iter()
-                    .find(|(_, c)| c.unread > 0)
-                    .map(|(k, _)| *k)
+        // Restoring a tab must never consume messages that arrived while away.
+        if messages
+            && (entering || changed)
+            && social.chosen.is_some_and(|key| {
+                social.links.get(&key).is_none_or(|chat| chat.unread > 0)
+                    || !social
+                        .book
+                        .people
+                        .get(&key)
+                        .is_some_and(|p| p.relation == Relation::Friend)
             })
-        } else {
-            social.requests().next()
-        };
-        if let Some(key) = next {
-            social.choose(key);
+        {
+            social.chosen = None;
         }
+        if self.preferences.people_messages != Some(messages) {
+            self.preferences.people_messages = Some(messages);
+            self.save_panel_layout();
+        }
+    }
+
+    fn exposed_conversation(&self) -> Option<Profile> {
+        (self.social.open
+            && self.social.conversations
+            && self.social.recipient_query.is_none()
+            && !self.alerts.hidden
+            && !self.was_minimized
+            && !self.room_dialog_open()
+            && self.social.removing.is_none()
+            && self.social.stopping.is_none()
+            && !self.media_locked())
+        .then_some(self.social.chosen)
+        .flatten()
     }
 
     pub(super) fn load_social(&mut self) {
@@ -362,7 +605,7 @@ impl BitWave {
                     return;
                 }
                 let name = member.name.clone();
-                self.social.store(|b| {
+                if self.social.store(|b| {
                     b.people.insert(
                         k,
                         Contact {
@@ -371,7 +614,9 @@ impl BitWave {
                             relation: Relation::Incoming,
                         },
                     );
-                });
+                }) {
+                    self.alerts.friend_request_notice(k);
+                }
             }
             Signal::Cancel(secret)
                 if existing
@@ -405,13 +650,13 @@ impl BitWave {
                 None,
                 self.social.book.status != Presence::Invisible
                     && !self.social.open
-                    && !self.draft.trim().is_empty()
+                    && composer::has_text(&self.draft)
                     && response.has_focus(),
                 response.changed(),
             );
         }
     }
-    pub(super) fn typing_line(&mut self, ui: &Ui, composer: Rect) {
+    pub(super) fn typing_line(&mut self, ui: &Ui, footer: Rect, draft: &Response) {
         self.typing.prune();
         let names = self
             .room
@@ -425,14 +670,9 @@ impl BitWave {
             .collect::<Vec<_>>();
         let label = match names.as_slice() {
             [] => {
-                if self.preferences.chat.hint {
-                    self.preferences.chat.paint_hint(
-                        ui.painter(),
-                        composer.right_bottom() + vec2(-4., 2.),
-                        composer.width() - 8.,
-                        Align2::RIGHT_TOP,
-                    );
-                }
+                self.preferences
+                    .chat
+                    .paint_hint(ui, footer, draft, &self.draft);
                 return;
             }
             [name] => format!("{name} píše…"),
@@ -441,12 +681,7 @@ impl BitWave {
         };
         fit_text(
             ui.painter(),
-            rect(
-                composer.left() + 10.,
-                composer.bottom(),
-                composer.width() - 20.,
-                18.,
-            ),
+            footer.shrink2(vec2(10., 0.)),
             &label,
             12.,
             swatch().accent,
@@ -485,6 +720,7 @@ impl BitWave {
                 portraits: Default::default(),
                 draft: String::new(),
                 attachment: Default::default(),
+                opening: None,
                 downloads: Default::default(),
                 downloads_bound: false,
                 unread: 0,
@@ -494,6 +730,7 @@ impl BitWave {
             if let Some(mut old) = old {
                 chat.draft = old.draft;
                 chat.attachment = old.attachment;
+                chat.opening = old.opening;
                 old.downloads.interrupt();
                 chat.downloads = old.downloads;
                 chat.unread = old.unread;
@@ -516,13 +753,7 @@ impl BitWave {
     }
     pub(super) fn poll_social(&mut self, ctx: &Context) {
         let policy = self.receipt_policy(false);
-        if std::mem::take(&mut self.alerts.social_jump) {
-            if self.preferences.tab.is_some() && self.preferences.tab != Some(Tab::Security) {
-                self.close_tabs();
-            }
-            self.downloads_open = false;
-            self.open_friends(self.dm_calling() || self.private_unread() > 0);
-        }
+        self.poll_social_notice();
         if self.media_locked() {
             return;
         }
@@ -541,12 +772,13 @@ impl BitWave {
         self.ensure_links();
         let presence = self.social.presence();
         let mut controls = vec![];
-        let mut notify = false;
+        let focused_peer = self.exposed_conversation().filter(|_| self.alerts.focused);
         for (&peer, chat) in &mut self.social.links {
             if chat.failure.is_some() {
                 continue;
             }
             chat.poll_attachment(ctx);
+            let mut notify = false;
             for _ in 0..96 {
                 use std::sync::mpsc::TryRecvError;
                 let output = match chat.session.rx.try_recv() {
@@ -588,6 +820,17 @@ impl BitWave {
                         }
                         other => controls.push((peer, Some(other))),
                     },
+                    Output::Evicted(ids) => {
+                        for post in &mut chat.messages {
+                            if ids.contains(&post.details.id) && post.image.take().is_some() {
+                                post.details.missing_image = true;
+                            }
+                        }
+                        if self.social.chosen == Some(peer) {
+                            self.social.images = Default::default();
+                            self.social.layouts = Default::default();
+                        }
+                    }
                     Output::Post(post)
                         if post.key == peer || Some(post.key) == self.social.book.owner =>
                     {
@@ -596,10 +839,7 @@ impl BitWave {
                         }
                         chat.delivery.arrived(&post, policy);
                         chat.downloads.changed(&post);
-                        let focused = self.social.open
-                            && self.social.chosen == Some(peer)
-                            && self.alerts.focused
-                            && !self.alerts.hidden;
+                        let focused = focused_peer == Some(peer);
                         if chat.pages.receive(&mut chat.messages, post, peer, focused) {
                             chat.unread = chat.unread.saturating_add(1);
                             notify = true;
@@ -622,6 +862,7 @@ impl BitWave {
                         }
                     }
                     Output::ChatError(error) => {
+                        crate::app::Category::Chat.error("Operace soukromého chatu selhala");
                         chat.delivery.sending = None;
                         chat.problem = error
                     }
@@ -637,6 +878,9 @@ impl BitWave {
                     _ => {}
                 }
             }
+            if notify {
+                self.alerts.direct_notice(peer, false);
+            }
             chat.delivery
                 .pump(ctx, &chat.session, policy, |k| chat.connected && k == peer);
             if chat.downloads_bound && chat.failure.is_none() {
@@ -650,9 +894,6 @@ impl BitWave {
             {
                 chat.announced = Some(Instant::now());
             }
-        }
-        if notify {
-            self.alerts.direct_notice(false);
         }
         for (k, msg) in controls {
             self.direct_signal(k, msg);

@@ -173,13 +173,12 @@ impl Player {
         let mut preview = None;
         settings_ui::card(ui, |ui| {
             settings_ui::heading(ui, "Zvuky oznámení a akcí");
-            ui.horizontal(|ui| {
-                ui.label("Hlasitost");
-                ui.spacing_mut().slider_width = (ui.available_width() - 94.).max(60.);
-                dragging = ui
-                    .add(Slider::new(&mut p.volume, 0..=100).suffix(" %"))
-                    .dragged();
-            });
+            dragging = settings_ui::slider_row(
+                ui,
+                "Hlasitost",
+                Slider::new(&mut p.volume, 0..=100).suffix(" %"),
+            )
+            .dragged();
             settings_ui::hint(
                 ui,
                 "Zvuky přehraje výchozí výstup Windows. Hlasitost hovoru se nezmění.",
@@ -192,13 +191,16 @@ impl Player {
                     (Ringtone::Dew, "Kapky"),
                     (Ringtone::Sonar, "Sonar"),
                 ] {
-                    if ui.selectable_label(p.actions.tone == tone, name).clicked() {
+                    if ui
+                        .add(settings_ui::choice(name, p.actions.tone == tone))
+                        .clicked()
+                    {
                         p.actions.tone = tone;
                         preview = Some(Ring(tone));
                     }
                 }
                 if ui
-                    .add_enabled(p.volume > 0, Button::new("Poslechnout"))
+                    .add_enabled(p.volume > 0, controls::secondary("Poslechnout"))
                     .clicked()
                 {
                     preview = Some(Ring(p.actions.tone));
@@ -247,14 +249,16 @@ impl Player {
                     Some(("Konec", Stop)),
                 ),
             ] {
-                let (r, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
+                let (r, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), TEXT_BOX_HEIGHT),
+                    Sense::hover(),
+                );
                 let x = r.right() - 204.;
                 settings_ui::switch_at(ui, r.with_max_x(x - 16.), enabled, name);
                 for (i, (label, cue)) in std::iter::once(first).chain(second).enumerate() {
-                    let area = rect(x + 105. * i as f32, r.top() + 1., 99., 30.);
+                    let area = rect(x + 105. * i as f32, r.top(), 99., TEXT_BOX_HEIGHT);
                     if ui
-                        .put(area, Button::new(label).fill(swatch().field))
+                        .put(area, controls::secondary(label))
                         .on_hover_text(format!("Poslechnout · {name}"))
                         .clicked()
                     {
@@ -374,7 +378,11 @@ impl Alerts {
         self.stop_ring_for(None);
     }
     fn stop_ring_for(&mut self, tab: Option<u64>) {
-        self.end_ringing(tab.map_or(Target::Friends, Target::Room));
+        if let Some(tab) = tab {
+            self.end_ringing(Target::Room(tab));
+        } else if let Some((target @ Target::Social(DirectCall(_)), _)) = self.ringing {
+            self.end_ringing(target);
+        }
         if self.sounds.ring_tab == tab && matches!(self.sounds.playing, Some((Ring(_), _, false))) {
             self.sounds.stop();
         }

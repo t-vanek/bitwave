@@ -20,8 +20,7 @@ pub(super) struct Window {
     anchor: Option<(Hash, f32)>,
     visible: Option<(Hash, f32)>,
     previous: f32,
-    width: f32,
-    height: f32,
+    position: chat_render::Position,
     error: String,
     latest: bool,
 }
@@ -158,6 +157,8 @@ pub(super) fn show(
     jump: bool,
     max: f32,
 ) -> View {
+    let start = Instant::now();
+    media.layouts.begin(ui);
     let mut window = std::mem::take(&mut media.history);
     if window
         .pending
@@ -172,19 +173,7 @@ pub(super) fn show(
     let last = lines.iter().rev().find_map(cursor);
     let mut shift = None;
     let mut visible: Option<(Hash, f32)> = None;
-    // Reflow can move the first visible message by many rows when the roster
-    // opens. Preserve its position unless we are following the latest message.
-    if me.is_some()
-        && (window.width != width || (swatch().fluent && window.height != max))
-        && !media.at_end
-        && !jump
-        && media.seek.is_none()
-        && media.jump.is_none()
-    {
-        window.anchor = window.anchor.or(window.visible);
-    }
-    window.width = width;
-    window.height = max;
+    let mut next_pos = None;
     let anchor = window.anchor.take();
     let latest = std::mem::take(&mut window.latest);
     let mut jump = jump || latest;
@@ -234,6 +223,7 @@ pub(super) fn show(
         )
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            window.position.begin(ui);
             let w = (width - 14.).min(ui.available_width());
             ui.set_width(w);
             if !window.error.is_empty() {
@@ -244,7 +234,7 @@ pub(super) fn show(
                     if ui
                         .add_enabled(
                             idle,
-                            Button::new(if idle {
+                            controls::secondary(if idle {
                                 "Starší zprávy"
                             } else {
                                 "Načítám historii…"
@@ -313,11 +303,18 @@ pub(super) fn show(
                         && y <= ui.clip_rect().bottom()
                     {
                         visible = Some((id, pos));
+                        next_pos = Some(window.position.position(y + Line::content_top(grouped)));
                     }
                     if let Some((target, old)) = anchor
                         && target == id
                     {
                         shift = Some(pos - old);
+                    } else if anchor.is_none()
+                        && !jump
+                        && !locating
+                        && window.visible.is_some_and(|(previous, _)| previous == id)
+                    {
+                        shift = window.position.delta(y + Line::content_top(grouped));
                     }
                 }
             }
@@ -325,7 +322,7 @@ pub(super) fn show(
             if window.newer {
                 ui.vertical_centered(|ui| {
                     if ui
-                        .add_enabled(idle, Button::new("Novější zprávy"))
+                        .add_enabled(idle, controls::secondary("Novější zprávy"))
                         .clicked()
                     {
                         request = last.map(Dir::Newer);
@@ -346,8 +343,9 @@ pub(super) fn show(
     } else {
         0.
     };
-    if let Some(d) = shift {
-        scroll.state.offset.y = (y + d).clamp(0., (y + distance).max(0.));
+    let correction = chat_render::correction(ui, y, distance, shift, anchor.is_some());
+    if let Some(next) = correction {
+        scroll.state.offset.y = next;
         scroll.state.store(ui.ctx(), scroll.id);
         ui.ctx()
             .request_discard("Keep the visible message in place as pages change");
@@ -370,15 +368,11 @@ pub(super) fn show(
             .on_hover_text("K nejnovějším zprávám")
             .on_hover_cursor(CursorIcon::PointingHand);
         let at = hit.rect.center();
-        ui.painter().circle_filled(
-            at,
-            17.,
-            if hit.hovered() {
-                swatch().selected
-            } else {
-                swatch().action
-            },
-        );
+        let (fill, edge) = controls::interaction(&hit, swatch().action, Color32::TRANSPARENT);
+        ui.painter().circle_filled(at, 17., fill);
+        controls::reveal_circle(ui.painter(), &hit, at, 17.);
+        ui.painter()
+            .circle_stroke(at, 16.5, Stroke::new(1_f32, edge));
         ui.painter().add(Shape::line(
             vec![at + vec2(-6., -2.), at + vec2(0., 4.), at + vec2(6., -2.)],
             Stroke::new(1.7_f32, swatch().accent),
@@ -421,12 +415,27 @@ pub(super) fn show(
     window.previous = scroll.state.offset.y;
     // A compact row may now fit above the anchor. Keep the same reference
     // through the discarded layout pass and re-evaluate it after scrolling.
-    window.visible = if shift.is_some() { anchor } else { visible };
-    let end = distance <= 4. && !window.newer;
+    let end = distance + y - scroll.state.offset.y <= 4. && !window.newer;
+    window.position.observe(
+        ui,
+        scroll.inner_rect,
+        idle && correction.is_none() && !jump && !locating && anchor.is_none() && !media.pause_chat,
+        window.visible,
+        visible,
+    );
+    window.visible = if correction.is_some() {
+        anchor.or(window.visible)
+    } else {
+        visible
+    };
+    window
+        .position
+        .finish(if correction.is_none() { next_pos } else { None }, end);
     // Scroll targets are applied after layout. Never acknowledge the old
     // viewport, a pending page or a discarded anchor pass.
     if locating
         || jump
+        || correction.is_some()
         || anchor.is_some()
         || window.pending.is_some()
         || media.seek.is_some()
@@ -437,6 +446,7 @@ pub(super) fn show(
             ui.ctx().request_repaint();
         }
     }
+    media.layouts.finish(ui, start);
     media.history = window;
     View {
         inner: scroll.inner_rect,
@@ -869,6 +879,67 @@ mod tests {
         frame(&mut media, &lines, false);
         assert_eq!(media.highlight.map(|h| h.0), Some(target.1));
         assert!(media.jump.is_none());
+    }
+
+    #[test]
+    fn editing_above_the_viewport_and_a_banner_keep_the_reading_position() {
+        let mut panel = media::Panel::default();
+        let mut lines = VecDeque::new();
+        panel.apply(&mut lines, Ok(page(0, Dir::Latest)));
+        let ctx = Context::default();
+        let draw = |panel: &mut media::Panel, lines: &VecDeque<Line>, banner: f32, wheel: f32| {
+            let mut input = RawInput {
+                screen_rect: Some(rect(0., 0., 760., 420.)),
+                ..Default::default()
+            };
+            input.events.push(E::PointerMoved(pos2(300., 200.)));
+            if wheel != 0. {
+                input.events.push(E::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., wheel),
+                    modifiers: Default::default(),
+                });
+            }
+            ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.add_space(banner);
+                    let v = show(ui, 720., Some(1), panel, lines, false, 390. - banner);
+                    panel.at_end = v.end;
+                });
+            })
+        };
+        for _ in 0..6 {
+            draw(&mut panel, &lines, 0., 0.);
+        }
+        draw(&mut panel, &lines, 0., 180.);
+        for _ in 0..60 {
+            draw(&mut panel, &lines, 0., 0.);
+        }
+        assert!(!panel.at_end && panel.history.previous > 0.);
+        let y = |output: FullOutput| {
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t)
+                        if t.galley.text().starts_with("řádek")
+                            && (110.0..300.0).contains(&t.pos.y) =>
+                    {
+                        Some((t.galley.text().to_owned(), t.pos.y))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = y(draw(&mut panel, &lines, 0., 0.));
+        assert!(!before.is_empty());
+        lines[0].body = "řádek 0\n".repeat(5);
+        for banner in [0., 44., 0.] {
+            assert_eq!(y(draw(&mut panel, &lines, banner, 0.)), before);
+            assert_eq!(y(draw(&mut panel, &lines, banner, 0.)), before);
+        }
+        let (_, _, shifts, fixed) = chat_render::sample(&ctx);
+        assert!(shifts >= 3 && fixed >= 3);
     }
 
     #[test]

@@ -75,6 +75,7 @@ pub(super) struct Panel {
     change: Option<Change>,
     view: View,
     page: usize,
+    restore: bool,
     erase_profile: bool,
     proof: String,
     verified: Option<[Hash; 2]>,
@@ -87,6 +88,21 @@ pub(super) struct Panel {
     revoke: Option<Hash>,
 }
 impl Panel {
+    pub(super) fn select_page(&mut self, page: usize) {
+        if self.page == page {
+            return;
+        }
+        self.page = page;
+        self.restore = page == 4 && self.view.public.is_none();
+        self.message.clear();
+        self.error.clear();
+        self.trust = None;
+        self.remove = None;
+        self.erase_profile = false;
+        self.revoke = None;
+        self.password = Default::default();
+        self.confirm = Default::default();
+    }
     pub(super) fn updating(&self) -> bool {
         self.change.is_some()
     }
@@ -116,13 +132,16 @@ impl Panel {
         settings_ui::heading(ui, "Veřejný klíč");
         ui.label("Ve všech místnostech používáš stejný veřejný klíč. Ostatní tě podle něj poznají i pod jinou přezdívkou a při návštěvě bez ukládání.");
         let Some(key) = self.view.public else {
-            ui.colored_label(swatch().accent,"Identita vznikne při prvním připojení. Dřívější identitu můžeš předtím obnovit na kartě Záloha.");
+            ui.colored_label(swatch().accent,"Identita vznikne při prvním připojení. Máš už zálohu? Obnov ji před vstupem do místnosti.");
+            if ui.action_button("Obnovit identitu").clicked() {
+                self.select_page(4);
+            }
             return;
         };
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
             ui.monospace(fingerprint(&key));
-            if ui.button("Kopírovat veřejný klíč").clicked() {
+            if ui.action_button("Kopírovat veřejný klíč").clicked() {
                 ui.ctx().copy_text(fingerprint(&key));
                 self.message = "Veřejný klíč je ve schránce.".into();
             }
@@ -134,7 +153,7 @@ impl Panel {
             );
             ui.horizontal_wrapped(|ui| {
                 ui.monospace(fingerprint(&fp));
-                if ui.button("Kopírovat otisk").clicked() {
+                if ui.action_button("Kopírovat otisk").clicked() {
                     ui.ctx().copy_text(fingerprint(&fp));
                 }
             });
@@ -154,7 +173,7 @@ impl Panel {
                         ui.label(format!("Starší podpisy  ·  {}", short(&old)))
                             .on_hover_text(fingerprint(&old));
                         if ui
-                            .add_enabled(!connected, Button::new("Odstranit starý klíč"))
+                            .add_enabled(!connected, controls::secondary("Odstranit starý klíč"))
                             .clicked()
                         {
                             self.remove = Some(item.room);
@@ -170,11 +189,11 @@ impl Panel {
                         "Ztratíš možnost měnit dřívější zprávy v této místnosti.",
                     );
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Zrušit").clicked() {
+                        if ui.action_button("Zrušit").clicked() {
                             self.remove = None;
                         }
                         if ui
-                            .add_enabled(!connected, Button::new("Potvrdit odstranění"))
+                            .add_enabled(!connected, controls::secondary("Potvrdit odstranění"))
                             .clicked()
                         {
                             erase = Some((Some(item.room), old));
@@ -187,7 +206,7 @@ impl Panel {
         if ui
             .add_enabled(
                 !connected,
-                Button::new(RichText::new("Odstranit identitu…").color(ROSE)),
+                controls::secondary(RichText::new("Odstranit identitu…").color(ROSE)),
             )
             .on_disabled_hover_text("Nejdřív opusť místnost.")
             .clicked()
@@ -198,11 +217,11 @@ impl Panel {
         if self.erase_profile {
             ui.colored_label(ROSE,"Odstraníš společný klíč, všechny starší klíče a ověřené kontakty. Bez zálohy změnu nelze vrátit. Nejdřív musíš zapomenout všechny místnosti.");
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Zrušit").clicked() {
+                if ui.action_button("Zrušit").clicked() {
                     self.erase_profile = false;
                 }
                 if ui
-                    .add_enabled(!connected, Button::new("Trvale odstranit identitu"))
+                    .add_enabled(!connected, controls::secondary("Trvale odstranit identitu"))
                     .clicked()
                 {
                     erase = Some((None, key));
@@ -219,11 +238,7 @@ impl Panel {
         ui.label("Ověř propojení dvou klíčů pomocí dříve přijatého důkazu.");
         if ui
             .add(
-                TextEdit::multiline(&mut self.proof)
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(500)
-                    .hint_text("Vlož důkaz o propojení identit…"),
+                TextBox::multiline(&mut self.proof, 500, 3).hint("Vlož důkaz o propojení identit…"),
             )
             .changed()
         {
@@ -231,19 +246,22 @@ impl Panel {
             self.message.clear();
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Ověřit oba podpisy").clicked() {
+            if ui.action_button("Ověřit oba podpisy").clicked() {
                 self.verified = None;
                 self.result(identity::verify_proof(&self.proof), |s, keys| {
                     s.verified = Some(keys)
                 });
             }
             if ui
-                .add_enabled(!self.proof.is_empty(), Button::new("Kopírovat důkaz"))
+                .add_enabled(
+                    !self.proof.is_empty(),
+                    controls::secondary("Kopírovat důkaz"),
+                )
                 .clicked()
             {
                 ui.ctx().copy_text(self.proof.clone());
             }
-            if ui.button("Vyčistit").clicked() {
+            if ui.action_button("Vyčistit").clicked() {
                 self.proof.clear();
                 self.verified = None;
                 self.message.clear();
@@ -268,38 +286,52 @@ impl Panel {
         }
     }
     fn backup(&mut self, ui: &mut Ui, connected: bool) {
-        ui.label("Šifrovaná záloha obsahuje klíče Ed25519 a ML-DSA-65, starší podpisové klíče a ověřené kontakty. Zprávy, pozvánky ani soukromé klíče zařízení se nezálohují. Heslo si uschovej odděleně.");
-        ui.add(
-            TextEdit::singleline(&mut *self.password)
-                .password(true)
-                .hint_text("Heslo · alespoň 12 znaků")
-                .desired_width(390.)
-                .char_limit(256),
-        );
-        ui.add(
-            TextEdit::singleline(&mut *self.confirm)
-                .password(true)
-                .hint_text("Zopakuj heslo pro vytvoření zálohy")
-                .desired_width(390.)
-                .char_limit(256),
-        );
+        ui.horizontal(|ui| {
+            let create =
+                settings_ui::choose(ui, &mut self.restore, false, "Vytvořit zálohu").changed();
+            let restore =
+                settings_ui::choose(ui, &mut self.restore, true, "Obnovit identitu").changed();
+            if create || restore {
+                self.password = Default::default();
+                self.confirm = Default::default();
+            }
+        });
+        if self.restore && connected {
+            ui.colored_label(ROSE, "Před obnovením opusť všechny místnosti.");
+        }
+        if !self.restore && self.view.public.is_none() {
+            ui.label("Identitu bude možné zálohovat po prvním připojení.");
+        }
+        ui.label("Šifrovaná záloha obsahuje současné i starší podpisové klíče a ověřené kontakty. Zprávy, pozvánky ani soukromé klíče zařízení se nezálohují. Heslo si uschovej odděleně.");
+        ui.collapsing("Podrobnosti o podpisových klíčích", |ui| {
+            ui.label("Současná identita používá klíče Ed25519 a ML-DSA-65.");
+        });
+        settings_ui::password(ui, &mut self.password, "Heslo zálohy", "Alespoň 12 znaků");
+        if !self.restore {
+            settings_ui::password(ui, &mut self.confirm, "Potvrzení hesla", "Zopakuj heslo");
+        }
         ui.horizontal_wrapped(|ui| {
             let valid = self.password.chars().count() >= 12;
-            if ui
-                .add_enabled(
-                    valid && self.password == self.confirm && self.view.public.is_some(),
-                    Button::new("Uložit zálohu…"),
-                )
-                .clicked()
+            if !self.restore
+                && ui
+                    .add_enabled(
+                        valid && self.password == self.confirm && self.view.public.is_some(),
+                        controls::secondary("Uložit zálohu…"),
+                    )
+                    .clicked()
                 && let Some(file) = choose(true)
             {
                 self.change = Some(Change::Save(file, std::mem::take(&mut self.password)));
                 self.confirm = Default::default();
             }
-            if ui
-                .add_enabled(valid && !connected, Button::new("Obnovit ze souboru…"))
-                .on_disabled_hover_text("Opusť místnost a zadej heslo do prvního pole.")
-                .clicked()
+            if self.restore
+                && ui
+                    .add_enabled(
+                        valid && !connected,
+                        controls::secondary("Obnovit ze souboru…"),
+                    )
+                    .on_disabled_hover_text("Opusť místnost a zadej heslo do prvního pole.")
+                    .clicked()
                 && let Some(file) = choose(false)
             {
                 self.change = Some(Change::Restore(file, std::mem::take(&mut self.password)));
@@ -314,44 +346,39 @@ impl BitWave {
         let connected = self.any_session();
         let s = &mut self.identity;
         ui.horizontal_wrapped(|ui| {
-            for (i, label) in [
-                "Moje identita",
-                "Důkazy",
-                "Kontakty a zařízení",
-                "Historie",
-                "Záloha",
+            ui.spacing_mut().item_spacing.x = 3.;
+            let extra = ((ui.available_width() - 565.) / 5.).clamp(0., 38.);
+            for (i, (label, width, glyph)) in [
+                ("Moje identita", 120., Icon::Person),
+                ("Propojení", 98., Icon::Link),
+                ("Kontakty a zařízení", 160., Icon::Members),
+                ("Historie", 90., Icon::History),
+                ("Záloha", 82., Icon::Storage),
             ]
-            .iter()
+            .into_iter()
             .enumerate()
             {
-                if ui
-                    .selectable_label(
-                        s.page == i,
-                        RichText::new(*label).color(if s.page == i {
-                            swatch().accent
-                        } else {
-                            swatch().text
-                        }),
-                    )
-                    .clicked()
-                {
-                    s.page = i;
-                    s.message.clear();
-                    s.error.clear();
-                    s.trust = None;
-                    s.remove = None;
-                    s.erase_profile = false;
-                    s.revoke = None;
-                    s.password = Default::default();
-                    s.confirm = Default::default();
+                if icon_tab_button(ui, width + extra, label, glyph, s.page == i).clicked() {
+                    s.select_page(i);
                 }
             }
         });
+        if s.page == 2 && ui.link("← Zpět na zabezpečení").clicked() {
+            self.guard_settings(settings_nav::Destination::Page(Tab::Security, 0, ""));
+            return;
+        }
         settings_ui::card(ui, |ui| {
             let l = &self.ledger;
+            if matches!(s.page, 2 | 3) && self.me.is_some() && l.own != [0; 32] {
+                ui.colored_label(swatch().accent, format!("Místnost · {}", self.find.title));
+            }
             if s.page == 0 {
                 s.identities(ui, connected);
             } else if s.page == 1 {
+                settings_ui::hint(
+                    ui,
+                    "Pomůže například ověřit, že dřívější klíč kontaktu patří ke stejnému člověku.",
+                );
                 s.proofs(ui);
             } else if s.page == 4 {
                 s.backup(ui, connected);
@@ -363,6 +390,12 @@ impl BitWave {
                         .color(swatch().text)
                         .size(17.),
                 );
+                if l.records == 0 {
+                    ui.label("Zatím žádné zprávy k ověření.");
+                } else {
+                    ui.label(format!("Ověřené zprávy · {} z {}", l.confirmed, l.records));
+                }
+                ui.collapsing("Podrobnosti ověření",|ui|{
                 ui.label(format!("Události   {}         Konce větví   {}         Čekající   {}         Konflikty   {}",l.events,l.heads,l.missing,l.conflicts));
                 ui.label(format!(
                     "Zprávy s ověřeným záznamem v grafu   {} / {}",
@@ -374,6 +407,7 @@ impl BitWave {
                 l.archived / crate::net::archive::dag::BLOCK,
                 l.archived
             ));
+                });
                 if l.wait_for_trust {
                     ui.colored_label(ROSE,"Cizí archiv Ed25519 čeká na ověření kontaktu, který ho předává. Porovnejte celý otisk obou klíčů.");
                 }
@@ -382,7 +416,7 @@ impl BitWave {
                 } else {
                     ui.label("Návštěva bez ukládání. Celá historie zůstává jen v paměti.");
                 }
-                ui.label(format!(
+                ui.collapsing("Podpisy a otisky",|ui|{ui.label(format!(
                     "Ed25519 + ML-DSA-65   {}     Archiv s Ed25519   {}",
                     l.events - l.classical,
                     l.classical
@@ -390,6 +424,7 @@ impl BitWave {
                 ui.label("Otisk konců větví");
                 ui.monospace(fingerprint(&l.checkpoint));
                 ui.label("Po dokončení synchronizace mají členové se stejným grafem stejný otisk. Starší zprávy z verze 0.25 mají vlastní podpisy a nemusejí být v grafu.");
+                });
                 if l.edits > 0 {
                     ui.colored_label(ROSE, format!("Souběžné úpravy u {} zpráv. Při shodné revizi rozhodl otisk. Další úprava konflikt uzavře.",l.edits));
                 }
@@ -421,13 +456,16 @@ impl BitWave {
                     );
                 }
             } else {
+                if l.members.is_empty() {
+                    ui.label("Zatím tu nejsou žádné kontakty k ověření.");
+                }
                 ui.label("Porovnej s kontaktem celý společný otisk Ed25519 + ML-DSA-65 přes jiný důvěryhodný kanál. Ověřený kontakt smí předat také starší archiv Ed25519 ostatních autorů. Starší ověření potvrď znovu.");
                 let Some(own) = identity::combined(&l.own) else {
                     return;
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.monospace(fingerprint(&own));
-                    if ui.button("Kopírovat můj otisk").clicked() {
+                    if ui.action_button("Kopírovat můj otisk").clicked() {
                         ui.ctx().copy_text(fingerprint(&own));
                     }
                 });
@@ -460,7 +498,7 @@ impl BitWave {
                             );
                             if !self.find.ephemeral
                                 && ui
-                                    .button(if saved.is_some() {
+                                    .action_button(if saved.is_some() {
                                         "Zrušit důvěru"
                                     } else {
                                         "Porovnat otisk"
@@ -473,7 +511,7 @@ impl BitWave {
                         ui.monospace(fingerprint(&fp));
                         if s.trust == Some(*key)
                             && ui
-                                .button(if saved.is_some() {
+                                .action_button(if saved.is_some() {
                                     "Potvrdit odebrání"
                                 } else {
                                     "Otisky souhlasí · Ověřit"
@@ -505,13 +543,13 @@ impl BitWave {
                         ui.monospace(fingerprint(key));
                         if *revoked {
                             ui.colored_label(ROSE, "Odvoláno");
-                        } else if ui.button("Odvolat").clicked() {
+                        } else if ui.action_button("Odvolat").clicked() {
                             s.revoke = Some(*key);
                         }
                     });
                     if s.revoke == Some(*key) {
                         ui.label("Zablokuje tento klíč zařízení u klientů, kteří změnu přijali. Držitel zálohy identit může vytvořit nový klíč.");
-                        if ui.button("Potvrdit odvolání zařízení").clicked() {
+                        if ui.action_button("Potvrdit odvolání zařízení").clicked() {
                             s.change = Some(Change::Revoke(l.room, *key));
                             s.revoke = None;
                         }

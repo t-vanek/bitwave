@@ -3,6 +3,80 @@ use super::*;
 use crate::audio::{Ambient, Background};
 use std::{collections::BTreeMap, sync::Arc};
 
+/// egui subtracts predicted_dt from a requested delay. Compensate for it
+/// for hard deadlines so that the last few milliseconds do not busy-loop.
+pub(super) fn schedule(ui: &Ui, delay: Duration) {
+    let ahead = ui.input(|i| i.predicted_dt);
+    let extra = Duration::try_from_secs_f32(ahead).unwrap_or_default();
+    ui.ctx().request_repaint_after(delay.saturating_add(extra));
+}
+
+/// Visibility for playback, independent of keyboard focus and read receipts.
+pub(super) fn exposed(ctx: &Context, r: Rect) -> bool {
+    if !r.is_positive() || ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+        return false;
+    }
+    #[cfg(not(test))]
+    if ctx.viewport_id() == ViewportId::ROOT {
+        unsafe extern "C" {
+            fn bw_exposed(left: i32, top: i32, right: i32, bottom: i32) -> i32;
+        }
+        let p = ctx.pixels_per_point();
+        // SAFETY: integer client coordinates only, queried on the UI thread.
+        return unsafe {
+            bw_exposed(
+                (r.left() * p).floor() as i32,
+                (r.top() * p).floor() as i32,
+                (r.right() * p).ceil() as i32,
+                (r.bottom() * p).ceil() as i32,
+            ) != 0
+        };
+    }
+    true
+}
+
+pub(super) fn visible(ui: &Ui, r: Rect) -> bool {
+    let layer = ui.layer_id();
+    ui.is_rect_visible(r)
+        && ui.memory(|m| m.is_above_modal_layer(layer))
+        && exposed(ui.ctx(), r.intersect(ui.clip_rect()))
+}
+
+#[derive(Default, Clone, Copy)]
+struct Clock {
+    elapsed: f64,
+    last: Option<(u64, f64)>,
+}
+
+impl Clock {
+    fn sample(&mut self, frame: u64, now: f64, playing: bool) -> f64 {
+        if playing
+            && let Some((previous, t)) = self.last
+            && frame == previous.saturating_add(1)
+        {
+            self.elapsed += (now - t).clamp(0., 0.25);
+        }
+        self.last = playing.then_some((frame, now));
+        self.elapsed
+    }
+}
+
+// Repeated layout passes do not accelerate playback. Missing frames indicate
+// that the view was hidden, even if the same texture is still cached.
+pub(super) fn elapsed(ui: &Ui, id: Id, r: Rect, moving: bool, period_ms: u64) -> f64 {
+    let active = moving && visible(ui, r);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    let time = ui.data_mut(|d| {
+        d.get_temp_mut_or_default::<Clock>(id)
+            .sample(frame, now, active)
+    });
+    if active {
+        schedule(ui, Duration::from_millis(period_ms));
+    }
+    time
+}
+
 #[derive(Default)]
 pub(super) struct Effects {
     pub preview: bool,
@@ -39,8 +113,8 @@ impl Effects {
         enabled
     }
 
-    // Both parts of the navigation sample the same phase. Use the existing
-    // chat repaint cadence, with no catch-up after sleep or a hidden window.
+    // The title and sidebar share a low-frequency clock. Faster repaints from
+    // video or typing reuse the same mesh between ticks.
     pub fn advance_aurora(&mut self, now: f64, enabled: bool, paused: bool, speed: f32) -> f32 {
         if !enabled {
             self.aurora_phase = None;
@@ -48,6 +122,12 @@ impl Effects {
         } else if !self.moving || paused {
             self.aurora_time = None;
         } else {
+            if self
+                .aurora_time
+                .is_some_and(|t| now >= t && now < t + fluent::WAVE_STEP)
+            {
+                return 0.;
+            }
             let last = self.aurora_time.replace(now).unwrap_or(now);
             let phase = self.aurora_phase.get_or_insert(0.);
             let turn = std::f32::consts::TAU;
@@ -90,8 +170,12 @@ impl Effects {
         self.left
             .retain(|_, (_, t)| moving && t.elapsed() < Duration::from_millis(180));
     }
-    pub fn ripple(&self, p: &Painter, at: Pos2, id: Peer) {
-        if let Some(t) = self.joined.get(&id) {
+    pub fn ripple(&self, ui: &Ui, at: Pos2, id: Peer) {
+        if let Some(t) = self.joined.get(&id)
+            && visible(ui, Rect::from_center_size(at, Vec2::splat(50.)))
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            let p = ui.painter();
             let f = progress(*t, 220.);
             let stroke = Stroke::new(1.8_f32, swatch().accent.gamma_multiply(1. - f));
             if swatch().fluent {
@@ -106,9 +190,6 @@ impl Effects {
             }
         }
     }
-    pub fn transitioning(&self) -> bool {
-        !self.joined.is_empty() || !self.left.is_empty()
-    }
     pub fn departures(&self) -> impl Iterator<Item = Peer> + '_ {
         self.left.keys().copied()
     }
@@ -118,6 +199,10 @@ impl Effects {
         };
         let alpha = 1. - progress(*t, 180.);
         let (r, _) = ui.allocate_exact_size(vec2(w, height * alpha), Sense::hover());
+        if !visible(ui, r) {
+            return;
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
         let mut p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
         p.multiply_opacity(alpha);
         avatar(&p, r.left_center() + vec2(20., 0.), name, id);
@@ -136,7 +221,19 @@ impl BitWave {
             .map_or(&self.effects.preview_bus, |s| &s.mixer.ambient)
     }
     pub(super) fn sync_drift(&mut self, ctx: &Context) {
-        if self.preferences.tab != Some(Tab::Notifications) || self.alerts.hidden {
+        let room_preview = self.preferences.tab == Some(Tab::Room)
+            && self.preferences.editor.section == personal::Section::Ambient
+            && self
+                .preferences
+                .nav
+                .sample_until
+                .is_some_and(|t| t > Instant::now());
+        let voice_preview =
+            self.preferences.tab == Some(Tab::Voice) && self.preferences.nav.section == 1;
+        if !(room_preview || voice_preview)
+            || !self.preferences.nav.query.is_empty()
+            || self.alerts.hidden
+        {
             self.effects.preview = false;
         }
         let choice = self.playing_choice();
@@ -153,11 +250,7 @@ impl BitWave {
             0
         };
         let bus = self.drift_bus().clone();
-        bus.set(
-            choice.track,
-            volume,
-            self.room.sharing.is_some() || self.requesting || self.voice.trial.active(),
-        );
+        bus.set(choice.track, volume, self.ambient_blocked());
         // Let the existing stream finish its 120 ms fade before closing the port.
         let mut standalone = volume > 0 && self.call.is_none();
         if volume == 0
@@ -202,12 +295,7 @@ pub(super) fn waves(ui: &Ui, area: Rect, moving: bool) {
     if !ui.is_rect_visible(area) {
         return;
     }
-    let phase = if moving {
-        ui.ctx().request_repaint_after(Duration::from_millis(50));
-        ui.input(|i| (i.time * 0.88) as f32)
-    } else {
-        0.
-    };
+    let phase = (elapsed(ui, ui.id().with("ambient-waves"), area, moving, 50) * 0.88) as f32;
     let p = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
     for j in 0..7 {
         let k = j as f32 / 6.;
@@ -228,6 +316,25 @@ pub(super) fn waves(ui: &Ui, area: Rect, moving: bool) {
             .collect();
         p.add(Shape::line(points, Stroke::new(1_f32, color)));
     }
+}
+
+#[test]
+fn hidden_art_freezes_and_frequent_updates_reuse_the_aurora() {
+    let mut clock = Clock::default();
+    clock.sample(1, 1., true);
+    let at = clock.sample(2, 1.2, true);
+    assert_eq!(at, clock.sample(2, 1.2, true));
+    assert_eq!(at, clock.sample(42, 40., true));
+    assert_eq!(at, clock.sample(43, 40.2, false));
+    assert_eq!(at, clock.sample(44, 100., true));
+    assert!(clock.sample(45, 100.2, true) > at);
+    let mut fx = Effects::default();
+    fx.frame(true);
+    fx.advance_aurora(0., true, false, 1.);
+    for n in 1..10 {
+        assert_eq!(fx.advance_aurora(n as f64 / 100., true, false, 1.), 0.);
+    }
+    assert!(fx.advance_aurora(0.101, true, false, 1.) > 0.);
 }
 
 #[test]

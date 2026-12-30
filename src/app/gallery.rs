@@ -71,26 +71,43 @@ impl Tile {
 }
 
 pub(super) struct Gallery {
+    // Discard the proposed preset with the picker, including on Escape or a tab change.
+    pub profile: Option<crate::metrics::Profile>,
     sources: Vec<Source>,
     windows: bool,
     page: usize,
     selected: usize,
     visible: Vec<Tile>,
+    checked: Instant,
+    scanning: Option<std::sync::mpsc::Receiver<Vec<Source>>>,
 }
 
 impl Gallery {
     pub fn new(sources: Vec<Source>) -> Self {
         let windows = sources.iter().all(|s| s.target.is_window());
         let mut gallery = Self {
+            profile: None,
             sources,
             windows,
             page: 0,
             selected: 0,
             visible: vec![],
+            checked: Instant::now(),
+            scanning: None,
         };
         gallery.load(0);
         gallery
     }
+    // Never preselect a different source when the old HWND/PID or monitor is gone.
+    pub(super) fn restore_target(&mut self, target: screen::Target) -> bool {
+        self.windows = target.is_window();
+        let index = self.sources.iter().filter(|s| s.target.is_window() == self.windows)
+            .position(|s| s.target == target);
+        self.load(index.unwrap_or_default() / PER_PAGE);
+        self.selected = index.map_or(usize::MAX, |i| i % PER_PAGE);
+        index.is_some()
+    }
+
     fn load(&mut self, page: usize) {
         self.visible.clear();
         self.page = page;
@@ -104,6 +121,61 @@ impl Gallery {
                 .cloned()
                 .map(Tile::new),
         );
+    }
+    // A monitor can appear or disappear while the picker is open. Keep the
+    // selected handle across reordering. Never silently switch the user's
+    // consent to the monitor which happens to take the previous slot.
+    fn apply_monitors(&mut self, mut fresh: Vec<Source>) {
+        let mut old = self.sources.iter().filter(|s| !s.target.is_window());
+        if old
+            .by_ref()
+            .map(|s| (s.target, &s.title))
+            .eq(fresh.iter().map(|s| (s.target, &s.title)))
+        {
+            return;
+        }
+        let selected = self.visible.get(self.selected).map(|t| t.source.target);
+        let index = fresh.iter().position(|s| Some(s.target) == selected);
+        fresh.extend(self.sources.drain(..).filter(|s| s.target.is_window()));
+        self.sources = fresh;
+        if !self.windows {
+            self.load(index.unwrap_or_default() / PER_PAGE);
+            self.selected = index.map_or(usize::MAX, |i| i % PER_PAGE);
+        }
+    }
+
+    fn refresh_monitors(&mut self, ctx: &Context) {
+        if let Some(rx) = &self.scanning {
+            match rx.try_recv() {
+                Ok(fresh) => {
+                    self.scanning = None;
+                    self.apply_monitors(fresh);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.scanning = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.windows || self.scanning.is_some() {
+            return;
+        }
+        let period = Duration::from_secs(2);
+        if self.checked.elapsed() >= period {
+            self.checked = Instant::now();
+            let (send, recv) = std::sync::mpsc::channel();
+            let ctx = ctx.clone();
+            if std::thread::Builder::new()
+                .name("monitor-list".into())
+                .spawn(move || {
+                    if send.send(screen::monitors()).is_ok() {
+                        ctx.request_repaint();
+                    }
+                })
+                .is_ok()
+            {
+                self.scanning = Some(recv);
+            }
+        }
+        ctx.request_repaint_after(period.saturating_sub(self.checked.elapsed()));
     }
     fn page_count(&self) -> usize {
         self.sources
@@ -122,6 +194,7 @@ impl Gallery {
             .map(|tile| &tile.source)
     }
     pub fn list(&mut self, ui: &mut Ui, sound: &mut bool) {
+        self.refresh_monitors(ui.ctx());
         ui.set_width(WIDTH);
         ui.horizontal(|ui| {
             for (windows, title) in [(false, "Monitory"), (true, "Okna")] {
@@ -177,27 +250,14 @@ impl Gallery {
             });
             let p = ui.painter();
             let c = swatch();
-            let highlighted = res.hovered() || res.has_focus();
-            panel(
-                p,
-                r,
-                9,
-                if active {
-                    c.selected
-                } else if c.fluent && highlighted {
-                    c.action
-                } else {
-                    c.card
-                },
-                if active || (c.fluent && highlighted) {
-                    c.accent
-                } else if highlighted {
-                    IRIS
-                } else {
-                    c.border
-                },
+            let (fill, edge) = controls::interaction(
+                &res,
+                if active { c.selected } else { c.card },
+                if active { c.accent } else { c.border },
             );
+            panel(p, r, 9, fill, edge);
             tile.draw(p, rect(r.left() + 4., r.top() + 4., WIDTH - 8., 86.));
+            controls::reveal(p, &res, r);
             let caption = rect(r.left() + 10., r.bottom() - 27., WIDTH - 36., 25.);
             text(
                 &p.with_clip_rect(caption),
@@ -224,7 +284,10 @@ impl Gallery {
         if pages > 1 {
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(self.page > 0, Button::new("Zpět").min_size(vec2(68., 32.)))
+                    .add_enabled(
+                        self.page > 0,
+                        controls::secondary("Zpět").min_size(vec2(68., 32.)),
+                    )
                     .clicked()
                 {
                     self.load(self.page - 1);
@@ -237,7 +300,7 @@ impl Gallery {
                 if ui
                     .add_enabled(
                         self.page + 1 < pages,
-                        Button::new("Další").min_size(vec2(68., 32.)),
+                        controls::secondary("Další").min_size(vec2(68., 32.)),
                     )
                     .clicked()
                 {
@@ -247,12 +310,11 @@ impl Gallery {
             });
         }
         if ui
-            .add_sized(
-                [WIDTH, 32.],
-                Button::new("Obnovit seznam").corner_radius(radius(8)),
-            )
+            .add_sized([WIDTH, 32.], controls::secondary("Obnovit seznam"))
             .clicked()
         {
+            self.scanning = None;
+            self.checked = Instant::now();
             self.sources = screen::sources();
             self.load(0);
             *sound = false;
@@ -279,7 +341,7 @@ impl Gallery {
         let (area, _) = ui.allocate_exact_size(
             vec2(
                 516.,
-                (ui.ctx().content_rect().height() - 328.).clamp(205., 292.),
+                (ui.ctx().content_rect().height() - 384.).clamp(160., 278.),
             ),
             Sense::hover(),
         );
@@ -312,13 +374,46 @@ impl Gallery {
             center(
                 ui.painter(),
                 area.center(),
-                "Otevři okno a obnov seznam.",
+                if self.windows {
+                    "Otevři okno a obnov seznam."
+                } else {
+                    "Vyber dostupný monitor."
+                },
                 15.,
                 swatch().sub,
             );
             ui.add_space(45.);
         }
     }
+}
+
+#[test]
+fn disconnected_monitor_does_not_authorize_its_replacement() {
+    // Opaque handles used purely as identifiers. Tile::new skips WGC in tests.
+    let monitor = |id: usize| Source {
+        target: screen::Target::Display(windows_capture::monitor::Monitor::from_raw_hmonitor(
+            std::ptr::without_provenance_mut(id),
+        )),
+        title: format!("Monitor {id}"),
+    };
+    let mut gallery = Gallery::new(vec![monitor(1), monitor(2)]);
+    gallery.selected = 1;
+    gallery.apply_monitors(vec![monitor(2), monitor(1)]);
+    assert_eq!(
+        gallery.visible[gallery.selected].source.target,
+        monitor(2).target
+    );
+    gallery.apply_monitors(vec![monitor(3), monitor(1)]);
+    assert!(gallery.visible.get(gallery.selected).is_none());
+    assert!(gallery.native().is_none());
+    assert!(gallery.selected().is_none());
+    assert!(!gallery.restore_target(monitor(2).target));
+    assert!(gallery.visible.get(gallery.selected).is_none());
+    let mut paged = Gallery::new((1..=6).map(monitor).collect());
+    assert!(paged.restore_target(monitor(5).target));
+    assert_eq!(paged.page, 1);
+    assert_eq!(paged.visible[paged.selected].source.target, monitor(5).target);
+    assert!(paged.selected().is_none(), "requires a fresh preview");
 }
 
 #[test]

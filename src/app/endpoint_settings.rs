@@ -64,7 +64,7 @@ impl Policy {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Draft {
     saved: Policy,
-    pending: Policy,
+    pub(super) pending: Policy,
 }
 
 impl Draft {
@@ -75,6 +75,9 @@ impl Draft {
         }
     }
 
+    pub(super) fn changed(&self) -> bool {
+        self.saved != self.pending
+    }
     fn select(&mut self, profile: Profile) {
         self.pending = Policy {
             clear_clipboard: self.pending.clear_clipboard,
@@ -121,9 +124,9 @@ impl BitWave {
                 ui.label(RichText::new(state).color(color).strong());
                 if saved.enabled {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        lock = ui.button("Zamknout nyní").clicked();
+                        lock = ui.action_button("Zamknout nyní").clicked();
                         if !required {
-                            password = ui.button("Změnit heslo…").clicked();
+                            password = ui.action_button("Změnit heslo…").clicked();
                         }
                     });
                 }
@@ -144,28 +147,8 @@ impl BitWave {
                             continue;
                         }
                         let selected = draft.pending.profile == profile;
-                        let button =
-                            Button::new(RichText::new(profile.title()).color(if selected {
-                                swatch().accent
-                            } else {
-                                swatch().text
-                            }))
-                            .selected(selected)
-                            .fill(if selected {
-                                swatch().selected
-                            } else {
-                                swatch().input
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if selected {
-                                    swatch().accent
-                                } else {
-                                    swatch().border
-                                },
-                            ))
-                            .corner_radius(radius(8));
-                        if ui.add_sized([width, 35.], button).clicked() && !selected {
+                        let button = settings_ui::choice(profile.title(), selected);
+                        if ui.add_sized([width, TEXT_BOX_HEIGHT], button).clicked() && !selected {
                             draft.select(profile);
                         }
                     }
@@ -195,10 +178,11 @@ impl BitWave {
                         "Při zamčení se odpojí všechny místnosti. Po odemčení se znovu připojí jen uložené místnosti se zapnutou obnovou.",
                     );
                 }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Zamknout po nečinnosti");
-                    ui.add(Slider::new(&mut policy.idle_minutes, 1..=60).suffix(" min"));
-                });
+                settings_ui::slider_row(
+                    ui,
+                    "Zamknout po nečinnosti",
+                    Slider::new(&mut policy.idle_minutes, 1..=60).suffix(" min"),
+                );
                 if policy.hello {
                     let (status, color) = match hello {
                         Some(true) => ("Windows Hello je dostupné.", swatch().accent),
@@ -208,7 +192,7 @@ impl BitWave {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(status).color(color));
                         if hello.is_some() {
-                            refresh = ui.button("Opakovat kontrolu").clicked();
+                            refresh = ui.action_button("Opakovat kontrolu").clicked();
                         }
                     });
                     if hello == Some(false) && required {
@@ -281,7 +265,7 @@ impl BitWave {
                     (5, "Po 5 min"),
                     (15, "Po 15 min"),
                 ] {
-                    ui.selectable_value(&mut draft.pending.absence_minutes, minutes, label);
+                    settings_ui::choose(ui, &mut draft.pending.absence_minutes, minutes, label);
                 }
             });
             settings_ui::hint(
@@ -305,7 +289,7 @@ impl BitWave {
             ui.horizontal(|ui| {
                 settings_ui::heading(ui, "Poslední události");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    identity = ui.button("Spravovat zařízení").clicked();
+                    identity = ui.action_button("Spravovat zařízení").clicked();
                 });
             });
             settings_ui::hint(ui, "Jen v této relaci, od nejnovějších.");
@@ -318,7 +302,7 @@ impl BitWave {
             }
         });
         if identity {
-            self.open_tab(Tab::Identity);
+            self.guard_settings(settings_nav::Destination::Page(Tab::Identity, 2, ""));
         } else if lock {
             self.request_endpoint_lock();
         } else if password {
@@ -326,6 +310,13 @@ impl BitWave {
         } else if refresh {
             self.endpoint.refresh_hello();
         }
+    }
+
+    pub(super) fn can_save_protection(&self) -> bool {
+        self.preferences.protection.can_save(
+            self.endpoint.hello_available(),
+            self.keys.config.lock_conflict(),
+        )
     }
 
     pub(super) fn endpoint_actions(&mut self, ui: &mut Ui) -> bool {
@@ -352,15 +343,14 @@ impl BitWave {
                 (true, true, false) => ("Vypnout zámek…", ROSE),
                 _ => ("Uložit změny", swatch().accent),
             };
-            let button = Button::new(RichText::new(label).color(swatch().ink).size(15.))
-                .min_size(vec2(150., 36.))
-                .corner_radius(radius(9))
+            let button = settings_ui::primary(label)
+                .min_size(vec2(150., TEXT_BOX_HEIGHT))
                 .fill(fill);
             if ui.add_enabled(!changed || allowed, button).clicked() {
                 close = !changed;
                 apply = changed;
             }
-            if changed && ui.button("Zrušit změny").clicked() {
+            if changed && ui.action_button("Zrušit změny").clicked() {
                 self.preferences.protection.pending = self.preferences.protection.saved;
             }
         });

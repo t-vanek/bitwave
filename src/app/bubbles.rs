@@ -94,10 +94,8 @@ impl Line {
         let details = self.meta.as_ref().map(|m| &m.details);
         let missing = details.filter(|d| d.missing_image);
         let deleted = details.is_some_and(|d| d.deleted);
-        // Offline history stays text-only for external media. In an active
-        // room the user explicitly loads each reference they want to see.
-        let klipy = me.and_then(|_| self.klipy());
-        let message = klipy
+        let legacy = self.legacy_media();
+        let message = legacy
             .as_ref()
             .map_or(self.body.as_str(), |(_, caption)| *caption);
         let file = details
@@ -106,7 +104,10 @@ impl Line {
         let menu = me.is_some() && details.is_some() && !deleted;
         let editable = mine && details.is_some_and(|d| d.editable);
         let align_right = fluent && mine;
-        let gutter = if fluent { 64. } else { 46. };
+        // In the narrow viewer chat the avatar belongs to the byline. Keep
+        // the whole column below it available to text, files and replies.
+        let compact = fluent && w < 400.;
+        let gutter = if compact { 10. } else if fluent { 64. } else { 46. };
         let margin = if menu {
             message_actions::margin(w, editable)
         } else {
@@ -121,7 +122,7 @@ impl Line {
         // On narrow layouts keep the timestamp above the file name and save action.
         let grouped = grouped
             && (width >= 280. || details.is_none_or(|d| d.reply.is_none() && d.revision == 0))
-            && klipy.is_none()
+            && legacy.is_none()
             && (file.is_none() || width >= 340.);
         let reply = details.and_then(|d| d.reply).filter(|_| !deleted);
         let edited = details.is_some_and(|d| d.revision > 0) && !deleted;
@@ -183,37 +184,39 @@ impl Line {
         let clock_space = if footer { 0. } else { clock.size().x + 14. };
         let content_width = (width - 2. * inset - if grouped { clock_space } else { 0. }).max(56.);
         let link =
-            if menu && file.is_none() && photo.is_none() && missing.is_none() && klipy.is_none() {
+            if menu && file.is_none() && photo.is_none() && missing.is_none() && legacy.is_none() {
                 reading::parse_link(message)
             } else {
                 None
             };
         let top = Self::content_top(grouped);
-        let body = rich::Document::new(
-            ui,
-            ui.id()
-                .with(("message-body", details.map(|d| d.id), self.stamp)),
-            if deleted {
-                "Zpráva byla smazána"
-            } else if link.is_some() {
-                "Přejít na zprávu"
-            } else {
-                message
-            },
-            if deleted { swatch().sub } else { swatch().text },
-            if fluent {
-                // The side margin is already reserved, keep an upper bound on line length.
-                content_width
-                    .min((w * 0.72).max((w - 102.).min(520.)))
-                    .min(41. * swatch().message_size)
-            } else {
-                content_width
-            },
-            media.format,
-            !deleted && details.is_some_and(|d| d.markdown),
-        )
-        .chat(ui);
-        let attachment_width = if file.is_some() || klipy.is_some() {
+        let body = media
+            .layouts
+            .get(
+                ui,
+                ui.id()
+                    .with(("message-body", details.map(|d| d.id), self.stamp)),
+                if deleted {
+                    "Zpráva byla smazána"
+                } else if link.is_some() {
+                    "Přejít na zprávu"
+                } else {
+                    message
+                },
+                if deleted { swatch().sub } else { swatch().text },
+                if fluent {
+                    // The side margin is already reserved, keep an upper bound on line length.
+                    content_width
+                        .min((w * 0.72).max((w - 102.).min(520.)))
+                        .min(41. * swatch().message_size)
+                } else {
+                    content_width
+                },
+                media.format,
+                !deleted && details.is_some_and(|d| d.markdown),
+            )
+            .chat(ui);
+        let attachment_width = if file.is_some() || legacy.is_some() {
             content_width.min(340.)
         } else if missing.is_some() {
             content_width.min(230.)
@@ -229,27 +232,29 @@ impl Line {
                 .and_then(message_actions::stoppable_file)
                 .is_some();
         let action_height = if show_stop { 36. } else { 0. };
-        let attachment_height = if let (Some((id, _)), Some(d)) = (&klipy, details) {
-            if media.klipy_open(d.id, id) {
-                (attachment_width * 0.65).clamp(128., 225.) + 32.
-            } else {
-                36.
-            }
+        let attachment_height = if legacy.is_some() {
+            36.
         } else if file.is_some() {
             if attachment_width < 188. { 78. } else { 60. }
         } else if missing.is_some() {
             32.
         } else if fluent && photo.is_some() {
-            // Reserve a stable landscape frame before async decoding to avoid
-            // shifting the scroll anchor as GIF frames enter and leave cache.
+            // Cap the preview height even when the picture is portrait.
             // The same photo must leave space for replies in a short window.
             let ceiling = (ui.clip_rect().height() * 0.30).clamp(128., 260.);
             (attachment_width * 0.35).clamp(128., ceiling)
         } else {
             attachment_width * 0.59
         };
-        let attachment_size = vec2(attachment_width, attachment_height);
-        let attachment_height = attachment_height + action_height;
+        let limit = vec2(attachment_width, attachment_height);
+        let attachment_size = match photo {
+            Some(bytes) if file.is_none() && legacy.is_none() && missing.is_none() => {
+                media.images.preview_size(bytes, limit)
+            }
+            _ => limit,
+        };
+        let attachment_width = attachment_size.x;
+        let attachment_height = attachment_size.y + action_height;
         // The clock already includes a leading inset. Preserve inline time on short replies.
         let clock_gap = if w < 360. { 2. } else { 12. };
         let inline = link.is_none()
@@ -280,7 +285,8 @@ impl Line {
         } else {
             (content + beside).max(footer_width)
         };
-        let first = title.as_ref().map_or(content, |g| g.size().x);
+        let avatar_space = if compact && !grouped { 26. } else { 0. };
+        let first = title.as_ref().map_or(content, |g| g.size().x + avatar_space);
         let size = if fluent {
             width
         } else {
@@ -327,8 +333,10 @@ impl Line {
         let row = row.with_max_y(row.bottom() - expanded);
         let mut r = message_bounds(row, size, mine, gutter);
         if media.moving
+            && !media.pause_chat
             && let Some(start) = self.entered
             && start.elapsed() < Duration::from_millis(180)
+            && motion::visible(ui, r)
         {
             r = r.translate(vec2(0., 6. * (1. - motion::progress(start, 180.))));
             ui.ctx().request_repaint_after(Duration::from_millis(16));
@@ -420,8 +428,8 @@ impl Line {
         }
         // Own messages keep a stable byline. Their time belongs to each individual row.
         let name_row = if fluent {
-            let name_width = first.min((size - clock_space).max(8.));
-            let x = content_left(name_width);
+            let name_width = (first.min(size - clock_space) - avatar_space).max(8.);
+            let x = content_left(name_width) + if mine { -avatar_space } else { avatar_space };
             rect(x, r.top(), name_width, 22.)
         } else {
             rect(r.left() + 15., r.top() + 7., size - 30. - clock_space, 22.)
@@ -441,6 +449,9 @@ impl Line {
             17.
         };
         let clock_pos = pos2(clock_x, r.top() + clock_y - clock.size().y * 0.5);
+        // The message options target shares its space with the name and timestamp.
+        let header_bg =
+            (menu && !(footer && grouped)).then(|| (p.add(Shape::Noop), p.add(Shape::Noop)));
         if !footer && (!grouped || !fluent || ui.rect_contains_pointer(tile)) {
             p.galley(clock_pos, clock, tint);
         }
@@ -457,7 +468,9 @@ impl Line {
             );
         }
         let info = if let Some(title) = title {
-            let (offset, y, diameter) = if fluent {
+            let (offset, y, diameter) = if compact {
+                (gutter + 10., 11., 20.)
+            } else if fluent {
                 (
                     26.,
                     22.,
@@ -502,14 +515,24 @@ impl Line {
                 ui.id().with(("message-info", meta.details.id)),
                 if menu { Sense::click() } else { Sense::hover() },
             );
-            if menu {
+            if let Some((background, light)) = header_bg {
                 header = header.on_hover_cursor(CursorIcon::PointingHand);
                 header.widget_info(|| {
                     WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Možnosti zprávy")
                 });
-                if header.has_focus() {
-                    p.rect_stroke(info, 6, Stroke::new(1_f32, IRIS), StrokeKind::Inside);
-                }
+                let (fill, border) =
+                    controls::interaction(&header, Color32::TRANSPARENT, Color32::TRANSPARENT);
+                p.set(
+                    background,
+                    epaint::RectShape::new(
+                        info,
+                        6,
+                        fill,
+                        Stroke::new(1_f32, border),
+                        StrokeKind::Inside,
+                    ),
+                );
+                p.set(light, controls::reveal_shape(&header, info));
                 if header.clicked()
                     || (header.has_focus()
                         && ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F10)))
@@ -557,8 +580,14 @@ impl Line {
                     pitch - 5.,
                     row_height - 5.,
                 );
-                let mut hovered = false;
-                if me.is_some() {
+                let base = match (active, fluent) {
+                    (true, true) => s.selected,
+                    (true, false) => Color32::from_rgb(25, 84, 79),
+                    (false, true) => s.field,
+                    (false, false) => s.bg,
+                };
+                let edge = if active { s.accent } else { s.border };
+                let hit = if me.is_some() {
                     let hit = ui
                         .interact(chip, response.id.with(("reaction", &glyph)), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand)
@@ -573,7 +602,6 @@ impl Line {
                         } else {
                             "Přidat tuto reakci"
                         });
-                    hovered = hit.hovered() || hit.has_focus();
                     hit.widget_info(|| {
                         WidgetInfo::labeled(
                             WidgetType::Button,
@@ -587,12 +615,20 @@ impl Line {
                     if hit.clicked() {
                         media.reaction = Some((d.id, glyph.clone()));
                     }
-                }
+                    Some(hit)
+                } else {
+                    None
+                };
+                let (fill, border) = hit
+                    .as_ref()
+                    .map_or((base, edge), |hit| controls::interaction(hit, base, edge));
                 let mut chip = chip;
                 if media.moving
+                    && !media.pause_chat
                     && let Some((id, since)) = media.reaction_pulse
                     && id == d.id
                     && since.elapsed() < Duration::from_millis(140)
+                    && motion::visible(ui, chip)
                 {
                     let t = motion::progress(since, 140.);
                     chip = chip.expand(1.6 * (t * std::f32::consts::PI).sin());
@@ -601,29 +637,13 @@ impl Line {
                 p.rect(
                     chip,
                     if fluent { 4 } else { 12 },
-                    if fluent && hovered {
-                        swatch().action
-                    } else if active {
-                        if fluent {
-                            swatch().selected
-                        } else {
-                            Color32::from_rgb(25, 84, 79)
-                        }
-                    } else if fluent {
-                        swatch().field
-                    } else {
-                        swatch().bg
-                    },
-                    Stroke::new(
-                        1.0_f32,
-                        if active || hovered {
-                            swatch().accent
-                        } else {
-                            swatch().border
-                        },
-                    ),
+                    fill,
+                    Stroke::new(1.0_f32, border),
                     StrokeKind::Inside,
                 );
+                if let Some(hit) = &hit {
+                    controls::reveal(p, hit, chip);
+                }
                 let mut middle = chip.center();
                 if fluent && active {
                     let check = chip.right_center() - vec2(12., 0.);
@@ -717,10 +737,14 @@ impl Line {
                 a,
             );
         }
-        if let (Some((id, _)), Some(d)) = (&klipy, details) {
-            ui.push_id(response.id.with("klipy"), |ui| {
-                media.klipy_card(ui, Rect::from_min_size(at, attachment_size), d.id, id);
-            });
+        if let Some((ref old, _)) = legacy {
+            fit_text(
+                ui.painter(),
+                Rect::from_min_size(at, attachment_size),
+                old.label(),
+                13.,
+                swatch().sub,
+            );
             at.y += attachment_height + 8.;
         } else if let Some((id, file)) = file {
             media.file_card(
@@ -746,14 +770,9 @@ impl Line {
                         "Ukončit sdílení souboru",
                     )
                 });
-                let active = hit.hovered() || hit.has_focus();
-                panel(
-                    p,
-                    stop,
-                    8,
-                    swatch().field,
-                    if active { ROSE } else { swatch().border },
-                );
+                let (fill, border) = controls::interaction_tinted(&hit, s.field, s.border, ROSE);
+                panel(p, stop, 8, fill, border);
+                controls::reveal(p, &hit, stop);
                 let label = if stop.width() < 132. {
                     "Zastavit"
                 } else {
@@ -771,22 +790,27 @@ impl Line {
                 .interact(button, response.id.with("download"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text("K obnovení potřebuješ člena s kopií přílohy.");
-            p.rect_filled(button, 7, swatch().bg);
-            center(
-                p,
-                button.center(),
-                if attachment_width < 160. {
-                    "Stáhnout"
-                } else {
-                    "Znovu stáhnout přílohu"
-                },
-                14.,
-                if hit.hovered() {
-                    swatch().text
-                } else {
-                    swatch().accent
-                },
+            let label = if attachment_width < 160. {
+                "Stáhnout"
+            } else {
+                "Znovu stáhnout přílohu"
+            };
+            hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
+            let (fill, border) = controls::interaction(&hit, s.bg, Color32::TRANSPARENT);
+            p.rect(
+                button,
+                7,
+                fill,
+                Stroke::new(1_f32, border),
+                StrokeKind::Inside,
             );
+            controls::reveal(p, &hit, button);
+            let ink = if hit.hovered() || hit.has_focus() {
+                s.text
+            } else {
+                s.accent
+            };
+            center(p, button.center(), label, 14., ink);
             if hit.clicked() {
                 media.download = Some(d.id);
             }
@@ -794,7 +818,10 @@ impl Line {
         } else if let Some(bytes) = photo {
             media.thumbnail(
                 ui,
-                response.id.with("photo"),
+                details.map_or_else(
+                    || response.id.with("photo"),
+                    |d| Id::new(("room-photo", d.id)),
+                ),
                 Rect::from_min_size(at, attachment_size),
                 bytes,
                 align_right,
@@ -816,15 +843,9 @@ impl Line {
                 hit.widget_info(|| {
                     WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Přejít na zprávu")
                 });
-                p.rect_filled(
-                    link_area,
-                    6,
-                    if hit.hovered() || hit.has_focus() {
-                        s.selected
-                    } else {
-                        s.field
-                    },
-                );
+                let (fill, edge) = controls::interaction(&hit, s.field, Color32::TRANSPARENT);
+                panel(p, link_area, 6, fill, edge);
+                controls::reveal(p, &hit, link_area);
                 icon(
                     p,
                     link_area.left_center() + vec2(17., 0.),
@@ -912,6 +933,7 @@ impl Line {
 }
 impl BitWave {
     pub(super) fn bubble_list(&mut self, ui: &mut Ui, w: f32) {
+        self.media.pause_chat = !self.chat_exposed();
         self.media.look = self.chat_look();
         self.media.format = self.preferences.chat.format;
         self.media.hide_art = self.local.ignore_style;

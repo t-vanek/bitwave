@@ -536,8 +536,20 @@ impl Delivery {
             });
         }
         let painter = ui.painter();
-        if interactive && (hit.hovered() || hit.has_focus()) {
-            painter.rect_filled(area, 6, s.selected);
+        if interactive {
+            let base = if self.expanded == Some(r) {
+                s.selected
+            } else {
+                Color32::TRANSPARENT
+            };
+            let tint = if status == Status::Failed {
+                ROSE
+            } else {
+                s.accent
+            };
+            let (fill, edge) = controls::interaction_tinted(&hit, base, Color32::TRANSPARENT, tint);
+            painter.rect(area, 6, fill, Stroke::new(1_f32, edge), StrokeKind::Inside);
+            controls::reveal(painter, &hit, area);
         }
         let ink = if hit.hovered() || hit.has_focus() {
             s.text
@@ -558,6 +570,7 @@ impl Delivery {
         let mut progress = 1.;
         if ui.style().animation_time > 0.
             && let Some(changed) = state.and_then(|s| s.changed)
+            && motion::visible(ui, area)
         {
             progress = motion::progress(changed, 175.);
             if progress < 1. {
@@ -635,7 +648,8 @@ impl Delivery {
     }
     pub fn spinner(&self, ui: &Ui, at: Pos2) {
         let Some(start) = self.sending else { return };
-        let moving = ui.style().animation_time > 0.;
+        let moving = ui.style().animation_time > 0.
+            && motion::visible(ui, Rect::from_center_size(at, Vec2::splat(14.)));
         let offset = if moving {
             start.elapsed().as_secs_f32() * 5.
         } else {

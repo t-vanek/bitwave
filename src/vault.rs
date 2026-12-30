@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 mod crypto;
 mod envelope;
 mod files;
+pub(crate) use files::checked_open;
 mod header;
 mod hello;
 mod inventory;
@@ -257,6 +258,32 @@ pub(crate) enum Action {
     Enroll(Key),
     Unlock,
     Rebind(Key),
+}
+
+// Settings readers apply all missing defaults and legacy conversions in memory.
+// Only persist the new shape on an actual save. A failed trial that merely
+// opened the profile therefore leaves the original files byte-for-byte intact.
+pub(crate) fn save_settings(path: &Path, settings: &impl serde::Serialize) -> Result<()> {
+    use std::io::Read;
+    let next = serde_json::to_value(settings)?;
+    let bytes = serde_json::to_vec_pretty(&next)?;
+    if path.try_exists()? {
+        let mut original = Vec::new();
+        checked_open(path, false)?.read_to_end(&mut original)?;
+        let old: serde_json::Value = serde_json::from_slice(&original)
+            .context("Původní nastavení nelze načíst. Soubor zůstal beze změny.")?;
+        let fields = next.as_object().context("Neplatné nastavení.")?;
+        // Added top-level settings and the legacy adaptive bitrate flag can
+        // span multiple client releases. Keep one exact pre-migration copy.
+        if fields.keys().any(|key| old.get(key).is_none())
+            || (next.pointer("/quality/rate_mode").is_some()
+                && old.pointer("/quality/rate_mode").is_none())
+        {
+            durable::atomic(&path.with_extension("before-migration.json"), &original)
+                .context("Před převodem se nepodařilo zálohovat nastavení.")?;
+        }
+    }
+    durable::atomic(path, &bytes)
 }
 
 pub(crate) fn claim_profile() -> Result<fs::File> {

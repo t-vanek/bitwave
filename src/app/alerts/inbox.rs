@@ -34,8 +34,12 @@ impl Alerts {
         self.inbox.clear();
     }
 
-    pub(super) fn read_latest(&mut self, target: Option<Target>) {
-        if let Some(item) = self.inbox.iter_mut().find(|n| Some(n.target) == target) {
+    pub(super) fn read_latest(&mut self, target: Target, kind: Kind) {
+        if let Some(item) = self
+            .inbox
+            .iter_mut()
+            .find(|n| n.target == target && n.kind == kind)
+        {
             item.read = true;
         }
     }
@@ -67,16 +71,28 @@ impl BitWave {
         self.alerts.center_open = false;
         match target {
             Target::Updates => self.open_tab(Tab::Updates),
-            Target::Friends => self.alerts.social_jump = true,
+            Target::Social(destination) => self.alerts.social_jump = Some(destination),
             Target::Room(id) if id != self.tab_id => self.hub.jump(id),
-            Target::Room(_) => self.alerts.jump = true,
+            Target::Room(_) => {
+                self.leave_people();
+                self.alerts.jump = true;
+            }
         }
     }
 
     fn notice_location(&self, target: Target, masked: bool) -> &str {
         match target {
             Target::Updates => "Centrum aktualizací",
-            Target::Friends => "Přátelé",
+            Target::Social(Request(_)) => "Přátelé",
+            Target::Social(Direct(key) | DirectCall(key))
+                if !masked && self.alerts.prefs.previews =>
+            {
+                self.quick_friends()
+                    .find_map(|(id, name)| (id == key).then_some(name))
+                    .unwrap_or("Soukromé zprávy")
+            }
+            Target::Social(Direct(_)) => "Soukromé zprávy",
+            Target::Social(DirectCall(_)) => "Soukromý hovor",
             Target::Room(_) if masked => "Místnost",
             Target::Room(id) if id == self.tab_id => &self.find.title,
             Target::Room(id) => self
@@ -143,14 +159,17 @@ impl BitWave {
                     ui.colored_label(paint.sub, format!("Nepřečteno {count}"));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .button("Vymazat seznam")
+                            .action_button("Vymazat seznam")
                             .on_hover_text("Zprávy v chatech zůstanou beze změny")
                             .clicked()
                         {
                             self.alerts.inbox.clear();
                         }
                         if ui
-                            .add_enabled(count > 0, Button::new("Označit vše jako přečtené"))
+                            .add_enabled(
+                                count > 0,
+                                controls::secondary("Označit vše jako přečtené"),
+                            )
                             .clicked()
                         {
                             self.alerts.mark_all();
@@ -178,21 +197,19 @@ impl BitWave {
                                 )
                             });
                             let p = ui.painter();
-                            if hit.hovered() || hit.has_focus() || !n.read {
-                                p.rect_filled(
-                                    r,
-                                    5,
-                                    if hit.hovered() || hit.has_focus() {
-                                        paint.action
-                                    } else {
-                                        paint.field
-                                    },
-                                );
-                            }
+                            let base = if n.read {
+                                Color32::TRANSPARENT
+                            } else {
+                                paint.field
+                            };
+                            let (fill, edge) =
+                                controls::interaction(&hit, base, Color32::TRANSPARENT);
+                            p.rect(r, 5, fill, Stroke::new(1_f32, edge), StrokeKind::Inside);
+                            controls::reveal(p, &hit, r);
                             let glyph = match (n.target, n.kind) {
                                 (Target::Updates, _) => Icon::Update,
                                 (_, Kind::Call) => Icon::Phone,
-                                (Target::Friends, _) => Icon::Members,
+                                (Target::Social(Request(_)), _) => Icon::Members,
                                 (_, Kind::Viewer) => Icon::Display,
                                 (_, Kind::Message) => Icon::Chat,
                                 _ => Icon::Members,
@@ -238,7 +255,7 @@ impl BitWave {
             settings_ui::hint(
                 ui,
                 if masked {
-                    "Při sdílení plochy jsou názvy místností skryté."
+                    "Při sdílení plochy jsou jména i názvy místností skryté."
                 } else {
                     "Posledních 64 oznámení jen do uzamčení nebo ukončení aplikace."
                 },
@@ -282,16 +299,59 @@ mod tests {
         assert_eq!(a.center_unread(), 64);
         a.mark_all();
         assert_eq!((a.unread, a.center_unread()), (73, 0));
-        a.direct_notice(false);
+        a.direct_notice([3; 32], false);
         a.update_notice("Test");
         assert_eq!(a.center_unread(), 2);
-        a.read_latest(Some(Target::Friends));
+        a.read_latest(Target::Social(Direct([3; 32])), Kind::Message);
         assert_eq!(a.center_unread(), 1);
         a.center_open = true;
         a.protect_notices(true);
         assert!(a.inbox.is_empty() && !a.center_open);
         a.notify(Kind::Message, "Eva", "Tajné");
         assert_eq!(a.center_unread(), 0);
+    }
+
+    #[test]
+    fn direct_notices_keep_the_destination_when_previews_are_hidden() {
+        let mut a = BitWave::direct_fixture();
+        a.alerts.protect_notices(false);
+        a.alerts.focused = true;
+        a.alerts.prefs.previews = false;
+        let (peer, name) = a.quick_friends().next().unwrap();
+        let name = name.to_owned();
+        a.open_friends(false);
+        a.alerts.direct_notice(peer, false);
+        let toast = a.alerts.toast.as_ref().unwrap();
+        let target = toast.target;
+        assert_eq!(target, Target::Social(Direct(peer)));
+        assert!(!toast.title.contains(&name) && !toast.text.contains(&name));
+        assert_eq!(a.notice_location(target, false), "Soukromé zprávy");
+        a.follow_notice(target);
+        a.poll_social_notice();
+        assert!(a.social.open && a.social.conversations);
+        a.alerts.prefs.previews = true;
+        assert_eq!(a.notice_location(target, false), name);
+        assert_eq!(a.notice_location(target, true), "Soukromé zprávy");
+    }
+
+    #[test]
+    fn ringing_and_messages_from_the_same_peer_keep_separate_read_state() {
+        let mut a = BitWave::default();
+        a.alerts.focused = true;
+        let peer = [4; 32];
+        a.alerts.direct_notice(peer, true);
+        a.alerts.direct_notice(peer, false);
+        a.alerts.direct_notice([5; 32], false);
+        assert_eq!(a.alerts.center_unread(), 3);
+        a.desktop_notice_click();
+        assert_eq!(a.alerts.social_jump, Some(DirectCall(peer)));
+        assert!(a.alerts.inbox[2].read);
+        assert!(!a.alerts.inbox[1].read && !a.alerts.inbox[0].read);
+        a.alerts.stop_direct_ring();
+        assert!(a.alerts.ringing.is_none() && a.alerts.toast.is_none());
+        assert_eq!(a.alerts.center_unread(), 2);
+        a.follow_notice(a.alerts.inbox[0].target);
+        assert_eq!(a.alerts.social_jump, Some(Direct([5; 32])));
     }
 
     #[test]
@@ -330,10 +390,10 @@ mod tests {
         assert!(!open.contains("Vojta") && !open.contains("Heslo"));
         a.alerts.set_display_sharing(true);
         assert!(!labels(&mut a).contains("Soukromá místnost"));
-        a.alerts.direct_notice(false);
+        a.alerts.direct_notice([3; 32], false);
         a.tab_id = 7;
         a.prune_notices();
         assert_eq!(a.alerts.inbox.len(), 1);
-        assert_eq!(a.alerts.inbox[0].target, Target::Friends);
+        assert_eq!(a.alerts.inbox[0].target, Target::Social(Direct([3; 32])));
     }
 }

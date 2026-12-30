@@ -103,8 +103,10 @@ impl BitWave {
                     r.bottom() - 0.5,
                     Stroke::new(1_f32, swatch().border),
                 );
-                let fluent_surface = swatch().fluent && !private && !self.focused_video();
+                let fluent_surface =
+                    swatch().fluent && !private && (self.social.open || !self.focused_video());
                 let fluent_room = fluent_surface
+                    && !self.social.open
                     && self
                         .me
                         .is_some_and(|id| self.room.members.contains_key(&id));
@@ -126,23 +128,6 @@ impl BitWave {
                         if fluent_surface { 30. } else { 23. },
                         if fluent_surface { 4. } else { 0. },
                     );
-                let time = hover_phase(
-                    ui,
-                    "title-wave",
-                    Rect::from_center_size(at, vec2(30., 28.)),
-                    self.effects.moving && !private,
-                );
-                for (i, h) in [5., 12., 18., 10., 6.].into_iter().enumerate() {
-                    let wave = (time + i as f32 * 1.7).sin() * 3. * (time * 0.5).sin();
-                    p.rect_filled(
-                        Rect::from_center_size(
-                            at + vec2((i as f32 - 2.) * 4., 0.),
-                            vec2(2.5, h + wave),
-                        ),
-                        2,
-                        swatch().accent,
-                    );
-                }
                 if fluent_surface {
                     if fluent_room && !self.room_dialog_open() && !self.members_drawer {
                         let logo = r
@@ -158,9 +143,10 @@ impl BitWave {
                             "Zobrazit názvy sekcí"
                         };
                         hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
-                        if hit.hovered() || hit.has_focus() {
-                            p.rect_filled(logo, 0, Color32::from_white_alpha(22));
-                        }
+                        let (fill, edge) =
+                            controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
+                        panel(&p, logo, 0, fill, edge);
+                        controls::reveal(&p, &hit, logo);
                         if hit.on_hover_text(title).clicked() {
                             self.hub.sidebar.drawer = false;
                             self.hub.sidebar.sections_expanded ^= true;
@@ -179,6 +165,23 @@ impl BitWave {
                         },
                         13.,
                         swatch().sub,
+                    );
+                }
+                let time = hover_phase(
+                    ui,
+                    "title-wave",
+                    Rect::from_center_size(at, vec2(30., 28.)),
+                    self.effects.moving && !private,
+                );
+                for (i, h) in [5., 12., 18., 10., 6.].into_iter().enumerate() {
+                    let wave = (time + i as f32 * 1.7).sin() * 3. * (time * 0.5).sin();
+                    p.rect_filled(
+                        Rect::from_center_size(
+                            at + vec2((i as f32 - 2.) * 4., 0.),
+                            vec2(2.5, h + wave),
+                        ),
+                        2,
+                        swatch().accent,
                     );
                 }
                 let buttons = r.right() - 3. * BUTTON;

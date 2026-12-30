@@ -5,9 +5,48 @@ use crate::net::archive::{Cursor, Direction, Hash, PAGE, Page, Post};
 const WINDOW: usize = 3 * PAGE;
 type Rows = VecDeque<Post>;
 
+// Paging the history must not move a conversation down the inbox. Retain
+// neither media nor full message bodies outside the visible history window.
+struct LastMessage {
+    cursor: Cursor,
+    revision: u64,
+    deleted: bool,
+    line: String,
+}
+
+fn preview(post: &Post) -> String {
+    if post.details.deleted {
+        return "Zpráva byla smazána".into();
+    }
+    let text = if post.details.file.is_some() {
+        "Soubor"
+    } else if post.image.is_some() || post.details.missing_image {
+        "Obrázek"
+    } else if let Some((kind, _)) = media::legacy_caption(&post.body) {
+        kind.label()
+    } else if post.body.contains("||") {
+        "Skrytý obsah"
+    } else {
+        post.body.trim()
+    };
+    let mut line = String::new();
+    if post.mine {
+        line.push_str("Ty · ");
+    }
+    let mut chars = text.chars();
+    for ch in chars.by_ref().take(96) {
+        line.push(if ch.is_whitespace() { ' ' } else { ch });
+    }
+    if chars.next().is_some() {
+        line.push('…');
+    }
+    line
+}
+
 #[derive(Default)]
 pub(super) struct Window {
     pub(super) records: usize,
+    last: Option<LastMessage>,
     older: bool,
     newer: bool,
     scrolled: bool,
@@ -20,6 +59,7 @@ pub(super) struct Window {
     visible: Option<(Hash, f32)>,
     anchor: Option<(Hash, f32)>,
     previous: f32,
+    position: chat_render::Position,
     jump: bool,
 }
 
@@ -40,6 +80,46 @@ fn replace(rows: &mut Rows, post: Post) {
 }
 
 impl Window {
+    pub(super) fn seek_loaded(&mut self, rows: &Rows, target: Cursor) {
+        if rows
+            .iter()
+            .any(|post| cursor(post) == target && !post.details.deleted)
+        {
+            self.jump = false;
+            self.anchor = Some((target.1, 0.));
+        }
+    }
+
+    fn remember(&mut self, post: &Post) {
+        let next = cursor(post);
+        if let Some(last) = &self.last
+            && (next < last.cursor
+                || (next == last.cursor && (last.deleted || post.details.revision < last.revision)))
+        {
+            return;
+        }
+        self.last = Some(LastMessage {
+            cursor: next,
+            revision: post.details.revision,
+            deleted: post.details.deleted,
+            line: preview(post),
+        });
+    }
+
+    pub(super) fn latest_stamp(&self, rows: &Rows) -> Option<u64> {
+        self.last
+            .as_ref()
+            .map(|last| last.cursor.0)
+            .or_else(|| rows.back().map(|post| post.stamp))
+    }
+
+    pub(super) fn latest_preview(&self, rows: &Rows) -> Option<String> {
+        self.last
+            .as_ref()
+            .map(|last| last.line.clone())
+            .or_else(|| rows.back().map(preview))
+    }
+
     pub(super) fn at_end(&self) -> bool {
         !self.newer && !self.scrolled && self.pending.is_none() && !self.jump
     }
@@ -55,7 +135,18 @@ impl Window {
     }
 
     fn trim(&mut self, rows: &mut Rows, backward: bool) {
-        while rows.len() > WINDOW {
+        let mut bytes = rows
+            .iter()
+            .filter_map(|p| p.image.as_ref())
+            .map(|b| b.len())
+            .sum::<usize>();
+        while rows.len() > WINDOW || bytes > 3 * crate::net::archive::PAGE_BYTES {
+            let removed = if backward { rows.back() } else { rows.front() };
+            bytes = bytes.saturating_sub(
+                removed
+                    .and_then(|p| p.image.as_ref())
+                    .map_or(0, |b| b.len()),
+            );
             if backward {
                 rows.pop_back();
                 self.newer = true;
@@ -74,11 +165,14 @@ impl Window {
         peer: Profile,
         focused: bool,
     ) -> bool {
-        // The direct composer and bubbles support text only.
-        post.image = None;
+        self.remember(&post);
+        if post.details.deleted {
+            post.image = None;
+        }
         let id = post.details.id;
         if rows.iter().any(|m| m.details.id == id) {
             replace(rows, post);
+            self.trim(rows, false);
             return false;
         }
         let fresh = post.key == peer
@@ -100,7 +194,15 @@ impl Window {
             self.newer |= after;
             if self.pending.is_some() {
                 replace(&mut self.arrivals, post);
-                if self.arrivals.len() > PAGE {
+                if self.arrivals.len() > PAGE
+                    || self
+                        .arrivals
+                        .iter()
+                        .filter_map(|p| p.image.as_ref())
+                        .map(|b| b.len())
+                        .sum::<usize>()
+                        > crate::net::archive::PAGE_BYTES
+                {
                     // A very busy link can outpace a disk read. Retain the old
                     // viewport and retry rather than merging across a gap.
                     self.fail("Historie se změnila. Zkus načtení znovu.".into());
@@ -155,7 +257,10 @@ impl Window {
             Direction::At(_) => return,
         }
         for mut post in page.posts {
-            post.image = None;
+            self.remember(&post);
+            if post.details.deleted {
+                post.image = None;
+            }
             replace(rows, post);
         }
         let tail = matches!(dir, Direction::Latest | Direction::Newer(_)) && !page.newer;
@@ -250,15 +355,20 @@ impl Window {
         let anchor = self.anchor.take();
         let mut visible = None;
         let mut shift = None;
+        let mut next_pos = None;
         let mut request = None;
         let mut scroll = ScrollArea::vertical()
             .id_salt(("direct", peer))
             .stick_to_bottom(!self.newer && anchor.is_none())
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.position.begin(ui);
                 if older.is_some() {
                     ui.vertical_centered(|ui| {
-                        if ui.add_enabled(idle, Button::new("Starší zprávy")).clicked() {
+                        if ui
+                            .add_enabled(idle, controls::secondary("Starší zprávy"))
+                            .clicked()
+                        {
                             request = older;
                         }
                     });
@@ -271,17 +381,23 @@ impl Window {
                     }
                     if visible.is_none() && ui.is_rect_visible(line) {
                         visible = Some((post.details.id, y));
+                        next_pos = Some(self.position.position(line.top()));
                     }
                     if let Some((id, old)) = anchor
                         && post.details.id == id
                     {
                         shift = Some(y - old);
+                    } else if !jump
+                        && anchor.is_none()
+                        && self.visible.is_some_and(|(id, _)| id == post.details.id)
+                    {
+                        shift = self.position.delta(line.top());
                     }
                 }
                 if newer.is_some() {
                     ui.vertical_centered(|ui| {
                         if ui
-                            .add_enabled(idle, Button::new("Novější zprávy"))
+                            .add_enabled(idle, controls::secondary("Novější zprávy"))
                             .clicked()
                         {
                             request = newer;
@@ -294,9 +410,9 @@ impl Window {
             });
         let y = scroll.state.offset.y;
         let distance = scroll.content_size.y - y - scroll.inner_rect.height();
-        self.scrolled = distance > 4.;
-        if let Some(delta) = shift {
-            scroll.state.offset.y = (y + delta).clamp(0., (y + distance).max(0.));
+        let correction = chat_render::correction(ui, y, distance, shift, anchor.is_some());
+        if let Some(next) = correction {
+            scroll.state.offset.y = next;
             scroll.state.store(ui.ctx(), scroll.id);
             ui.ctx()
                 .request_discard("Keep private messages in place as pages change");
@@ -318,7 +434,23 @@ impl Window {
             }
         }
         self.previous = scroll.state.offset.y;
-        self.visible = if shift.is_some() { anchor } else { visible };
+        self.scrolled = distance + y - self.previous > 4.;
+        self.position.observe(
+            ui,
+            scroll.inner_rect,
+            idle && correction.is_none() && !jump && anchor.is_none(),
+            self.visible,
+            visible,
+        );
+        self.visible = if correction.is_some() {
+            anchor.or(self.visible)
+        } else {
+            visible
+        };
+        self.position.finish(
+            if correction.is_none() { next_pos } else { None },
+            !self.scrolled && !self.newer,
+        );
         if let Some(dir) = request {
             self.request(session, dir);
         }
@@ -347,6 +479,59 @@ mod tests {
             mine: false,
             historical: false,
         }
+    }
+
+    #[test]
+    fn search_jump_is_bound_to_a_loaded_live_message() {
+        let mut window = Window::default();
+        let mut rows = Rows::from([message(1), message(2)]);
+        let target = cursor(&rows[1]);
+        window.seek_loaded(&rows, (target.0 + 1, target.1));
+        assert!(window.anchor.is_none());
+        window.seek_loaded(&rows, target);
+        assert_eq!(window.anchor.take(), Some((target.1, 0.)));
+        rows[1].details.deleted = true;
+        window.seek_loaded(&rows, target);
+        assert!(window.anchor.is_none());
+    }
+
+    #[test]
+    fn inbox_tracks_new_arrivals_while_history_is_frozen_and_keeps_deletions() {
+        let mut window = Window::default();
+        let mut rows = Rows::new();
+        window.receive(&mut rows, message(1), PEER, false);
+        window.scrolled = true;
+        window.receive(&mut rows, message(3), PEER, false);
+        window.receive(&mut rows, message(2), PEER, false);
+        assert_eq!(rows.back().unwrap().body, "1");
+        assert_eq!(window.latest_stamp(&rows), Some(1));
+        assert_eq!(window.latest_preview(&rows).as_deref(), Some("3"));
+        let mut edited = message(3);
+        edited.details.revision = 1;
+        edited.body = "Nový\ntext".into();
+        window.receive(&mut rows, edited, PEER, false);
+        window.receive(&mut rows, message(3), PEER, false);
+        assert_eq!(window.latest_preview(&rows).as_deref(), Some("Nový text"));
+        let mut deleted = message(3);
+        deleted.details.deleted = true;
+        deleted.details.revision = 2;
+        window.receive(&mut rows, deleted, PEER, false);
+        window.receive(&mut rows, message(3), PEER, false);
+        assert_eq!(
+            window.latest_preview(&rows).as_deref(),
+            Some("Zpráva byla smazána")
+        );
+    }
+
+    #[test]
+    fn inbox_preview_is_bounded_and_does_not_expose_hidden_content() {
+        let mut post = message(1);
+        post.body = "Ž".repeat(12_000);
+        assert_eq!(preview(&post).chars().count(), 97);
+        post.body = "||tajné||".into();
+        assert_eq!(preview(&post), "Skrytý obsah");
+        post.image = Some(std::sync::Arc::new(crate::picture::fixture(true)));
+        assert_eq!(preview(&post), "Obrázek");
     }
 
     #[test]
@@ -388,6 +573,50 @@ mod tests {
         );
         assert!(window.older && !window.newer && window.jump);
         assert!(window.arrivals.is_empty());
+    }
+
+    #[test]
+    fn private_history_keeps_inline_gifs_in_a_bounded_window() {
+        let mut rows = Rows::new();
+        let mut window = Window {
+            pending: Some((Direction::Latest, Instant::now())),
+            ..Default::default()
+        };
+        let mut first = message(1);
+        first.image = Some(std::sync::Arc::new(crate::picture::fixture(true)));
+        first.historical = true;
+        window.apply(
+            &mut rows,
+            Ok(Page {
+                direction: Direction::Latest,
+                posts: vec![first],
+                older: false,
+                newer: false,
+            }),
+            Some(OWNER),
+            PEER,
+        );
+        assert_eq!(
+            crate::picture::decode(rows[0].image.as_ref().unwrap())
+                .unwrap()
+                .frames
+                .len(),
+            2
+        );
+        let mut removed = message(1);
+        removed.details.deleted = true;
+        removed.details.revision = 1;
+        removed.image = rows[0].image.clone();
+        window.receive(&mut rows, removed, PEER, true);
+        assert!(rows[0].image.is_none());
+        let img = std::sync::Arc::new(vec![0; crate::picture::LIMIT]);
+        for n in 2..8 {
+            let mut post = message(n);
+            post.image = Some(img.clone());
+            window.receive(&mut rows, post, PEER, true);
+        }
+        assert!(window.older && rows.len() == 4);
+        assert_eq!(rows.back().unwrap().details.id, [7; 32]);
     }
 
     #[test]

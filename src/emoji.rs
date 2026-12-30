@@ -86,14 +86,14 @@ pub fn paint(p: &Painter, center: Pos2, g: &str, size: f32) {
 pub fn button(ui: &mut Ui, g: &str, selected: bool) -> bool {
     let (r, response) = ui.allocate_exact_size(vec2(40., 40.), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
-    let fill = if selected {
-        crate::design::swatch().accent
-    } else if response.hovered() || response.has_focus() {
-        crate::design::swatch().border
+    let c = crate::design::swatch();
+    let (fill, edge) = if selected {
+        crate::design::controls::primary_colors(&response)
     } else {
-        crate::design::swatch().field
+        crate::design::controls::interaction(&response, c.field, Color32::TRANSPARENT)
     };
-    ui.painter().rect_filled(r, 7, fill);
+    crate::design::panel(ui.painter(), r, 7, fill, edge);
+    crate::design::controls::reveal(ui.painter(), &response, r);
     paint(ui.painter(), r.center(), g, 25.);
     response.clicked()
 }

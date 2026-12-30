@@ -301,7 +301,8 @@ impl BitWave {
         let now = Instant::now();
         let zoom_control = v.zoom > 1.
             && cursor.is_some_and(|at| at.y > video.bottom() - 105. && at.x > video.right() - 103.);
-        let held = on_bar || zoom_control || v.drag.is_some() || hit.dragged() || keyboard || moved;
+        let held = on_bar || zoom_control || v.drag.is_some() || hit.dragged() || keyboard || moved
+            || Popup::is_any_open(ui.ctx());
         let alpha = v.opacity(now, held, self.effects.moving);
         if alpha > 0. {
             let wait = IDLE.saturating_sub(now - v.last_input.unwrap_or(now));
@@ -355,7 +356,7 @@ impl BitWave {
                     .max_rect(video),
             );
             overlay.multiply_opacity(alpha);
-            if !keys {
+            if !ui.is_enabled() || self.room_dialog_open() {
                 overlay.disable();
             }
             self.viewer_controls(&mut overlay, video);
@@ -430,11 +431,6 @@ impl BitWave {
         {
             self.open_viewer_chat();
         }
-        let name = self
-            .room
-            .members
-            .get(&id)
-            .map_or("Host", |m| m.name.as_str());
         let mut start = back.right() + 16.;
         p.circle_filled(
             pos2(start, y + 18.),
@@ -449,11 +445,18 @@ impl BitWave {
             text(&p, start + 11., y + 18., "ŽIVĚ", 12., c.accent);
             start += 43.;
         }
+        let end = if self.session.is_some() {
+            self.mixer_button(ui, rect(end - 36., y, 36., 36.), true);
+            end - 42.
+        } else {
+            end
+        };
         let metric = if self.session.is_some() {
             if compact { 130. } else { 196. }
         } else {
             0.
         };
+        let name = self.room.members.get(&id).map_or("Host", |m| m.name.as_str());
         let title = if self.room.reconnecting {
             "Obnovuji spojení…".to_owned()
         } else if compact {
@@ -549,6 +552,10 @@ impl BitWave {
                     s.track.set_volume(volume);
                 }
             }
+        }
+        // A parked or private call already owns the persistent bottom controls.
+        if self.remote_media() || self.dm_calling() {
+            return;
         }
         let x = r.center().x - 66.;
         if self.call.is_some() {

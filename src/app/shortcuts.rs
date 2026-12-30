@@ -95,6 +95,7 @@ impl Config {
 #[derive(Default)]
 pub(super) struct Keys {
     pub config: Config,
+    before_reset: Option<Config>,
     pub blocked: bool,
     requested: [u32; 4],
     failed: [bool; 4],
@@ -336,20 +337,23 @@ impl BitWave {
         });
     }
     pub(super) fn choose_source(&mut self) {
-        if self
-            .my_room_key()
-            .is_some_and(|k| self.media.board.rights(&k) & crate::net::custom::SHARE == 0)
-        {
+        if !self.role_allows_share() {
             self.error = "Tvoje role nepovoluje sdílení obrazovky.".into();
             return;
         }
         if self.social.call.is_some() {
-            self.social.open = true;
+            self.open_direct_call();
             self.social.error = "Nejdřív ukonči soukromý hovor.".into();
             return;
         }
+        self.leave_people();
         self.gallery = Some(gallery::Gallery::new(screen::sources()));
         self.sound = false;
+        if let Some((target, sound)) = self.paused_share
+            && let Some(gallery) = &mut self.gallery
+        {
+            self.sound = gallery.restore_target(target) && sound && target.is_window();
+        }
         self.confirm = true;
     }
     fn shortcut_share(&mut self) {
@@ -423,11 +427,23 @@ impl BitWave {
                     .color(swatch().text),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Obnovit výchozí").clicked() {
+                if ui.action_button("Obnovit výchozí").clicked() {
                     self.cancel_record();
                     self.stop_mic();
                     self.release_keys();
+                    let previous = self.keys.config;
                     self.keys = Keys::default();
+                    self.keys.before_reset = Some(previous);
+                    self.register_keys();
+                }
+                if self.keys.before_reset.is_some()
+                    && ui.action_button("Vrátit reset").clicked()
+                    && let Some(previous) = self.keys.before_reset.take()
+                {
+                    self.cancel_record();
+                    self.stop_mic();
+                    self.release_keys();
+                    self.keys = Keys::with_config(previous);
                     self.register_keys();
                 }
             });
@@ -452,12 +468,19 @@ impl BitWave {
                     swatch().sub
                 };
                 ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
+                    let (r, _) =
+                        ui.allocate_exact_size(Vec2::splat(TEXT_BOX_HEIGHT), Sense::hover());
                     ui.painter().rect_filled(r, radius(8), swatch().field);
                     icon(ui.painter(), r.center(), glyph, tint);
                     let key_width = (ui.available_width() * 0.43).min(255.);
                     let (title, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width() - key_width - 61., 34.),
+                        vec2(
+                            ui.available_width()
+                                - key_width
+                                - TEXT_BOX_HEIGHT
+                                - 2. * ui.spacing().item_spacing.x,
+                            TEXT_BOX_HEIGHT,
+                        ),
                         Sense::hover(),
                     );
                     text(
@@ -468,26 +491,24 @@ impl BitWave {
                         15.,
                         swatch().text,
                     );
-                    let button = Button::new(
-                        RichText::new(if editing {
-                            "Stiskni zkratku…".into()
-                        } else {
-                            label(code)
-                        })
-                        .color(tint)
-                        .size(15.),
-                    )
-                    .fill(swatch().field)
-                    .corner_radius(radius(8))
-                    .stroke(Stroke::new(
-                        1_f32,
-                        if editing || self.keys.failed[slot] {
-                            tint
-                        } else {
-                            swatch().border
-                        },
-                    ));
-                    if ui.add_sized([key_width, 36.], button).clicked() {
+                    let shortcut = if editing {
+                        "Stiskni zkratku…".into()
+                    } else {
+                        label(code)
+                    };
+                    let mut button = controls::secondary(RichText::new(&shortcut).color(tint));
+                    if editing || self.keys.failed[slot] {
+                        button = button.border(tint);
+                    }
+                    let edit = ui.add_sized([key_width, TEXT_BOX_HEIGHT], button);
+                    let action = format!("Změnit zkratku · {name} · {shortcut}");
+                    edit.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, edit.enabled(), action.as_str())
+                    });
+                    if edit.has_focus() {
+                        edit.show_tooltip_text(&action);
+                    }
+                    if edit.on_hover_text(&action).clicked() {
                         self.cancel_record();
                         self.keys.message.clear();
                         if !editing && self.alerts.attached {
@@ -497,17 +518,21 @@ impl BitWave {
                             }
                         }
                     }
-                    if ui
+                    let remove = ui
                         .add_enabled(
                             code != 0,
-                            Button::new(RichText::new("×").color(swatch().sub).size(18.))
-                                .min_size(vec2(37., 36.))
-                                .fill(swatch().field)
-                                .corner_radius(radius(8)),
+                            controls::secondary(RichText::new("×").color(swatch().sub).size(16.))
+                                .min_size(Vec2::splat(TEXT_BOX_HEIGHT)),
                         )
-                        .on_hover_text("Odebrat zkratku")
-                        .clicked()
-                    {
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let title = format!("Odebrat zkratku · {name}");
+                    remove.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, remove.enabled(), title.as_str())
+                    });
+                    if remove.has_focus() {
+                        remove.show_tooltip_text(&title);
+                    }
+                    if remove.on_hover_text(&title).clicked() {
                         self.cancel_record();
                         self.set_shortcut(slot, 0);
                     }
@@ -526,11 +551,26 @@ impl BitWave {
             self.keys.blocked = false;
             self.register_keys();
         }
-        ui.label(RichText::new("Po uvolnění klávesy se mikrofon vypne. Ztlumení mikrofonu zablokuje i Push to Talk.").color(swatch().sub));
+        ui.label(RichText::new("Ztlumení mikrofonu zablokuje i Push to Talk.").color(swatch().sub));
         ui.label(
             RichText::new("Sdílení vždy začíná výběrem zdroje. Dalším stiskem přenos ukončíš.")
                 .color(swatch().sub),
         );
+        ui.collapsing("Další zkratky BitWave", |ui| {
+            for (key, description) in [
+                ("Ctrl + K", "Vyhledávání a příkazy"),
+                ("Ctrl + F", "Hledat v chatu nebo v nastavení"),
+                ("/", "Vyhledat místnost mimo rozepsanou zprávu"),
+                ("Alt + ← / →", "Historie navigace"),
+                (self.preferences.chat.shortcut(), "Odeslat zprávu"),
+                ("Shift + Enter", "Nový řádek"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.colored_label(swatch().accent, key);
+                    ui.label(description);
+                });
+            }
+        });
         if !self.keys.message.is_empty() {
             ui.colored_label(ROSE, &self.keys.message);
         } else if self.endpoint.policy().enabled && self.keys.config.lock_conflict().is_some() {

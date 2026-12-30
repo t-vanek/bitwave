@@ -54,8 +54,14 @@ impl BitWave {
     fn caption_action(&mut self, action: Action) {
         match action {
             Action::Travel(forward) => self.navigate(forward),
-            Action::Call(None) => self.open_friends(true),
-            Action::Call(Some(id)) if id == self.tab_id => self.open_tab(Tab::Voice),
+            Action::Call(None) => self.open_direct_call(),
+            Action::Call(Some(id)) if id == self.tab_id => {
+                if self.social.open {
+                    self.leave_people();
+                } else {
+                    self.open_tab(Tab::Voice);
+                }
+            }
             Action::Call(Some(id)) => self.hub.select(id),
             Action::Video(_) => self.open_tab(Tab::Performance),
             Action::Stop(id) => self.with_owner(|a| {
@@ -197,7 +203,7 @@ impl BitWave {
             let target = (!direct).then_some(id);
             let hint = match target {
                 None => "Otevřít soukromý hovor",
-                Some(tab) if tab == self.tab_id => "Nastavení zvuku hovoru",
+                Some(tab) if tab == self.tab_id && !self.social.open => "Nastavení zvuku hovoru",
                 Some(_) => "Vrátit se do místnosti s hovorem",
             };
             let width = if space >= 86. { space.min(206.) } else { STEP };
@@ -302,17 +308,28 @@ fn tool(
     hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, hint));
     let p = ui.painter();
     let active = matches!(action, Action::Call(_) | Action::Video(_) | Action::Stop(_));
-    let hot = enabled && (hit.hovered() || hit.has_focus());
     let tint = if enabled {
         color
     } else {
         color.gamma_multiply(0.38)
     };
-    if hot || active {
-        p.rect_filled(r, 4, tint.gamma_multiply(if hot { 0.24 } else { 0.12 }));
-    }
-    if enabled && hit.has_focus() {
-        p.rect_stroke(r, 4, Stroke::new(1_f32, tint), StrokeKind::Inside);
+    let base = if active {
+        tint.gamma_multiply(0.12)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let accent = match action {
+        Action::Stop(_) | Action::Video(_) | Action::Network => color,
+        _ => swatch().accent,
+    };
+    let (fill, edge) = if enabled {
+        controls::interaction_tinted(&hit, base, Color32::TRANSPARENT, accent)
+    } else {
+        (base, Color32::TRANSPARENT)
+    };
+    p.rect(r, 4, fill, Stroke::new(1_f32, edge), StrokeKind::Inside);
+    if enabled {
+        controls::reveal(p, &hit, r);
     }
     let at = if label.is_empty() {
         r.center()
@@ -342,7 +359,7 @@ fn tool(
         }
         Action::Video(_) => icon(p, at, Icon::Display, tint),
         Action::Notices => icon(p, at, Icon::Bell, tint),
-        Action::Pin => icon(p, at, Icon::Pin, tint),
+        Action::Pin => icon(p, at, Icon::WindowTop, tint),
         Action::Network => icon(p, at, Icon::Network, tint),
         Action::Update => icon(p, at, Icon::Update, tint),
     }
@@ -369,4 +386,22 @@ fn tool(
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text(hint)
             .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_returns_from_people_without_opening_audio_settings() {
+        let mut app = BitWave::default();
+        app.social.open = true;
+        app.draft = "Rozepsaná zpráva".into();
+        let room = app.tab_id;
+        app.caption_action(Action::Call(Some(room)));
+        assert!(!app.social.open);
+        assert_eq!(app.tab_id, room);
+        assert!(app.preferences.tab.is_none());
+        assert_eq!(app.draft, "Rozepsaná zpráva");
+    }
 }

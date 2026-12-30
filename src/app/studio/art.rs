@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::io::{Cursor, Read};
 use std::sync::mpsc;
 fn convert(bytes: &[u8], wide: bool) -> anyhow::Result<Art> {
-    let pic = crate::picture::klipy(bytes, false)?;
+    let pic = crate::picture::art_preview(bytes, false)?;
     let mut art = Art {
         frames: pic.frames.len().min(4) as u8,
         ..Default::default()
@@ -90,9 +90,15 @@ impl Cache {
         if a.frames == 0 || !ui.is_rect_visible(r) {
             return false;
         }
-        let frame = if moving && a.frames > 1 {
-            ui.ctx().request_repaint_after(Duration::from_millis(200));
-            (ui.input(|i| i.time) * 5.) as usize % a.frames as usize
+        let frame = if a.frames > 1 {
+            let time = motion::elapsed(
+                ui,
+                ui.id().with(("room-art", &a.data, wide)),
+                r,
+                moving,
+                200,
+            );
+            (time * 5.) as usize % a.frames as usize
         } else {
             0
         };
@@ -155,7 +161,9 @@ impl Loader {
         }
         ui.push_id(label, |ui| {
             ui.horizontal(|ui| {
-                if ui.add_enabled(!self.busy(), Button::new(label)).clicked()
+                if ui
+                    .add_enabled(!self.busy(), controls::secondary(label))
+                    .clicked()
                     && let Some(path) = media::choose()
                 {
                     let (tx, rx) = mpsc::channel();
@@ -175,7 +183,7 @@ impl Loader {
                         ctx.request_repaint();
                     });
                 }
-                if a.frames != 0 && ui.button("Odebrat").clicked() {
+                if a.frames != 0 && ui.action_button("Odebrat").clicked() {
                     *a = Art::default();
                 }
             });

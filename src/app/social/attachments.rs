@@ -1,29 +1,30 @@
 //! Each attachment belongs to the same pair as the draft and the private session.
 use super::*;
-use crate::files::{self, Job, Lifetime};
+use crate::files::{self, Job};
 use crate::net::archive::{Change, Hash, Post};
 use std::{collections::VecDeque, path::PathBuf};
 
-pub(super) struct DraftFile {
-    path: PathBuf,
-    name: String,
-    size: u64,
-    pub(super) lifetime: Lifetime,
-    thumb: attachment_tile::Thumbnail,
-}
+use media::Selected;
+use std::sync::mpsc;
+pub(super) type Preparing = mpsc::Receiver<anyhow::Result<Vec<Selected>>>;
 
 #[derive(Default)]
 pub(super) enum Attachment {
     #[default]
     None,
     Pending {
-        files: VecDeque<DraftFile>,
+        files: VecDeque<Selected>,
         page: usize,
+    },
+    SendingImage {
+        done: mpsc::Receiver<Result<(), String>>,
+        caption: String,
+        files: VecDeque<Selected>,
     },
     Transfer {
         job: Job,
         caption: String,
-        files: VecDeque<DraftFile>,
+        files: VecDeque<Selected>,
     },
 }
 
@@ -32,7 +33,7 @@ impl Attachment {
         match self {
             Self::None => 0.,
             Self::Pending { .. } => 84.,
-            Self::Transfer { .. } => 50.,
+            Self::Transfer { .. } | Self::SendingImage { .. } => 50.,
         }
     }
 
@@ -43,9 +44,13 @@ impl Attachment {
         }
     }
 
+    pub(super) fn image_only(&self) -> bool {
+        matches!(self, Self::Pending{files,..} if !files.is_empty() && files.iter().all(|i|matches!(i,Selected::Image{..})))
+    }
     pub(super) fn available(&self) -> bool {
         match self {
             Self::Transfer { files, .. } => files.is_empty(),
+            Self::SendingImage { .. } => false,
             _ => true,
         }
     }
@@ -186,40 +191,59 @@ impl Chat {
         self.stage_files(vec![path]);
     }
 
+    // Synchronous only for an already materialized .txt overflow draft and tests.
     pub(super) fn stage_files(&mut self, paths: Vec<PathBuf>) {
-        if paths.is_empty() || !self.attachment.available() {
+        let capacity = files::MAX_ATTACHMENTS.saturating_sub(self.attachment.count());
+        self.add_items(media::prepare_many(paths, capacity, Selected::read));
+    }
+
+    pub(super) fn prepare_files(&mut self, ctx: &Context, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            self.prepare(ctx, move |cap| {
+                media::prepare_many(paths, cap, Selected::read)
+            })
+        }
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        ctx: &Context,
+        read: impl FnOnce(usize) -> anyhow::Result<Vec<Selected>> + Send + 'static,
+    ) {
+        if !self.attachment.available() || self.opening.is_some() || crate::net::media_blocked() {
             return;
         }
-        if paths.len() + self.attachment.count() > files::MAX_ATTACHMENTS {
-            self.problem = format!(
-                "Najednou lze přiložit nejvýše {} položek.",
-                files::MAX_ATTACHMENTS
-            );
+        let capacity = files::MAX_ATTACHMENTS.saturating_sub(self.attachment.count());
+        let (tx, rx) = mpsc::channel();
+        self.opening = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read(capacity));
+            ctx.request_repaint();
+        });
+    }
+
+    fn add_items(&mut self, result: anyhow::Result<Vec<Selected>>) {
+        let items = match result {
+            Ok(items) if !items.is_empty() => items,
+            Ok(_) => return,
+            Err(e) => {
+                self.problem = e.to_string();
+                return;
+            }
+        };
+        if !self.attachment.available()
+            || items.len() + self.attachment.count() > files::MAX_ATTACHMENTS
+        {
+            self.problem = "Další přílohy teď nelze přidat.".into();
             return;
-        }
-        let mut batch = VecDeque::new();
-        for path in paths {
-            let (name, size) = match files::inspect(&path) {
-                Ok(info) => info,
-                Err(error) => {
-                    self.problem = error.to_string();
-                    return;
-                }
-            };
-            batch.push_back(DraftFile {
-                path,
-                name,
-                size,
-                lifetime: Lifetime::default(),
-                thumb: Default::default(),
-            });
         }
         if let Attachment::Pending { files, page } = &mut self.attachment {
             *page = files.len();
-            files.append(&mut batch);
+            files.extend(items);
         } else {
             self.attachment = Attachment::Pending {
-                files: batch,
+                files: items.into(),
                 page: 0,
             };
         }
@@ -227,7 +251,10 @@ impl Chat {
     }
 
     pub(super) fn confirm_file(&mut self) {
-        if !matches!(self.attachment, Attachment::Pending { .. }) {
+        if self.opening.is_some()
+            || crate::net::media_blocked()
+            || !matches!(self.attachment, Attachment::Pending { .. })
+        {
             return;
         }
         let caption = std::mem::take(&mut self.draft);
@@ -241,33 +268,61 @@ impl Chat {
         let Some(file) = files.front() else {
             return;
         };
-        let current = files::inspect(&file.path);
-        let invalid = match current {
-            Ok((n, size)) if n == file.name && size == file.size => None,
-            Ok(_) => Some("Soubor se změnil. Vyber ho prosím znovu.".to_owned()),
-            Err(error) => Some(error.to_string()),
-        };
-        if let Some(error) = invalid {
-            self.problem = format!("{} · {error}", file.name);
-            files.pop_front();
-        } else {
-            match Job::upload_with(
-                &self.session,
-                file.path.clone(),
-                caption.clone(),
-                None,
-                file.lifetime,
-            ) {
-                Ok(job) => {
-                    self.attachment = Attachment::Transfer {
-                        job,
+        match file {
+            Selected::Image { item, .. } => {
+                let (done, rx) = mpsc::channel();
+                let input = Input::DraftImage {
+                    text: caption.clone(),
+                    bytes: item.bytes.clone(),
+                    reply: None,
+                    done,
+                };
+                if self.session.tx.try_send(input).is_ok() {
+                    self.attachment = Attachment::SendingImage {
+                        done: rx,
                         caption,
                         files,
                     };
                     self.problem.clear();
                     return;
                 }
-                Err(error) => self.problem = error.to_string(),
+                self.problem = "Obrázek se nepodařilo odeslat.".into();
+            }
+            Selected::File {
+                path,
+                name,
+                size,
+                lifetime,
+                ..
+            } => {
+                let invalid = match files::inspect(path) {
+                    Ok((n, s)) if n == *name && s == *size => None,
+                    Ok(_) => Some("Soubor se změnil. Vyber ho prosím znovu.".to_owned()),
+                    Err(error) => Some(error.to_string()),
+                };
+                if let Some(error) = invalid {
+                    self.problem = format!("{name} · {error}");
+                    files.pop_front();
+                } else {
+                    match Job::upload_with(
+                        &self.session,
+                        path.clone(),
+                        caption.clone(),
+                        None,
+                        *lifetime,
+                    ) {
+                        Ok(job) => {
+                            self.attachment = Attachment::Transfer {
+                                job,
+                                caption,
+                                files,
+                            };
+                            self.problem.clear();
+                            return;
+                        }
+                        Err(error) => self.problem = error.to_string(),
+                    }
+                }
             }
         }
         if !files.is_empty() {
@@ -279,6 +334,63 @@ impl Chat {
     }
 
     pub(super) fn poll_attachment(&mut self, ctx: &Context) {
+        if crate::net::media_blocked() {
+            self.opening = None;
+            return;
+        }
+        if let Some(rx) = &self.opening {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.opening = None;
+                    self.add_items(result);
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.opening = None;
+                    self.problem = "Čtení přílohy se přerušilo.".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Attachment::SendingImage {
+            done,
+            files,
+            caption,
+        } = &mut self.attachment
+        {
+            let result = match done.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("Odeslání obrázku se přerušilo.".into())
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(75));
+                    return;
+                }
+            };
+            let success = result.is_ok();
+            if let Err(message) = result {
+                self.problem = message;
+                if self.draft.is_empty() {
+                    self.draft = std::mem::take(caption)
+                }
+            } else {
+                files.pop_front();
+            }
+            self.attachment = if files.is_empty() {
+                Attachment::None
+            } else {
+                Attachment::Pending {
+                    files: std::mem::take(files),
+                    page: 0,
+                }
+            };
+            if success && self.attachment.count() > 0 {
+                self.start_file(String::new())
+            }
+            ctx.request_repaint();
+            return;
+        }
         let Attachment::Transfer {
             files,
             job,
@@ -340,20 +452,57 @@ impl Chat {
         }
     }
 
-    pub(super) fn attachment_row(&mut self, ui: &mut Ui, r: Rect) {
+    pub(super) fn attachment_row(&mut self, ui: &mut Ui, r: Rect, exposed: bool) {
         let close = match &mut self.attachment {
             Attachment::None => return,
+            Attachment::SendingImage { .. } => {
+                center(
+                    ui.painter(),
+                    r.center(),
+                    "Odesílám obrázek…",
+                    14.,
+                    swatch().sub,
+                );
+                false
+            }
             Attachment::Pending { files, page } => {
                 let remove = attachment_tile::strip(ui, r, files.len(), page, |ui, tile, index| {
-                    let file = &mut files[index];
-                    file.thumb.file(
-                        ui,
-                        tile,
-                        &file.path,
-                        file.size,
-                        &mut file.lifetime,
-                        "V soukromém chatu jsi jediný zdroj souboru.",
-                    )
+                    match &mut files[index] {
+                        Selected::Image {
+                            item,
+                            name,
+                            from_pixels,
+                        } => {
+                            let info = if *from_pixels {
+                                "Obrázek se odešle přímo v chatu."
+                            } else {
+                                "Původní obrázek může obsahovat metadata."
+                            };
+                            let (thumb, remove) = attachment_tile::card(
+                                ui,
+                                tile,
+                                name,
+                                &files::size(item.bytes.len() as u64),
+                                info,
+                            );
+                            item.paint_draft(ui, thumb, exposed);
+                            remove
+                        }
+                        Selected::File {
+                            path,
+                            size,
+                            lifetime,
+                            thumb,
+                            ..
+                        } => thumb.file(
+                            ui,
+                            tile,
+                            path,
+                            *size,
+                            lifetime,
+                            "V soukromém chatu jsi jediný zdroj souboru.",
+                        ),
+                    }
                 });
                 if let Some(index) = remove {
                     files.remove(index);

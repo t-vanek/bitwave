@@ -20,6 +20,7 @@ impl BitWave {
         self.members_drawer = false;
         self.close_social();
         self.close_pip();
+        self.hub.floating = false;
         self.cancel_record();
         self.release_keys();
 
@@ -32,6 +33,7 @@ impl BitWave {
         });
         self.each_media_room(|a| {
             a.sharing = None;
+            a.paused_share = None;
             if let Some(call) = &mut a.call {
                 call.mute();
             }

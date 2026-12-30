@@ -7,11 +7,12 @@ use std::{
     sync::OnceLock,
 };
 
-pub(super) const WORDS: &str = include_str!("../../../vendor/cs_CZ/cs_CZ.dic");
-pub(super) const RULES: &str = include_str!("../../../vendor/cs_CZ/cs_CZ.aff");
+// These large tables are also read by the dictionary exporter.
+pub(super) static WORDS: &str = include_str!("../../../vendor/cs_CZ/cs_CZ.dic");
+pub(super) static RULES: &str = include_str!("../../../vendor/cs_CZ/cs_CZ.aff");
 pub(super) const LICENSE: &str = include_str!("../../../vendor/cs_CZ/README_cs.txt");
 
-pub(super) const COUNTS: &str = include_str!("../../../vendor/cs_CZ/cs_50k.txt");
+pub(super) static COUNTS: &str = include_str!("../../../vendor/cs_CZ/cs_50k.txt");
 pub(super) const ATTRIBUTION: &str = include_str!("../../../vendor/cs_CZ/FREQUENCY.md");
 
 pub(super) fn fold(s: &str) -> String {

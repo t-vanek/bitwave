@@ -145,6 +145,7 @@ mod tests {
 
     unsafe extern "C" {
         fn wr_watch_endpoint(window: isize) -> i32;
+        fn bw_exposed(left: i32, top: i32, right: i32, bottom: i32) -> i32;
         fn wr_media_blocked() -> i32;
     }
 
@@ -206,6 +207,7 @@ mod tests {
         });
         assert!(!w.0.is_null());
         assert_eq!(unsafe { wr_watch_endpoint(w.0 as isize) }, 1);
+        assert_eq!(unsafe { bw_exposed(0, 0, 1, 1) }, 0);
         let initial = poll();
         assert!(initial.session_watch && initial.idle_seconds.is_some());
         assert!(!initial.hotkey && !initial.emergency);

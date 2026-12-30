@@ -1,3 +1,4 @@
+use crate::audio::opus;
 use crate::net::Input;
 use anyhow::{Result, bail, ensure};
 use cpal::{
@@ -16,11 +17,18 @@ use tokio::sync::mpsc::Sender;
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 use windows_capture::window::Window;
 
-// 5 ms, 48 kHz stereo i16 fits into a single QUIC datagram.
-pub const BYTES: usize = 960;
-pub fn record(window: Window, pid: u32, cancel: Arc<AtomicBool>, tx: Sender<Input>) -> Result<()> {
+// Capture 20 ms of stereo at 48 kHz. Only legacy links split it into four datagrams.
+pub const LEGACY: usize = 960;
+pub const BYTES: usize = 4 * LEGACY;
+pub fn record(
+    window: Window,
+    pid: u32,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<Input>,
+    controls: &crate::screen::VideoControls,
+) -> Result<()> {
     wasapi::initialize_mta().ok()?;
-    let result = record_process(window, pid, &cancel, tx);
+    let result = record_process(window, pid, &cancel, tx, controls);
     // SAFETY: this dedicated capture thread successfully initialized COM above
     // and record_process has released all COM objects before this call.
     unsafe {
@@ -28,7 +36,13 @@ pub fn record(window: Window, pid: u32, cancel: Arc<AtomicBool>, tx: Sender<Inpu
     }
     result
 }
-fn record_process(window: Window, pid: u32, cancel: &AtomicBool, tx: Sender<Input>) -> Result<()> {
+fn record_process(
+    window: Window,
+    pid: u32,
+    cancel: &AtomicBool,
+    tx: Sender<Input>,
+    controls: &crate::screen::VideoControls,
+) -> Result<()> {
     let stopped =
         || cancel.load(Ordering::Acquire) || crate::net::media_blocked() || tx.is_closed();
     if stopped() {
@@ -61,8 +75,13 @@ fn record_process(window: Window, pid: u32, cancel: &AtomicBool, tx: Sender<Inpu
         while !stopped() && input.get_next_packet_size()?.unwrap_or(0) > 0 {
             input.read_from_device_to_deque(&mut bytes)?;
             while bytes.len() >= BYTES && !stopped() {
-                let packet = bytes.drain(..BYTES).collect();
-                let _ = tx.try_send(Input::Sound(packet));
+                let mut packet: Vec<u8> = bytes.drain(..BYTES).collect();
+                mix(&mut packet, controls.effective().effects);
+                // End of this packet on the same monotonic clock as WGC.
+                let backlog = bytes.len() as u64 * 20_000 / BYTES as u64;
+                let at = crate::metrics::clock::micros().saturating_sub(backlog);
+                controls.record_audio(&packet, at.saturating_sub(20_000));
+                let _ = tx.try_send(Input::Sound(packet, at));
             }
         }
     }
@@ -70,9 +89,65 @@ fn record_process(window: Window, pid: u32, cancel: &AtomicBool, tx: Sender<Inpu
     Ok(())
 }
 
+fn mix(packet: &mut [u8], effects: crate::video::ShareEffects) {
+    if effects.volume == 100 && !effects.mono {
+        return;
+    }
+    let level = i32::from(effects.volume.min(200));
+    for frame in packet.chunks_exact_mut(4) {
+        let l = i16::from_le_bytes([frame[0], frame[1]]) as i32;
+        let r = i16::from_le_bytes([frame[2], frame[3]]) as i32;
+        for (out, sample) in frame.chunks_exact_mut(2).zip([l, r]) {
+            let v = if effects.mono { (l + r) / 2 } else { sample };
+            out.copy_from_slice(&((v * level / 100).clamp(-32768, 32767) as i16).to_le_bytes());
+        }
+    }
+}
+#[test]
+fn share_effect_audio() {
+    let mut pcm = [0, 80, 0, 176];
+    let mut opts = crate::video::ShareEffects {
+        volume: 200,
+        ..Default::default()
+    };
+    mix(&mut pcm, opts);
+    assert_eq!(pcm, [255, 127, 0, 128]);
+    opts.mono = true;
+    mix(&mut pcm, opts);
+    assert_eq!(pcm, [0; 4]);
+    opts.volume = 0;
+    pcm.fill(42);
+    mix(&mut pcm, opts);
+    assert_eq!(pcm, [0; 4]);
+}
+
+#[derive(Default)]
+struct Playout {
+    anchor: Option<(u64, std::time::Instant)>,
+    pcm: VecDeque<[f32; 2]>,
+    opus: Option<opus::Stream>,
+}
+
+impl Playout {
+    fn fill(&mut self, target: usize) -> bool {
+        if !self.pcm.is_empty() {
+            return true;
+        }
+        let Some(stream) = &mut self.opus else {
+            return false;
+        };
+        let mut frame = [0.; 1920];
+        if !stream.render(&mut frame, target.div_ceil(960)) {
+            return false;
+        }
+        self.pcm.extend(frame.as_chunks::<2>().0.iter().copied());
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct Track(
-    Arc<Mutex<VecDeque<[f32; 2]>>>,
+    Arc<Mutex<Playout>>,
     Arc<std::sync::atomic::AtomicU32>,
     Arc<std::sync::atomic::AtomicU8>,
 );
@@ -106,11 +181,24 @@ impl Track {
         self.2
             .store(percent.min(100), std::sync::atomic::Ordering::Relaxed);
     }
+    pub fn align_video(&self, local: std::time::Duration, captured: Option<u64>) -> u32 {
+        let relative = captured.and_then(|video| {
+            let (sound, received) = self.0.try_lock().ok()?.anchor?;
+            let elapsed = received.elapsed().as_micros();
+            if elapsed > 300_000 || video.abs_diff(sound) > 500_000 {
+                return None;
+            }
+            // Both subtractions are between timestamps from the same clock.
+            let delta = elapsed as i128 + i128::from(sound) - i128::from(video);
+            Some(std::time::Duration::from_micros(delta.max(0) as u64))
+        });
+        self.align(relative.unwrap_or(local))
+    }
     pub fn align(&self, age: std::time::Duration) -> u32 {
         use std::sync::atomic::Ordering;
         let old = self.1.load(Ordering::Relaxed);
         let old = if old == 0 { 40 } else { old };
-        // The local clocks cover only the receiver. Keep at least 30 ms
+        // Keep at least 30 ms
         // for the capture packet cadence and clamp long video stalls.
         let observed = (age.as_millis().min(75) as u32 + 10).clamp(30, 85);
         let target = old.saturating_add_signed((observed as i32 - old as i32).clamp(-1, 1));
@@ -119,10 +207,58 @@ impl Track {
     }
     pub fn clear(&self) {
         self.1.store(0, std::sync::atomic::Ordering::Relaxed);
-        self.0.lock().unwrap().clear();
+        *self.0.lock().unwrap() = Playout::default();
+    }
+    pub(crate) fn stats(&self) -> Option<opus::Stats> {
+        let state = self.0.try_lock().ok()?;
+        let mut stats = state.opus.as_ref()?.stats();
+        stats.buffered_ms += state.pcm.len() / 48;
+        stats.target_ms = stats
+            .target_ms
+            .max((self.1.load(Ordering::Relaxed) as usize).div_ceil(20) * 20);
+        Some(stats)
+    }
+    pub(crate) fn push_opus(&self, seq: u16, mut data: Vec<u8>) {
+        let stamp = if data.first() == Some(&opus::TIMED_SOUND) {
+            if !(10..=opus::MAX).contains(&data.len()) {
+                return;
+            }
+            let end = data.len() - 8;
+            let time = u64::from_be_bytes(data[end..].try_into().unwrap());
+            data.truncate(end);
+            data[0] = opus::SOUND;
+            Some(time)
+        } else {
+            None
+        };
+        let now = std::time::Instant::now();
+        let mut state = self.0.lock().unwrap();
+        if let Some(stream) = &mut state.opus {
+            if !stream.push(seq, data, now) {
+                return;
+            }
+        } else if let Some(mut stream) = opus::Stream::new(opus::SOUND)
+            && stream.push(seq, data, now)
+        {
+            state.pcm = VecDeque::with_capacity(960);
+            state.opus = Some(stream);
+        } else {
+            return;
+        }
+        if let Some(t) = stamp
+            && state
+                .anchor
+                .is_none_or(|(last, at)| t > last || at.elapsed().as_millis() > 300)
+        {
+            state.anchor = Some((t, now));
+        }
     }
     pub fn push(&self, p: &[u8]) {
-        let mut q = self.0.lock().unwrap();
+        let mut state = self.0.lock().unwrap();
+        if state.opus.is_some() || p.len() != LEGACY {
+            return;
+        }
+        let q = &mut state.pcm;
         if q.len() > 7200 {
             let n = q.len() - 2400;
             q.drain(..n);
@@ -136,7 +272,12 @@ impl Track {
     }
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
+        let state = self.0.lock().unwrap();
+        state.pcm.len()
+            + state
+                .opus
+                .as_ref()
+                .map_or(0, |s| s.stats().buffered_ms * 48)
     }
     pub fn play(
         &self,
@@ -176,9 +317,8 @@ fn speaker<T: SizedSample + FromSample<f32>>(
 ) -> Result<Stream> {
     let channels = config.channels as usize;
     let rate = config.sample_rate.0;
-    let mut echo = [0f32; 160];
-    let (mut filled, mut down) = (0, 0);
-    let mut sum = 0.;
+    let mut echo = [0f32; 480];
+    let mut filled = 0;
     let (mut phase, mut playing, mut value) = (rate, false, [0f32; 2]);
     Ok(device.build_output_stream(
         config,
@@ -192,32 +332,35 @@ fn speaker<T: SizedSample + FromSample<f32>>(
             };
             let target = track.1.load(std::sync::atomic::Ordering::Relaxed) as usize;
             let target = if target == 0 { 1920 } else { target * 48 };
-            if !playing && q.len() < target {
+            if !playing && q.opus.is_none() && q.pcm.len() < target {
                 return;
             }
             playing = true;
-            let step = playback_rate(q.len(), target);
+            let step = if let Some(stream) = &q.opus {
+                let stats = stream.stats();
+                playback_rate(
+                    q.pcm.len() + stats.buffered_ms * 48,
+                    target.max(stats.target_ms * 48),
+                )
+            } else {
+                playback_rate(q.pcm.len(), target)
+            };
             let gain = controls.output_gain() * f32::from(track.volume()) / 100.;
             for frame in buf.chunks_exact_mut(channels) {
                 while phase >= rate {
-                    let Some(next) = q.pop_front() else {
+                    if !q.fill(target) {
                         playing = false;
                         return;
-                    };
+                    }
+                    let next = q.pcm.pop_front().unwrap();
                     value = next.map(|sample| sample * gain);
                     // Downmix only the reference used by the local microphone.
                     // Playback and the transmitted application stream stay stereo.
-                    sum += (value[0] + value[1]) * 0.5;
-                    down += 1;
-                    if down == 3 {
-                        echo[filled] = sum / 3.;
-                        down = 0;
-                        sum = 0.;
-                        filled += 1;
-                        if filled == echo.len() {
-                            tap.push(&echo);
-                            filled = 0;
-                        }
+                    echo[filled] = (value[0] + value[1]) * 0.5;
+                    filled += 1;
+                    if filled == echo.len() {
+                        tap.push(&echo);
+                        filled = 0;
                     }
                     phase -= rate;
                 }
@@ -235,6 +378,57 @@ fn speaker<T: SizedSample + FromSample<f32>>(
         },
         None,
     )?)
+}
+
+#[test]
+fn stereo_timing_survives_reordering_and_has_bounded_effect() {
+    let track = Track::default();
+    let mut tx = opus::Senders::default();
+    let frame = tx.encode(&vec![1; BYTES], opus::SOUND).unwrap();
+    track.push_opus(2, opus::with_timestamp(&frame, 120_000).unwrap());
+    track.push_opus(1, opus::with_timestamp(&frame, 100_000).unwrap());
+    assert_eq!(track.0.lock().unwrap().anchor.unwrap().0, 120_000);
+    assert_eq!(
+        track.align_video(std::time::Duration::ZERO, Some(40_000)),
+        41
+    );
+    assert_eq!(
+        track.align_video(std::time::Duration::ZERO, Some(u64::MAX)),
+        40
+    );
+    assert!(opus::with_timestamp(&vec![opus::SOUND; opus::MAX], 1).is_none());
+    assert!(opus::with_timestamp(&[opus::VOICE, 2], 1).is_none());
+    track.clear();
+    assert!(track.0.lock().unwrap().anchor.is_none());
+}
+
+#[test]
+fn stereo_opus_plays_in_order_and_clear_discards_old_audio() {
+    let track = Track::default();
+    let mut tx = opus::Senders::default();
+    let frames: Vec<_> = (0..4)
+        .map(|i| tx.encode(&vec![i + 1; BYTES], opus::SOUND).unwrap())
+        .collect();
+    for i in [1, 0, 2] {
+        track.push_opus(i as u16, frames[i].clone());
+    }
+    assert_eq!(track.len(), 3 * 960);
+    track.push(&[1; LEGACY]);
+    {
+        let mut state = track.0.lock().unwrap();
+        for _ in 0..3 {
+            assert!(state.fill(1920));
+            assert_eq!(state.pcm.len(), 960);
+            assert!(state.pcm.iter().flatten().any(|x| x.abs() > 0.001));
+            state.pcm.clear();
+        }
+    }
+    let stats = track.stats().unwrap();
+    assert_eq!((stats.played, stats.plc), (3, 0));
+    track.clear();
+    assert!(track.stats().is_none());
+    track.push(&[1; LEGACY]);
+    assert_eq!(track.len(), 240);
 }
 
 #[test]

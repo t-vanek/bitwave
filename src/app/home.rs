@@ -29,6 +29,15 @@ pub(super) struct State {
     tags: std::collections::HashMap<Id, Option<Tag>>,
 }
 
+// Only retain form inputs during navigation. Credentials, a running discovery
+// browser, error state and dialogs never follow the user into a different tab.
+pub(super) struct Draft {
+    state: State,
+    page: Page,
+    live_only: bool,
+    invite: zeroize::Zeroizing<String>,
+}
+
 impl State {
     pub(super) fn retry_invite(&mut self) {
         self.page = Page::Invite;
@@ -58,27 +67,15 @@ fn action(ui: &mut Ui, r: Rect, glyph: Icon, label: &str, detail: &str, primary:
             format!("{label} · {detail}"),
         )
     });
-    let active = hit.hovered() || hit.has_focus();
     let p = ui.painter();
-    let base = if primary { c.accent } else { c.panel };
     let fg = if primary { c.ink } else { c.text };
     let tint = if primary { c.ink } else { c.accent };
-    let fill = if hit.is_pointer_button_down_on() {
-        base.lerp_to_gamma(c.ink, 0.12)
-    } else if active {
-        base.lerp_to_gamma(if primary { Color32::WHITE } else { c.accent }, 0.09)
+    let (fill, edge) = if primary {
+        controls::primary_colors(&hit)
     } else {
-        base
+        controls::interaction(&hit, c.panel, Color32::TRANSPARENT)
     };
-    p.rect_filled(r, 2, fill);
-    if active {
-        p.rect_stroke(
-            r.expand(2.),
-            2,
-            Stroke::new(1.5_f32, c.accent),
-            StrokeKind::Outside,
-        );
-    }
+    panel(p, r, 2, fill, edge);
     let at = pos2(r.left() + 34., r.center().y);
     p.rect_filled(
         Rect::from_center_size(at, Vec2::splat(40.)),
@@ -89,6 +86,7 @@ fn action(ui: &mut Ui, r: Rect, glyph: Icon, label: &str, detail: &str, primary:
             c.selected
         },
     );
+    controls::reveal(p, &hit, r);
     icon(p, at, glyph, tint);
     let x = r.left() + 68.;
     let width = r.width() - 118.;
@@ -127,6 +125,99 @@ fn info(ui: &mut Ui, area: Rect, value: &str, color: Color32) {
 }
 
 impl BitWave {
+    pub(super) fn save_lobby_draft(&mut self) {
+        let page = self.find.home.page;
+        self.home_page(Page::Start);
+        let mut state = std::mem::take(&mut self.find.home);
+        state.tags.clear();
+        self.hub.lobby_draft = Some(Draft {
+            state,
+            page,
+            live_only: self.find.live_only,
+            invite: zeroize::Zeroizing::new(std::mem::take(&mut self.invite)),
+        });
+    }
+
+    pub(super) fn restore_lobby_draft(&mut self) {
+        if let Some(mut draft) = self.hub.lobby_draft.take() {
+            self.find.home = draft.state;
+            self.find.live_only = draft.live_only;
+            self.invite = std::mem::take(&mut *draft.invite);
+            if matches!(draft.page, Page::Invite | Page::Create) {
+                self.home_page(draft.page);
+            }
+        }
+    }
+
+    pub(super) fn go_home(&mut self) {
+        self.add_room();
+        if self.session.is_none() {
+            self.home_page(Page::Start);
+        }
+    }
+
+    pub(super) fn show_add_room_menu(&mut self) {
+        if self.session.is_none() || self.in_room() {
+            self.find.rooms.adding = true;
+        }
+    }
+
+    // Keep the active chat (and any unfinished form) intact until a choice is made.
+    pub(super) fn add_room_dialog(&mut self, ctx: &Context) {
+        if !self.find.rooms.adding {
+            return;
+        }
+        if self.media_locked()
+            || self.alerts.private
+            || self.endpoint.updating()
+            || (self.session.is_some() && !self.in_room())
+        {
+            self.find.rooms.adding = false;
+            return;
+        }
+        let mut choice = None;
+        let modal = Self::dialog("add-room").show(ctx, |ui| {
+            Self::dialog_style(ui);
+            ui.set_width(448.);
+            ui.heading("Přidat místnost");
+            for (dest, glyph, title, detail) in [
+                (
+                    Page::Invite,
+                    Icon::Members,
+                    "Mám pozvánku",
+                    "Vlož kód od někoho z místnosti.",
+                ),
+                (
+                    Page::Create,
+                    Icon::Plus,
+                    "Vytvořit místnost",
+                    "Založ soukromou nebo veřejnou místnost.",
+                ),
+                (
+                    Page::Search,
+                    Icon::Search,
+                    "Najít veřejnou místnost",
+                    "Síť a internet · při ověření ostatní uvidí tvoji IP.",
+                ),
+            ] {
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 70.), Sense::hover());
+                if action(ui, r, glyph, title, detail, false) {
+                    choice = Some(dest);
+                }
+            }
+            ui.action_button("Zrušit").clicked()
+        });
+        if modal.inner || modal.should_close() || choice.is_some() {
+            self.find.rooms.adding = false;
+        }
+        if let Some(page) = choice {
+            self.add_room();
+            self.home_page(page);
+            ctx.request_repaint();
+        }
+    }
+
     pub(super) fn new_managed_room(&mut self, title: String, live_only: bool) {
         self.home_page(Page::Create);
         self.find.title = title;
@@ -445,15 +536,9 @@ impl BitWave {
                     format!("Napsat · {name}"),
                 )
             });
-            p.rect_filled(
-                tile,
-                2,
-                if hit.hovered() || hit.has_focus() {
-                    c.action
-                } else {
-                    c.panel
-                },
-            );
+            let (fill, edge) = controls::interaction(&hit, c.panel, Color32::TRANSPARENT);
+            panel(&p, tile, 2, fill, edge);
+            controls::reveal(&p, &hit, tile);
             p.circle_filled(pos2(tile.left() + 15., tile.center().y), 4., c.accent);
             fit_text(
                 &p,
@@ -493,14 +578,15 @@ impl BitWave {
             (r.center().y - 266.).max(r.top() + 2.)
         };
         let outer = |dy, h| rect(x - 16., y + dy, w + 32., h);
-        let back = button(
-            ui,
-            rect(x - 16., y + 3., 84., 32.),
-            "Domů",
-            Some(Icon::Sidebar),
-            c.field,
-            c.text,
-        );
+        let back = !c.fluent
+            && button(
+                ui,
+                rect(x - 16., y + 3., 84., 32.),
+                "Domů",
+                Some(Icon::Home),
+                c.field,
+                c.text,
+            );
         let title = match page {
             Page::Create => "Nová místnost",
             Page::Search => "Najít místnost",
@@ -508,7 +594,14 @@ impl BitWave {
             Page::Saved(_) => "Uložená místnost",
             Page::Start => return,
         };
-        text(&p, x + 86., y + 18., title, 24., c.text);
+        text(
+            &p,
+            if c.fluent { x - 16. } else { x + 86. },
+            y + 18.,
+            title,
+            24.,
+            c.text,
+        );
         if back {
             self.home_page(Page::Start);
             return;

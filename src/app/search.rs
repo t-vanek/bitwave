@@ -175,7 +175,7 @@ impl Search {
             );
             ui.add_space(4.);
             let (r, _) = ui.allocate_exact_size(vec2(width, 42.), Sense::hover());
-            let edit = field(
+            let edit = search_field(
                 ui,
                 r,
                 &mut self.query,
@@ -185,7 +185,7 @@ impl Search {
                     "Text zprávy, jméno nebo odkaz na zprávu…"
                 },
                 128,
-                false,
+                None,
             );
             if std::mem::take(&mut self.focus) {
                 edit.request_focus();
@@ -197,7 +197,7 @@ impl Search {
                 && let Some(target) = reading::parse_link(&self.query)
             {
                 settings_ui::hint(ui, "Odkaz se hledá pouze v historii této místnosti.");
-                if ui.button("Přejít na zprávu").clicked()
+                if ui.action_button("Přejít na zprávu").clicked()
                     || (edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                 {
                     selected = Some(target);
@@ -225,7 +225,7 @@ impl Search {
                 settings_ui::hint(ui, status);
             } else {
                 ui.colored_label(ROSE, &self.error);
-                if ui.button("Zkusit znovu").clicked() {
+                if ui.action_button("Zkusit znovu").clicked() {
                     self.restart(Duration::ZERO);
                 }
             }
@@ -247,18 +247,13 @@ impl Search {
                     let hit = hit
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text("Zobrazit v chatu");
+                    if hit.gained_focus() {
+                        hit.scroll_to_me(None);
+                    }
                     let p = ui.painter();
-                    panel(
-                        p,
-                        r,
-                        10,
-                        swatch().card,
-                        if hit.hovered() || hit.has_focus() {
-                            swatch().accent
-                        } else {
-                            swatch().border
-                        },
-                    );
+                    let (fill, edge) = controls::interaction(&hit, swatch().card, swatch().border);
+                    panel(p, r, 10, fill, edge);
+                    controls::reveal(p, &hit, r);
                     let x = r.left() + 14.;
                     let y = r.top() + 19.;
                     let pinned = meta.details.pin().is_some();
@@ -266,10 +261,11 @@ impl Search {
                         icon(p, pos2(x + 8., y), Icon::Pin, swatch().accent);
                     }
                     let offset = if pinned { 25. } else { 0. };
+                    let name = line.display_name(names);
                     fit_text(
                         p,
                         rect(x + offset, y - 10., r.width() - 175. - offset, 20.),
-                        line.display_name(names),
+                        name,
                         14.,
                         swatch().accent,
                     );
@@ -290,6 +286,16 @@ impl Search {
                         .and_then(|m| m.details.file.as_ref())
                         .map(|f| format!("📎 {}  {}", f.name, line.body));
                     let snippet = preview(text.as_deref().unwrap_or(&line.body), self.query.trim());
+                    hit.widget_info(|| {
+                        WidgetInfo::labeled(
+                            WidgetType::Button,
+                            ui.is_enabled(),
+                            format!(
+                                "Zobrazit v chatu · {name} · {date} · {} · {snippet}",
+                                line.time
+                            ),
+                        )
+                    });
                     crate::emoji::inline(
                         &p.with_clip_rect(r.shrink(8.).intersect(ui.clip_rect())),
                         x,
@@ -302,7 +308,7 @@ impl Search {
                         selected = Some((line.stamp, meta.details.id));
                     }
                 }
-                if self.more && ui.button("Další výsledky").clicked() {
+                if self.more && ui.action_button("Další výsledky").clicked() {
                     self.rows.clear();
                     self.more = false;
                     self.top = true;

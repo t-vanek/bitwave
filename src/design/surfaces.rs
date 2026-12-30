@@ -36,22 +36,20 @@ pub fn glass_header(ui: &Ui, r: Rect) {
 
 pub fn navigation_row(p: &Painter, r: Rect, hit: &Response, selected: bool) {
     let c = swatch();
-    if selected || hit.hovered() {
-        p.rect_filled(
-            r,
-            1,
-            Color32::from_white_alpha(if selected { 31 } else { 18 }),
-        );
-    }
+    let base = if selected {
+        Color32::from_white_alpha(31)
+    } else {
+        Color32::TRANSPARENT
+    };
+    let (fill, edge) = controls::interaction(hit, base, Color32::TRANSPARENT);
+    panel(p, r, 1, fill, edge);
+    controls::reveal(p, hit, r);
     if selected {
         p.rect_filled(
             rect(r.left(), r.top() + 2., 3., r.height() - 4.),
             0,
             c.accent,
         );
-    }
-    if hit.has_focus() {
-        p.rect_stroke(r, 1, Stroke::new(1_f32, c.accent), StrokeKind::Inside);
     }
 }
 
@@ -80,27 +78,26 @@ impl Dialog {
 
 pub fn fluent_tab(ui: &mut Ui, r: Rect, label: &str, active: bool) -> Response {
     let hit = ui.allocate_rect(r, Sense::click());
-    paint_tab(ui, r, hit, label, active)
+    paint_tab(ui, r, hit, label, active, None)
 }
 
-fn paint_tab(ui: &Ui, r: Rect, hit: Response, label: &str, active: bool) -> Response {
+fn paint_tab(
+    ui: &Ui,
+    r: Rect,
+    hit: Response,
+    label: &str,
+    active: bool,
+    glyph: Option<Icon>,
+) -> Response {
     let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
     hit.widget_info(|| {
         WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, label)
     });
     let c = swatch();
     let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
-    if hit.is_pointer_button_down_on() || hit.hovered() {
-        p.rect_filled(
-            r,
-            2,
-            if hit.is_pointer_button_down_on() {
-                c.selected
-            } else {
-                c.field
-            },
-        );
-    }
+    let (fill, edge) = controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
+    panel(&p, r, 2, fill, edge);
+    controls::reveal(&p, &hit, r);
     let color = if active {
         c.accent
     } else if hit.hovered() {
@@ -108,39 +105,52 @@ fn paint_tab(ui: &Ui, r: Rect, hit: Response, label: &str, active: bool) -> Resp
     } else {
         c.sub
     };
-    let title = p.text(
-        r.center() - vec2(0., 1.),
-        Align2::CENTER_CENTER,
-        label,
-        display_font(&p, 15.),
+    let galley = p.layout_no_wrap(label.to_owned(), display_font(&p, 15.), color);
+    // Drop the decorative icon before clipping a label at larger text scales.
+    let glyph = glyph.filter(|_| galley.size().x + 33. <= r.width());
+    let gap = if glyph.is_some() { 25. } else { 0. };
+    let width = galley.size().x + gap;
+    let left = r.center().x - width * 0.5;
+    if let Some(g) = glyph {
+        icon(&p, pos2(left + 9., r.center().y), g, color);
+    }
+    p.galley(
+        pos2(left + gap, r.center().y - galley.size().y * 0.5 - 1.),
+        galley,
         color,
     );
     if active {
-        let w = (title.width() + 14.).min(r.width() - 6.).max(1.);
+        let w = (width + 14.).min(r.width() - 6.).max(1.);
         p.rect_filled(
             rect(r.center().x - w / 2., r.bottom() - 3., w, 3.),
             0,
             c.accent,
         );
     }
-    if hit.has_focus() {
-        p.rect_stroke(r, 2, Stroke::new(1_f32, c.accent), StrokeKind::Inside);
-    }
     hit
+}
+
+pub fn icon_tab_button(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    glyph: Icon,
+    active: bool,
+) -> Response {
+    if !swatch().fluent {
+        return tab_button(ui, width, label, active);
+    }
+    let (r, hit) = ui.allocate_exact_size(vec2(width, 34.), Sense::click());
+    paint_tab(ui, r, hit, label, active, Some(glyph))
 }
 
 pub fn tab_button(ui: &mut Ui, width: f32, label: &str, active: bool) -> Response {
     let c = swatch();
     if c.fluent {
         let (r, hit) = ui.allocate_exact_size(vec2(width, 34.), Sense::click());
-        paint_tab(ui, r, hit, label, active)
+        paint_tab(ui, r, hit, label, active, None)
     } else {
-        ui.add_sized(
-            [width, 34.],
-            Button::new(RichText::new(label).color(if active { c.accent } else { c.text }))
-                .fill(if active { c.selected } else { c.field })
-                .corner_radius(8),
-        )
+        ui.add_sized([width, 34.], controls::choice(label, active))
     }
 }
 

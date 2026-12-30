@@ -376,17 +376,9 @@ impl Preferences {
             self.editing = scope;
         }
         ui.push_id(("compose-shortcuts", scope), |ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.short)
-                    .char_limit(16)
-                    .hint_text("Zkratka, třeba zch"),
-            );
-            ui.add(
-                TextEdit::singleline(&mut self.full)
-                    .char_limit(96)
-                    .hint_text("Za chvíli jsem zpátky."),
-            );
-            if ui.button("Přidat zkratku").clicked()
+            ui.add(TextBox::new(&mut self.short, 16).hint("Zkratka, třeba zch"));
+            ui.add(TextBox::new(&mut self.full, 96).hint("Za chvíli jsem zpátky."));
+            if ui.action_button("Přidat zkratku").clicked()
                 && self.set_shortcut(
                     scope,
                     normalized(self.short.trim()),
@@ -404,7 +396,7 @@ impl Preferences {
             if let Some(list) = list {
                 for (s, f) in list {
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Odebrat").clicked() {
+                        if ui.action_button("Odebrat").clicked() {
                             remove = Some(s.clone());
                         }
                         ui.label(format!("{s} → {f}"));
@@ -427,7 +419,7 @@ impl Preferences {
                     ROSE,
                     "Změny jsou zatím pouze v paměti. Původní soubor zůstal zachovaný.",
                 );
-                if ui.button("Zkusit uložit znovu").clicked() {
+                if ui.action_button("Zkusit uložit znovu").clicked() {
                     writer.enqueue(self.data.clone());
                     ui.ctx().request_repaint();
                 }
@@ -463,8 +455,8 @@ impl Preferences {
         ui.push_id(("personal-controls",scope),|ui|{
             ui.collapsing(if room.is_some(){"Vlastní slovník této místnosti"}else{"Oblíbené fráze"},|ui|{
                 settings_ui::hint(ui,if room.is_some(){"Slovo se zde nebude opravovat. Ostatní ho neuvidí."}else{"Napiš první tři písmena fráze a Tab doplní zbytek. Platí v chytrém režimu pro všechny chaty."});
-                ui.add(TextEdit::singleline(&mut self.entry).char_limit(if room.is_some(){64}else{96}).hint_text(if room.is_some(){"Například BitWave"}else{"Třeba Už jsem na cestě."}));
-                if ui.button("Přidat").clicked(){
+                ui.add(TextBox::new(&mut self.entry, if room.is_some(){64}else{96}).hint(if room.is_some(){"Například BitWave"}else{"Třeba Už jsem na cestě."}));
+                if ui.action_button("Přidat").clicked(){
                     let mut data=(*self.data).clone();
                     let ok=if let Some(id)=room{
                         let w=normalized(self.entry.trim());
@@ -482,7 +474,7 @@ impl Preferences {
                 let list=match room{Some(id)=>self.data.dictionary.get(&id),None=>Some(&self.data.favorites)};
                 for word in list.into_iter().flatten(){
                     ui.horizontal_wrapped(|ui|{
-                        if ui.small_button("Odebrat").clicked(){remove=Some(word.clone())}
+                        if ui.action_button("Odebrat").clicked(){remove=Some(word.clone())}
                         ui.label(word);
                     });
                 }
@@ -496,12 +488,12 @@ impl Preferences {
             });
             ui.collapsing("Zapomenout konkrétní návrh",|ui|{
                 settings_ui::hint(ui,if room.is_some(){"Zadej přesné znění návrhu zapamatovaného jen pro tuto místnost."}else{"Zadej přesné znění společného návrhu. Oddělené předvolby najdeš v nastavení místnosti."});
-                ui.add(TextEdit::singleline(&mut self.lookup).char_limit(180).hint_text("Znění návrhu"));
+                ui.add(TextBox::new(&mut self.lookup, 180).hint("Znění návrhu"));
                 let s=normalized(self.lookup.trim());
                 let id=key(&[&scope,s.as_bytes()]);
                 if self.data.counts.contains_key(&id){
                     if let Some(stat)=self.data.stats.get(&id){ui.label(format!("Přijato {}× · skryto {}×",stat.chosen,stat.skipped));}
-                    if ui.button("Zapomenout volbu").clicked()&&self.forget(scope,&s){self.lookup.clear();}
+                    if ui.action_button("Zapomenout volbu").clicked()&&self.forget(scope,&s){self.lookup.clear();}
                 }else if !s.is_empty(){settings_ui::hint(ui,"Pro tento návrh zde není uložená volba.");}
             });
         });
@@ -521,14 +513,14 @@ impl Preferences {
     }
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         self.load();
-        if self.failed && ui.button("Načíst znovu").clicked() {
+        if self.failed && ui.action_button("Načíst znovu").clicked() {
             self.loaded = false;
             self.load();
         }
         ui.add_enabled_ui(!self.failed,|ui|{
             self.controls(ui,None);
             settings_ui::hint(ui,"Preference nevyužité 90 dní se při dalším načtení odstraní. Oblíbené fráze, slovník a zkratky zůstanou.");
-            if ui.add_enabled(!self.data.counts.is_empty(),Button::new(format!("Smazat preference ze všech chatů ({})",self.data.counts.len()))).clicked(){
+            if ui.add_enabled(!self.data.counts.is_empty(),controls::secondary(format!("Smazat preference ze všech chatů ({})",self.data.counts.len()))).clicked(){
                 let mut next=(*self.data).clone();
                 next.counts.clear();
                 next.stats.clear();
@@ -538,7 +530,7 @@ impl Preferences {
                 settings_ui::hint(ui,"V chytrém režimu napiš zkratku a potvrď ji klávesou Tab. Zkratky platí i při vypnutém ukládání voleb.");
                 self.shortcuts(ui,None);
             });
-            settings_ui::hint(ui,"Zkratky jen pro jednu místnost najdeš v jejím nastavení na kartě Můj seznam.");
+            settings_ui::hint(ui,"Zkratky jen pro jednu místnost najdeš v jejím nastavení na kartě Seznam a připojení.");
         });
         self.status(ui);
     }

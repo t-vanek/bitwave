@@ -10,32 +10,41 @@ pub(super) struct Panel {
     pub trial: Trial,
     message: String,
     selected: Option<[u8; 32]>,
+    undo: Option<(
+        Settings,
+        crate::audio::MixSettings,
+        u8,
+        u8,
+        crate::audio::Routing,
+    )>,
 }
 
 fn devices(ui: &mut Ui, title: &str, list: &List) -> Option<usize> {
-    ui.horizontal(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(19., 22.), Sense::hover());
-        icon(
-            ui.painter(),
-            r.center(),
-            if title == "Mikrofon" {
-                Icon::Mic
-            } else {
-                Icon::Speaker
-            },
-            swatch().accent,
-        );
-        settings_ui::heading(ui, title);
-    });
+    let title_id = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = 22.;
+            let (r, _) = ui.allocate_exact_size(vec2(19., 22.), Sense::hover());
+            icon(
+                ui.painter(),
+                r.center(),
+                if title == "Mikrofon" {
+                    Icon::Mic
+                } else {
+                    Icon::Speaker
+                },
+                swatch().accent,
+            );
+            settings_ui::heading_label(ui, title)
+        })
+        .inner;
     let mut choice = None;
     let label = list
         .ports
         .get(list.selected)
         .map_or("Zařízení není dostupné", Port::label);
-    let response = ComboBox::from_id_salt(title)
+    let response = settings_ui::combo(title)
         .width(ui.available_width())
         .selected_text(label)
-        .truncate()
         .show_ui(ui, |ui| {
             for (index, port) in list.ports.iter().enumerate() {
                 let selected = index == list.selected;
@@ -46,26 +55,18 @@ fn devices(ui: &mut Ui, title: &str, list: &List) -> Option<usize> {
                 }
             }
         });
-    response.response.on_hover_text(label);
+    if response.response.has_focus() {
+        settings_ui::hint(ui, label);
+    }
+    response.response.labelled_by(title_id).on_hover_text(label);
     choice
 }
 
 fn fader(ui: &mut Ui, title: &str, setting: &AtomicU8, max: u8) {
     let mut value = setting.load(Ordering::Relaxed);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.;
-        ui.add_sized(
-            [74., 28.],
-            Label::new(RichText::new(title).color(swatch().sub)).halign(Align::Min),
-        );
-        ui.spacing_mut().slider_width = ui.available_width() - 77.;
-        if ui
-            .add(Slider::new(&mut value, 0..=max).suffix(" %"))
-            .changed()
-        {
-            setting.store(value.min(max), Ordering::Relaxed);
-        }
-    });
+    if settings_ui::slider_row(ui, title, Slider::new(&mut value, 0..=max).suffix(" %")).changed() {
+        setting.store(value.min(max), Ordering::Relaxed);
+    }
 }
 
 impl BitWave {
@@ -187,11 +188,8 @@ impl BitWave {
             "Mikrofon je vypnutý".into()
         };
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Test mikrofonu")
-                    .size(16.)
-                    .color(swatch().text),
-            );
+            ui.spacing_mut().interact_size.y = 22.;
+            settings_ui::heading(ui, "Test mikrofonu");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new(msg).color(if live || recording || playing {
                     swatch().accent
@@ -229,10 +227,8 @@ impl BitWave {
         if recording || playing {
             if ui
                 .add_sized(
-                    [width, 36.],
-                    Button::new("Zastavit test")
-                        .corner_radius(radius(8))
-                        .fill(swatch().field),
+                    [width, TEXT_BOX_HEIGHT],
+                    controls::secondary("Zastavit test"),
                 )
                 .clicked()
             {
@@ -247,22 +243,14 @@ impl BitWave {
                     "Spustit test · 5 s"
                 };
                 if ui
-                    .add_sized(
-                        [w, 36.],
-                        Button::new(RichText::new(title).color(swatch().accent))
-                            .corner_radius(radius(8))
-                            .fill(swatch().field),
-                    )
+                    .add_sized([w, TEXT_BOX_HEIGHT], controls::secondary(title))
                     .clicked()
                 {
                     self.start_trial();
                 }
                 if ready
                     && ui
-                        .add_sized(
-                            [w, 36.],
-                            Button::new("Přehrát znovu").corner_radius(radius(8)),
-                        )
+                        .add_sized([w, TEXT_BOX_HEIGHT], controls::secondary("Přehrát znovu"))
                         .clicked()
                     && let Err(e) = self
                         .voice
@@ -299,7 +287,8 @@ impl BitWave {
         }
         let mut settings = self.voice_settings.get();
         let active = self.voice.trial.active();
-        ui.columns(2, |cols| {
+        let compact = ui.available_width() < 645.;
+        ui.columns(if compact { 1 } else { 2 }, |cols| {
             settings_ui::card(&mut cols[0], |ui| {
                 ui.add_enabled_ui(!active, |ui| {
                     if let Some(index) = devices(ui, "Mikrofon", &self.voice.mic) {
@@ -308,7 +297,7 @@ impl BitWave {
                 });
                 fader(ui, "Citlivost", &self.voice_settings.microphone, 200);
             });
-            settings_ui::card(&mut cols[1], |ui| {
+            settings_ui::card(&mut cols[usize::from(!compact)], |ui| {
                 ui.add_enabled_ui(!active, |ui| {
                     if let Some(index) = devices(ui, "Výstupní zařízení", &self.voice.speakers)
                         && let Err(e) = self.set_speaker(index)
@@ -323,8 +312,6 @@ impl BitWave {
         settings_ui::card(ui, |ui| {
             settings_ui::heading(ui, "Potlačení ruchu");
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.;
-                ui.spacing_mut().button_padding.x = 4.;
                 for (mode, label) in [
                     (Noise::Off, "Vypnuto"),
                     (Noise::Mild, "Mírné"),
@@ -333,29 +320,13 @@ impl BitWave {
                     (Noise::Neural, "AI · RNNoise"),
                 ] {
                     let selected = settings.noise == mode;
-                    let button = Button::new(RichText::new(label).color(if selected {
-                        swatch().accent
-                    } else {
-                        swatch().text
-                    }))
-                    .fill(if selected {
-                        swatch().selected
-                    } else {
-                        swatch().field
-                    })
-                    .stroke(Stroke::new(
-                        1_f32,
-                        if selected {
-                            swatch().accent
-                        } else {
-                            swatch().border
-                        },
-                    ))
-                    .corner_radius(radius(8));
                     if ui
                         .add_sized(
-                            [if mode == Noise::Neural { 110. } else { 77. }, 32.],
-                            button,
+                            [
+                                if mode == Noise::Neural { 116. } else { 84. },
+                                TEXT_BOX_HEIGHT,
+                            ],
+                            settings_ui::choice(label, selected),
                         )
                         .on_hover_text("Pokud hlas zní nepřirozeně, zkus mírnější potlačení.")
                         .clicked()
@@ -385,13 +356,17 @@ impl BitWave {
             if ui
                 .add_enabled(
                     !active,
-                    Button::new("Obnovit výchozí")
-                        .min_size(vec2(165., 36.))
-                        .fill(swatch().field)
-                        .corner_radius(radius(9)),
+                    controls::secondary("Obnovit výchozí").min_size(vec2(165., TEXT_BOX_HEIGHT)),
                 )
                 .clicked()
             {
+                self.voice.undo = Some((
+                    settings,
+                    self.voice_settings.mix.lock().unwrap().clone(),
+                    self.voice_settings.microphone.load(Ordering::Relaxed),
+                    self.voice_settings.volume.load(Ordering::Relaxed),
+                    self.ports.clone(),
+                ));
                 settings = Settings::default();
                 {
                     let mut mix = self.voice_settings.mix.lock().unwrap();
@@ -412,14 +387,43 @@ impl BitWave {
             if ui
                 .add_enabled(
                     !active,
-                    Button::new("Obnovit zařízení")
-                        .min_size(vec2(165., 36.))
-                        .fill(swatch().field)
-                        .corner_radius(radius(9)),
+                    controls::secondary("Znovu načíst zařízení")
+                        .min_size(vec2(165., TEXT_BOX_HEIGHT)),
                 )
                 .clicked()
             {
                 self.scan_audio();
+            }
+            if self.voice.undo.is_some()
+                && ui
+                    .add_enabled(!active, controls::secondary("Vrátit reset"))
+                    .clicked()
+                && let Some((before, mix, mic, vol, ports)) = self.voice.undo.take()
+            {
+                settings = before;
+                *self.voice_settings.mix.lock().unwrap() = mix;
+                self.voice_settings.microphone.store(mic, Ordering::Relaxed);
+                self.voice_settings.volume.store(vol, Ordering::Relaxed);
+                let mic = self.voice.mic.ports.iter().position(|p| *p == ports.mic);
+                if let Some(i) = mic {
+                    self.set_microphone(i);
+                }
+                if let Some(j) = self
+                    .voice
+                    .speakers
+                    .ports
+                    .iter()
+                    .position(|p| *p == ports.speaker)
+                {
+                    if let Err(e) = self.set_speaker(j) {
+                        self.voice.message = e.to_string();
+                    }
+                } else {
+                    self.voice.message = "Původní výstup není dostupný.".into();
+                }
+                if mic.is_none() {
+                    self.voice.message = "Původní mikrofon není dostupný.".into();
+                }
             }
         });
         settings_ui::card(ui, |ui| {

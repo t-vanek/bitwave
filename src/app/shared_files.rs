@@ -416,13 +416,13 @@ impl Overview {
         }
         ui.add_space(6.);
         let (bar, _) = ui.allocate_exact_size(vec2(width, 38.), Sense::hover());
-        let changed = field(
+        let changed = search_field(
             ui,
             bar.with_max_x(bar.right() - 242.),
             &mut self.query,
             "Název souboru nebo jméno autora…",
             128,
-            false,
+            None,
         )
         .changed();
         let mut toggle = false;
@@ -647,18 +647,21 @@ impl Row {
                 "{}\n{} B  ·  {}\nZobrazit zprávu v chatu",
                 self.file.name, self.file.size, self.sent
             ));
+        click.widget_info(|| {
+            WidgetInfo::labeled(
+                WidgetType::Button,
+                click.enabled(),
+                format!("Zobrazit zprávu v chatu · {}", self.file.name),
+            )
+        });
         let p = ui.painter();
-        panel(
-            p,
-            tile,
-            10,
-            swatch().card,
-            if click.hovered() || click.has_focus() {
-                swatch().accent
-            } else {
-                swatch().border
-            },
-        );
+        let c = swatch();
+        panel(p, tile, 10, c.card, c.border);
+        let (fill, edge) = controls::interaction(&click, c.card, Color32::TRANSPARENT);
+        if fill != c.card || edge != Color32::TRANSPARENT {
+            panel(p, click.rect, 10, fill, edge);
+        }
+        controls::reveal(p, &click, click.rect);
         let upper = |r: Rect| r.with_min_y(r.top() + 13.).with_max_y(r.top() + 36.);
         let lower = |r: Rect| r.with_min_y(r.top() + 37.).with_max_y(r.bottom() - 12.);
         let author = names.get(&self.key).unwrap_or(&self.name);

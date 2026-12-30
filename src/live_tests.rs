@@ -8,6 +8,25 @@ use crate::{
 use std::time::{Duration, Instant};
 use windows_capture::window::Window;
 
+// WGC follows the real source display. Keep the requested quality unchanged,
+// and check the actual stream against the independently queried display.
+fn expected_capture_color(
+    target: crate::screen::Target,
+    requested: crate::video::Color,
+) -> crate::video::Color {
+    use crate::{
+        display::{Display, Hdr},
+        video::Color,
+    };
+    let hdr = Display::read(target, false).map(|d| d.limits.hdr);
+    let expected = match (requested, hdr) {
+        (Color::Hdr10, Some(Hdr::Off | Hdr::Unsupported)) => Color::Sdr10,
+        _ => requested,
+    };
+    println!("Display {hdr:?}, requested {requested:?}, expecting {expected:?}");
+    expected
+}
+
 #[test]
 #[ignore = "run only with the dedicated BitWave synthetic window fixture"]
 fn capture_test_window_and_its_audio() {
@@ -87,10 +106,10 @@ fn capture_test_window_and_its_audio() {
         }
         while let Ok(msg) = rx.try_recv() {
             match msg {
-                Input::Sound(p) => {
+                Input::Sound(p, at) => {
                     assert_eq!(p.len(), crate::app_sound::BYTES);
                     sounds += 1;
-                    let _ = host.tx.try_send(Input::Sound(p));
+                    let _ = host.tx.try_send(Input::Sound(p, at));
                 }
                 Input::Screen(frame) => {
                     frames += 1;
@@ -406,6 +425,7 @@ fn capture_resizing_window() {
         },
         ..Default::default()
     };
+    let expected_color = expected_capture_color(target, quality.color);
     resize(1280, 720);
     let share = Share::start(
         host.tx.clone(),
@@ -425,7 +445,7 @@ fn capture_resizing_window() {
             if got.size == expected && got.frames >= initial + 2 {
                 let mode = host.metrics.video.applied().flatten().unwrap();
                 assert_eq!(mode.dimensions(), expected);
-                assert_eq!(mode.color, quality.color);
+                assert_eq!(mode.color, expected_color);
                 println!(
                     "decoded {expected:?} {:?} after {:?}",
                     mode.color,
@@ -538,6 +558,7 @@ fn capture_uhd_window() {
         color == crate::video::Color::Hdr10,
         std::sync::atomic::Ordering::Release,
     );
+    let expected_color = expected_capture_color(source.target, color);
     let share = Share::start(host.tx.clone(), source, false, hd, host.metrics.clone());
     // Still exercise color, preview and live resize after a timing violation.
     let mut violations = Vec::new();
@@ -615,8 +636,8 @@ fn capture_uhd_window() {
         );
         let gpu = crate::av1::timings();
         println!(
-            "GPU [pack, download, upload, display, preview, present] µs {:?}, events {}, CPU fence waits {}, pressure {}, submit-to-result {} / {} µs",
-            &gpu[..6],
+            "GPU [pack, display, preview, present] µs {:?}, events {}, bridge fence waits {}, pressure {}, submit-to-result {} / {} µs",
+            [gpu[0], gpu[3], gpu[4], gpu[5]],
             gpu[6] - gpu_start[6],
             gpu[7] - gpu_start[7],
             gpu[8] - gpu_start[8],
@@ -625,13 +646,11 @@ fn capture_uhd_window() {
         );
         let memory = crate::av1::memory();
         println!(
-            "DXGI local {} / {} MiB, shrinks {}, extra AV1 copies {}, encoders {}, QP changes {}, tight frames {}",
+            "DXGI local {} / {} MiB, shrinks {}, FFmpeg encoders {}, tight frames {}",
             memory[0] >> 20,
             memory[1] >> 20,
             memory[3] - memory_start[3],
-            memory[4] - memory_start[4],
             memory[5] - memory_start[5],
-            memory[6] - memory_start[6],
             memory[7] - memory_start[7]
         );
         let stats = crate::av1::stats();
@@ -643,16 +662,14 @@ fn capture_uhd_window() {
             stats[5] - stats_start[5],
             stats[6]
         );
-        if color == crate::video::Color::Hdr10 {
-            assert!(stats[0] > 0);
-        }
+        assert_eq!(stats[0] > 0, expected_color == crate::video::Color::Hdr10);
         assert_eq!(gpu[7], gpu_start[7]);
         assert!(gpu[6] > gpu_start[6]);
         let image = guest.latest.borrow();
         let surface = &image.as_ref().unwrap().1;
-        assert_eq!(surface.color, color);
+        assert_eq!(surface.color, expected_color);
         let px = surface.pixel(80, 100);
-        println!("AV1 {} SDR preview {px:?}", color.label());
+        println!("AV1 {} SDR preview {px:?}", surface.color.label());
         assert!(
             px.r().abs_diff(19) < 10 && px.g().abs_diff(22) < 10 && px.b().abs_diff(44) < 10,
             "BT.709 {px:?}"

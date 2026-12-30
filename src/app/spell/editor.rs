@@ -50,6 +50,7 @@ impl<'a> Input<'a> {
             ui.data_mut(|d| {
                 d.insert_temp(key, self.scope);
                 d.remove::<Ignored>(id);
+                d.remove::<RetryOpen>(id);
                 d.remove::<Pending>(id);
                 d.remove::<Target>(id);
             });
@@ -83,7 +84,10 @@ impl Commands {
 }
 pub(in crate::app) fn keys(ui: &Ui, id: Id, opt: Options) -> Commands {
     let mut keys = Commands::default();
-    let waiting = ui.data(|d| d.get_temp::<Pending>(id).is_some_and(|p| p.waiting));
+    let waiting = ui.data(|d| {
+        d.get_temp::<Pending>(id).is_some_and(|p| p.waiting)
+            || d.get_temp::<RetryOpen>(id).is_some()
+    });
     let popup = id.with("word-corrections");
     let opened = Popup::is_id_open(ui.ctx(), popup);
     if !opt.enabled
@@ -136,6 +140,10 @@ pub(in crate::app) fn keys(ui: &Ui, id: Id, opt: Options) -> Commands {
     });
     keys
 }
+// A full worker queue can defer the first report by a frame. Keep only the
+// request for this exact editor state, never the text or a pending edit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RetryOpen(Id, Option<usize>);
 #[derive(Clone)]
 struct Pending {
     env: Id,
@@ -162,6 +170,7 @@ struct Target {
 struct Ignored(BTreeSet<String>);
 pub(super) fn clear_private(ctx: &Context) {
     ctx.data_mut(|d| {
+        d.remove_by_type::<RetryOpen>();
         d.remove_by_type::<Pending>();
         d.remove_by_type::<Target>();
         d.remove_by_type::<Ignored>();
@@ -261,22 +270,17 @@ pub(super) fn apply(out: &mut TextEditOutput, value: &mut String, mark: &Mark, f
     out.response.ctx.request_repaint();
 }
 
-fn action(ui: &mut Ui, label: &str, i: usize, selected: Option<usize>, confirm: bool) -> bool {
+fn action(
+    ui: &mut Ui,
+    glyph: Icon,
+    label: &str,
+    i: usize,
+    selected: Option<usize>,
+    confirm: bool,
+) -> bool {
     let active = selected == Some(i);
-    ui.add_sized(
-        vec2(ui.available_width(), 27.),
-        Button::new(label)
-            .right_text(
-                RichText::new(if active { "Enter" } else { "" })
-                    .size(12.)
-                    .color(swatch().text),
-            )
-            .selected(active)
-            .frame_when_inactive(active)
-            .truncate(),
-    )
-    .clicked()
-        || (active && confirm)
+    let hit = context_menu::action_row(ui, glyph, label, active, if active { "Enter" } else { "" });
+    hit.clicked() || (active && confirm)
 }
 
 fn menu(
@@ -292,8 +296,6 @@ fn menu(
     let Some(raw) = value.get(mark.bytes.clone()) else {
         return;
     };
-    ui.set_width(234.);
-    ui.spacing_mut().item_spacing.y = 3.;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new(if mark.accents.is_empty() {
@@ -367,7 +369,7 @@ fn menu(
     let confirm = keys.confirm && !loading;
     let selected = if loading { None } else { target.selected };
     for (i, label) in labels.iter().enumerate() {
-        if action(ui, label, i, selected, confirm) {
+        if action(ui, Icon::Spelling, label, i, selected, confirm) {
             apply(out, value, mark, label);
             ui.close();
             return;
@@ -376,6 +378,7 @@ fn menu(
     ui.separator();
     if action(
         ui,
+        Icon::Close,
         "Ignorovat v této zprávě",
         labels.len(),
         selected,
@@ -393,6 +396,7 @@ fn menu(
     }
     if action(
         ui,
+        Icon::Plus,
         "Přidat do osobního slovníku",
         labels.len() + 1,
         selected,
@@ -410,6 +414,7 @@ fn menu(
         ui.separator();
         if action(
             ui,
+            Icon::Image,
             "Vložit přílohu ze schránky",
             labels.len() + 2,
             selected,
@@ -418,6 +423,14 @@ fn menu(
             *request = true;
             ui.close();
         }
+    }
+    if !loading {
+        ui.separator();
+        ui.label(
+            RichText::new("↑ ↓ Výběr   ·   Enter Použít   ·   Esc Zavřít")
+                .size(12.)
+                .color(swatch().sub),
+        );
     }
 }
 
@@ -463,7 +476,21 @@ pub(in crate::app) fn process(
     let mut target = ui
         .data(|d| d.get_temp::<Target>(id))
         .filter(|t| t.stamp == stamp);
-    let mut open = keys.open;
+    let request = RetryOpen(stamp, cursor);
+    let retry = ui.data_mut(|d| {
+        let saved = d.get_temp::<RetryOpen>(id);
+        if saved.is_some() {
+            d.remove::<RetryOpen>(id);
+        }
+        saved == Some(request)
+    });
+    let mut open = (keys.open || retry)
+        && active
+        && !send
+        && !keys.literal
+        && !keys.cancel
+        && out.response.has_focus()
+        && ui.input(|i| i.focused);
     if !active || pending.as_ref().is_none_or(|p| p.stamp != stamp) {
         ui.data_mut(|d| {
             d.remove::<Pending>(id);
@@ -551,6 +578,8 @@ pub(in crate::app) fn process(
                     caret: cursor,
                     waiting: false,
                 });
+            } else if open {
+                ui.data_mut(|d| d.insert_temp(id, request));
             }
         }
     }
@@ -564,7 +593,7 @@ pub(in crate::app) fn process(
             p.waiting = false;
         }
         if p.report.get().is_none() {
-            p.waiting |= keys.open;
+            p.waiting |= open;
             if let Some((limit, old)) = &p.last
                 && let Some(result) = old.get()
             {
@@ -629,7 +658,7 @@ pub(in crate::app) fn process(
             let response = out.response.clone();
             let anchor = t.anchor.intersect(out.text_clip_rect);
             if anchor.is_positive() {
-                Popup::menu(&response)
+                let corrections = Popup::menu(&response)
                     .id(popup)
                     .open_memory(None)
                     .anchor(anchor)
@@ -639,15 +668,10 @@ pub(in crate::app) fn process(
                         RectAlign::BOTTOM_START,
                         RectAlign::BOTTOM_END,
                     ])
-                    .gap(7.)
-                    .width(250.)
-                    .frame(
-                        Frame::popup(ui.style())
-                            .corner_radius(8)
-                            .fill(swatch().panel)
-                            .inner_margin(9),
-                    )
-                    .show(|ui| menu(ui, out, value, mark, t, &mut input, opt, &keys));
+                    .gap(7.);
+                context_menu::surface(ui, corrections, 278., |ui| {
+                    menu(ui, out, value, mark, t, &mut input, opt, &keys)
+                });
                 // A manual correction can keep the character count unchanged
                 // while invalidating all byte offsets in the previous report.
                 corrected |= env.with(value.as_str()) != stamp;
@@ -662,11 +686,16 @@ pub(in crate::app) fn process(
     if target.is_none() {
         Popup::close_id(ui.ctx(), popup);
         if let Some(request) = input.paste.as_deref_mut() {
-            out.response.context_menu(|ui| {
-                if ui
-                    .button("Vložit přílohu ze schránky")
-                    .on_hover_text("Obrázky, soubory a videa · Ctrl+V")
-                    .clicked()
+            context_menu::surface(ui, Popup::context_menu(&out.response), 266., |ui| {
+                if context_menu::action_row(
+                    ui,
+                    Icon::Image,
+                    "Vložit přílohu ze schránky",
+                    false,
+                    "Ctrl+V",
+                )
+                .on_hover_text("Obrázky, soubory a videa · Ctrl+V")
+                .clicked()
                 {
                     *request = true;
                     ui.close();

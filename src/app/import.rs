@@ -377,12 +377,18 @@ fn walk(
     Some(())
 }
 
-pub(super) fn html(input: &str, tables: bool) -> Option<String> {
+// CF_HTML offsets refer to bytes from the beginning of the original header.
+pub(super) fn html_fragment(input: &str) -> Option<&str> {
     if input.len() > 256 * 1024 || input.matches('<').count() > 6000 {
         return None;
     }
-    let fragment = if let Some((_, tail)) = input.split_once("<!--StartFragment-->") {
-        tail.split_once("<!--EndFragment-->")?.0
+    let fragment = if let Some((_, tail)) = input
+        .split_once("<!--StartFragment-->")
+        .or_else(|| input.split_once("<!--StartFragment -->"))
+    {
+        tail.split_once("<!--EndFragment-->")
+            .or_else(|| tail.split_once("<!--EndFragment -->"))?
+            .0
     } else {
         let offset = |key: &str| {
             input
@@ -398,6 +404,11 @@ pub(super) fn html(input: &str, tables: bool) -> Option<String> {
             _ => input.get(input.find('<')?..)?,
         }
     };
+    Some(fragment)
+}
+
+pub(super) fn html(input: &str, tables: bool) -> Option<String> {
+    let fragment = html_fragment(input)?;
     let tree = Html::parse_fragment(fragment);
     let mut out = String::new();
     walk(tree.root_element(), &mut out, 0, false, None, tables)?;

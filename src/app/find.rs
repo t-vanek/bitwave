@@ -136,17 +136,17 @@ impl BitWave {
         let snapshot = self.find.browser.as_ref().unwrap().snapshot();
         let p = ui.painter().clone();
         let search_w = w - 291.;
-        field(
+        search_field(
             ui,
             rect(x, y + 1., search_w, 34.),
             &mut self.find.query,
-            if search_w < 172. {
+            if search_w < 194. {
                 "Hledat…"
             } else {
                 "Hledat místnost…"
             },
             48,
-            false,
+            None,
         );
         for (i, (label, toggle)) in [
             ("Jen volné", &mut self.find.free_only),
@@ -522,8 +522,8 @@ impl BitWave {
                 ui.heading("Zapomenout místnost?");
                 ui.label("Smažeš uloženou pozvánku a místní historii včetně obrázků. Identita zůstane uložená. Kopie ostatních členů zůstanou zachované.");
                 ui.horizontal(|ui|{
-                    if ui.button("Zrušit").clicked(){self.find.confirm_forget=None;}
-                    if ui.button(RichText::new("Smazat místní kopii").color(ROSE)).clicked(){self.find.confirm_forget=None;remove=Some(tag);}
+                    if ui.action_button("Zrušit").clicked(){self.find.confirm_forget=None;}
+                    if ui.action_button(RichText::new("Smazat místní kopii").color(ROSE)).clicked(){self.find.confirm_forget=None;remove=Some(tag);}
                 });
             });
             if modal.should_close() {
@@ -581,10 +581,8 @@ impl BitWave {
         self.find.forward = !self.find.disable_forward;
     }
     pub(super) fn room_access(&mut self, ui: &mut Ui) {
-        if let Some(me) = self.me {
-            settings_ui::card(ui, |ui| self.security_details(ui, me));
-        }
         settings_ui::card(ui, |ui| {
+            settings_ui::heading(ui, "Kdo může vstoupit");
             if let Some(title) = crate::net::public_title(&self.ticket) {
                 settings_ui::heading(ui, "Veřejná místnost");
                 ui.label(if self.find.public_status.is_empty() {
@@ -604,6 +602,7 @@ impl BitWave {
                 settings_ui::heading(ui, "Soukromá místnost");
                 ui.label("Vstup jen s pozvánkou. Místnost se nezobrazuje ve veřejném seznamu.");
             }
+            settings_ui::heading(ui, "Co členové uvidí");
             if crate::net::live_only(&self.ticket) {
                 ui.label("Jen zprávy od připojení. Starší texty ani přílohy se neposílají. Podpisy, otisky, typy událostí a vazby v grafu se synchronizují.");
             } else {
@@ -613,18 +612,17 @@ impl BitWave {
         if std::mem::take(&mut self.preferences.access_jump) {
             ui.scroll_to_cursor(Some(Align::Min));
         }
+        if let Some(me) = self.me {
+            settings_ui::card(ui, |ui| self.security_details(ui, me));
+        }
         self.access_options(ui);
     }
     pub(super) fn room_options(&mut self, ui: &mut Ui) {
         settings_ui::card(ui, |ui| {
             settings_ui::heading(ui, "Místnost v mém seznamu");
-            ui.label("Název pouze v mém seznamu");
-            ui.add(
-                TextEdit::singleline(&mut self.find.edit)
-                    .margin(Margin::symmetric(10, 7))
-                    .char_limit(24)
-                    .desired_width(400.),
-            );
+            let name = ui.label("Název");
+            ui.add(TextBox::new(&mut self.find.edit, 24))
+                .labelled_by(name.id);
             if !valid_name(&self.find.edit) {
                 ui.colored_label(ROSE, "Zadej název místnosti o délce 1 až 24 znaků.");
             }
@@ -670,6 +668,11 @@ impl BitWave {
             ui.colored_label(ROSE, self.find.saved().error.as_deref().unwrap());
         }
     }
+    pub(super) fn invalid_local_name(&self) -> bool {
+        self.preferences.editor.detached.is_none()
+            && self.find.local_changes()
+            && !valid_name(&self.find.edit)
+    }
     pub(super) fn room_actions(&mut self, ui: &mut Ui, dirty: bool) {
         if self.preferences.editor.section == personal::Section::Shared {
             self.studio_actions(ui);
@@ -684,36 +687,46 @@ impl BitWave {
                         .is_ok()
                 })
         } else {
-            self.preferences.editor.detached.is_some()
-                || !self.find.local_changes()
-                || valid_name(&self.find.edit)
+            !self.invalid_local_name()
         };
         if ui
             .add_enabled(
                 dirty && enabled && !self.preferences.editor.image.busy(),
-                Button::new(
-                    RichText::new(if public_profile {
-                        "Zveřejnit"
-                    } else {
-                        "Uložit"
-                    })
-                    .color(swatch().ink)
-                    .size(15.),
-                )
-                .fill(swatch().accent)
-                .corner_radius(radius(9))
-                .min_size(vec2(124., 36.)),
+                settings_ui::primary(if public_profile {
+                    "Zveřejnit"
+                } else {
+                    "Uložit"
+                })
+                .min_size(vec2(124., TEXT_BOX_HEIGHT)),
             )
             .clicked()
         {
-            self.save_room_options();
+            if public_profile {
+                self.save_room_options();
+            } else if self.save_local_settings() {
+                self.preferences.nav.saved = Some(Instant::now());
+            }
         }
         if ui
-            .add_enabled(dirty, Button::new("Zahodit změny"))
+            .add_enabled(dirty, controls::secondary("Zahodit změny"))
             .clicked()
         {
             self.request_room_action(room_settings::Action::Reset);
         }
+    }
+    pub(super) fn save_local_settings(&mut self) -> bool {
+        if self.invalid_local_name() {
+            return false;
+        }
+        if let Err(e) = self
+            .commit_personal()
+            .and_then(|_| self.commit_local_room())
+        {
+            self.preferences.editor.error = Some(format!("{e} Zkontroluj uložené změny."));
+            return false;
+        }
+        self.prepare_personal();
+        true
     }
     pub(super) fn save_room_options(&mut self) {
         let result = match self.preferences.editor.section {
@@ -721,9 +734,12 @@ impl BitWave {
                 self.commit_public_profile()
             }
             personal::Section::Shared | personal::Section::Access => return,
-            _ => self
-                .commit_personal()
-                .and_then(|_| self.commit_local_room()),
+            _ => {
+                if self.save_local_settings() {
+                    self.close_tabs();
+                }
+                return;
+            }
         };
         if let Err(e) = result {
             self.preferences.editor.error = Some(format!("{e} Zkontroluj uložené změny."));
@@ -761,7 +777,12 @@ impl BitWave {
     }
 
     // Only the explicit name/avatar page may publish a profile update.
-    fn commit_public_profile(&mut self) -> anyhow::Result<()> {
+    pub(super) fn badge_dirty(&self) -> bool {
+        self.find.rooms.portrait.busy()
+            || self.find.rooms.portrait.change.is_some()
+            || self.find.rooms.nickname.trim() != self.name.trim()
+    }
+    pub(super) fn commit_public_profile(&mut self) -> anyhow::Result<()> {
         if let Some(pixels) = &self.find.rooms.portrait.change {
             if !self
                 .session

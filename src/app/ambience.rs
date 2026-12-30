@@ -6,6 +6,10 @@ use crate::{
 };
 
 impl BitWave {
+    pub(super) fn ambient_blocked(&self) -> bool {
+        self.room.sharing.is_some() || self.requesting || self.voice.trial.active()
+    }
+
     pub(super) fn global_choice(&self) -> Choice {
         let p = self.alerts.prefs;
         Choice {
@@ -34,18 +38,18 @@ impl BitWave {
     }
     pub(super) fn playing_choice(&self) -> Choice {
         let default = self.global_choice();
+        if self.effects.preview && self.preferences.tab == Some(Tab::Room) {
+            let e = &self.preferences.editor;
+            return e
+                .choice
+                .resolve(self.ambient_base(&e.draft, e.detached.is_some()).0);
+        }
         if self.effects.preview && (self.effects.global || !self.in_room()) {
             default
         } else {
-            let mut choice = self.effects.choice.resolve(default);
-            if self.effects.choice.mode == Mode::Inherit
-                && choice.mode == Mode::Custom
-                && !self.local.quiet_pack
-                && let Some(track) = self.shared_style().and_then(|s| s.ambience)
-            {
-                choice.track = Soundscape::ALL[track as usize];
-            }
-            choice
+            self.effects
+                .choice
+                .resolve(self.ambient_base(&self.local, false).0)
         }
     }
     pub(super) fn ambient_options(&mut self, ui: &mut Ui) -> bool {
@@ -59,7 +63,7 @@ impl BitWave {
                     ui.add_space(6.);
                     for (all, name) in [(false, "Tato místnost"), (true, "Všechny místnosti")] {
                         if ui
-                            .selectable_label(self.effects.global == all, name)
+                            .add(settings_ui::choice(name, self.effects.global == all))
                             .clicked()
                         {
                             self.effects.global = all;
@@ -77,6 +81,8 @@ impl BitWave {
                 }
             });
             let local = room && !self.effects.global;
+            let (room_base, shared_track) = self.ambient_base(&self.local, false);
+            let base = if local { room_base } else { global };
             let old = if local { self.effects.choice } else { global };
             let mut choice = old;
             if local {
@@ -86,7 +92,10 @@ impl BitWave {
                         (Mode::Custom, "Vlastní"),
                         (Mode::Quiet, "Ticho"),
                     ] {
-                        if ui.selectable_label(choice.mode == mode, label).clicked() {
+                        if ui
+                            .add(settings_ui::choice(label, choice.mode == mode))
+                            .clicked()
+                        {
                             choice.mode = mode;
                             self.effects.preview = false;
                         }
@@ -109,7 +118,7 @@ impl BitWave {
                     self.effects.preview = false;
                 }
             }
-            let effective = choice.resolve(global);
+            let effective = choice.resolve(base);
             let mut selected = effective.track;
             let clicked = tiles(ui, &mut selected, local && choice.mode == Mode::Quiet);
             if clicked {
@@ -121,22 +130,25 @@ impl BitWave {
                 self.effects.preview = !local
                     && (!room
                         || choice.mode == Mode::Quiet
-                        || self.effects.choice.mode != Mode::Inherit);
+                        || self.effects.choice.mode != Mode::Inherit
+                        || shared_track);
             }
-            let playing = choice.resolve(global);
+            let playing = choice.resolve(base);
             let auto = room
                 && playing.mode == Mode::Custom
-                && (local || self.effects.choice.mode == Mode::Inherit);
+                && (local || (self.effects.choice.mode == Mode::Inherit && !shared_track));
             let sharing = self.room.sharing.is_some() || self.requesting;
             let muted = self.voice_settings.silent();
             ui.horizontal(|ui| {
-                ui.label("Hlasitost");
-                ui.spacing_mut().slider_width = (ui.available_width() - 184.).max(60.);
+                const ACTION_WIDTH: f32 = 104.;
+                let caption = ui.label("Hlasitost");
+                settings_ui::fit_slider(ui, 64., ACTION_WIDTH);
                 let mut volume = playing.volume;
                 let slider = ui.add_enabled(
                     !local || choice.mode != Mode::Quiet,
-                    Slider::new(&mut volume, 0..=100).suffix(" %"),
+                    settings_ui::slider(Slider::new(&mut volume, 0..=100).suffix(" %")),
                 );
+                let slider = slider.labelled_by(caption.id);
                 dragging = slider.dragged();
                 if slider.changed() {
                     if local {
@@ -147,14 +159,16 @@ impl BitWave {
                 }
                 if auto {
                     let audible = self.drift_audible();
-                    ui.colored_label(
-                        if audible {
-                            swatch().accent
-                        } else {
-                            swatch().sub
-                        },
-                        if audible { "Hraje" } else { "Ztišeno" },
-                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.colored_label(
+                            if audible {
+                                swatch().accent
+                            } else {
+                                swatch().sub
+                            },
+                            if audible { "Hraje" } else { "Ztišeno" },
+                        );
+                    });
                 } else if ui
                     .add_enabled(
                         self.effects.preview
@@ -162,11 +176,12 @@ impl BitWave {
                                 && !sharing
                                 && !muted
                                 && (!local || choice.mode != Mode::Quiet)),
-                        Button::new(if self.effects.preview {
+                        controls::secondary(if self.effects.preview {
                             "Zastavit"
                         } else {
                             "Poslechnout"
-                        }),
+                        })
+                        .min_size(vec2(ACTION_WIDTH, TEXT_BOX_HEIGHT)),
                     )
                     .clicked()
                 {
@@ -181,6 +196,8 @@ impl BitWave {
                     "Poslech je vypnutý."
                 } else if local && choice.mode == Mode::Quiet {
                     "Tady je ticho. Výběrem zvuku zapneš vlastní pozadí."
+                } else if local && choice.mode == Mode::Inherit && shared_track {
+                    "Skladbu určuje místnost, hlasitost přebíráš z aplikace. Úpravou vytvoříš vlastní volbu."
                 } else if local && choice.mode == Mode::Inherit {
                     "Používáš výchozí nastavení. Výběr zvuku nebo hlasitosti ho změní jen tady."
                 } else if local {
@@ -201,7 +218,7 @@ impl BitWave {
                     }
                     if let Some(e) = &store.error {
                         ui.colored_label(ROSE, e);
-                        if store.can_retry() && ui.button("Zkusit uložit znovu").clicked() {
+                        if store.can_retry() && ui.action_button("Zkusit uložit znovu").clicked() {
                             store.flush();
                         }
                     }
@@ -213,7 +230,7 @@ impl BitWave {
             }
             if let Some(e) = self.effects.output.error() {
                 ui.colored_label(ROSE, format!("Pozadí nelze přehrát. {e}"));
-                if ui.button("Zkusit přehrát znovu").clicked() {
+                if ui.action_button("Zkusit přehrát znovu").clicked() {
                     self.effects.output = Default::default();
                 }
             }
@@ -235,27 +252,16 @@ pub(super) fn tiles(ui: &mut Ui, selected: &mut Soundscape, quiet: bool) -> bool
                 let (name, subtitle) = track.label();
                 let active = !quiet && track == *selected;
                 let p = ui.painter();
-                panel(
-                    p,
-                    r,
-                    10,
-                    if active {
-                        swatch().selected
-                    } else if response.hovered() {
-                        swatch().action
-                    } else {
-                        swatch().input
-                    },
-                    if active {
-                        swatch().accent
-                    } else if response.has_focus() || response.hovered() {
-                        IRIS
-                    } else {
-                        swatch().border
-                    },
+                let c = swatch();
+                let (fill, edge) = controls::interaction(
+                    &response,
+                    if active { c.selected } else { c.input },
+                    if active { c.accent } else { c.control_border() },
                 );
+                panel(p, r, 10, fill, edge);
                 let sky = r.shrink(3.).with_max_y(r.top() + 43.);
                 landscape(p, sky, track);
+                controls::reveal(p, &response, r);
                 if active {
                     let at = pos2(sky.right() - 14., sky.top() + 13.);
                     p.circle_filled(at, 10., swatch().accent);
@@ -280,8 +286,9 @@ pub(super) fn tiles(ui: &mut Ui, selected: &mut Soundscape, quiet: bool) -> bool
                     12.,
                     swatch().sub,
                 );
-                response
-                    .widget_info(|| WidgetInfo::selected(WidgetType::Button, true, active, name));
+                response.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), active, name)
+                });
                 if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                     *selected = track;
                     clicked = true;

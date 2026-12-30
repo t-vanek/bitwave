@@ -84,16 +84,24 @@ impl BitWave {
             ui.add_space(4.);
             let mut enter = false;
             settings_ui::card(ui, |ui| {
-                ui.label("Heslo místnosti");
-                let password = password_field(&mut prompt.password, "Alespoň 12 znaků", ui);
+                let password = settings_ui::password(
+                    ui,
+                    &mut prompt.password,
+                    "Heslo místnosti",
+                    "Alespoň 12 znaků",
+                );
                 if !prompt.focused {
                     password.request_focus();
                     prompt.focused = true;
                 }
                 let first_enter = password.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 if creating {
-                    ui.label("Potvrzení hesla");
-                    let confirm = password_field(&mut prompt.confirm, "Zopakuj heslo", ui);
+                    let confirm = settings_ui::password(
+                        ui,
+                        &mut prompt.confirm,
+                        "Potvrzení hesla",
+                        "Zopakuj heslo",
+                    );
                     if first_enter {
                         confirm.request_focus();
                     }
@@ -136,20 +144,17 @@ impl BitWave {
                 && prompt.password.trim().chars().count() >= 12
                 && (!creating || prompt.password == prompt.confirm);
             ui.horizontal(|ui| {
-                cancel = ui.add_sized([100., 38.], Button::new("Zrušit")).clicked();
+                cancel = ui
+                    .add_sized([100., 38.], controls::secondary("Zrušit"))
+                    .clicked();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = if creating {
                         "Vytvořit s heslem"
                     } else {
                         "Odemknout a připojit"
                     };
-                    let ok = ui.add_enabled(
-                        valid,
-                        Button::new(RichText::new(label).color(swatch().ink).size(15.))
-                            .fill(swatch().accent)
-                            .corner_radius(radius(9))
-                            .min_size(vec2(198., 38.)),
-                    );
+                    let ok = ui
+                        .add_enabled(valid, settings_ui::primary(label).min_size(vec2(198., 38.)));
                     submit = valid && (ok.clicked() || enter);
                 });
             });
@@ -166,23 +171,6 @@ impl BitWave {
     }
 }
 
-fn password_field(value: &mut String, label: &str, ui: &mut Ui) -> Response {
-    let field = ui.add(
-        TextEdit::singleline(value)
-            .password(true)
-            .hint_text(label)
-            .char_limit(256)
-            .desired_width(f32::INFINITY)
-            .margin(Margin::symmetric(10, 9)),
-    );
-    // egui otherwise retains previous plaintext edits in the
-    // widget's undo history after the password dialog closes.
-    if let Some(mut state) = TextEdit::load_state(ui.ctx(), field.id) {
-        state.clear_undoer();
-        TextEdit::store_state(ui.ctx(), field.id, state);
-    }
-    field
-}
 use net::{epoch, identity};
 
 #[derive(Default)]
@@ -294,7 +282,7 @@ impl BitWave {
             }
             if !edit.open {
                 if ui
-                    .button(if mine {
+                    .action_button(if mine {
                         "Změnit heslo a zneplatnit přístupy"
                     } else {
                         "Přidat heslo a vyměnit pozvánku"
@@ -309,7 +297,7 @@ impl BitWave {
                         for (name,ed,_) in &self.ledger.members{
                             if *ed==self.ledger.own{continue}
                             if let Some(fp)=identity::combined(ed)
-                                && ui.button(format!("{name} · {}",identity::short(&fp))).on_hover_text(identity::fingerprint(&fp)).clicked(){
+                                && ui.action_button(format!("{name} · {}",identity::short(&fp))).on_hover_text(identity::fingerprint(&fp)).clicked(){
                                 edit.transfer=Some(epoch::Owner{ed:*ed,fp});
                                 edit.open=true;
                             }
@@ -322,10 +310,18 @@ impl BitWave {
                 ui.colored_label(ROSE,"Po převodu ztratíš práva vlastníka. Role a vzhled se obnoví na výchozí. Novou pozvánku i heslo předej novému vlastníkovi.");
                 ui.label(identity::fingerprint(&to.fp));
             }
-            ui.label("Nové heslo");
-            password_field(&mut edit.fields.password, "Alespoň 12 znaků", ui);
-            ui.label("Potvrzení hesla");
-            password_field(&mut edit.fields.confirm, "Zopakuj heslo", ui);
+            settings_ui::password(
+                ui,
+                &mut edit.fields.password,
+                "Nové heslo",
+                "Alespoň 12 znaků",
+            );
+            settings_ui::password(
+                ui,
+                &mut edit.fields.confirm,
+                "Potvrzení hesla",
+                "Zopakuj heslo",
+            );
             let mismatch = edit.fields.confirm != edit.fields.password;
             if mismatch && !edit.fields.confirm.is_empty() {
                 ui.colored_label(ROSE, "Hesla se neshodují.");
@@ -334,7 +330,8 @@ impl BitWave {
                 ui,
                 "Všichni ostatní budou potřebovat novou pozvánku a heslo. Pro pouhé zneplatnění pozvánek můžeš znovu zadat dosavadní heslo. Staré kopie historie zůstanou čitelné.",
             );
-            ui.checkbox(
+            settings_ui::switch(
+                ui,
                 &mut edit.agreed,
                 if mine {
                     "Potvrzuji odpojení ostatních a změnu přístupu."
@@ -355,7 +352,7 @@ impl BitWave {
                 ui.colored_label(ROSE, &edit.error);
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Zrušit").clicked() {
+                if ui.action_button("Zrušit").clicked() {
                     *edit = Edit::default();
                     return;
                 }
@@ -364,11 +361,7 @@ impl BitWave {
                     && !mismatch
                     && edit.fields.password.trim().chars().count() >= 12;
                 if ui
-                    .add_enabled(
-                        valid,
-                        Button::new(RichText::new("Potvrdit změnu přístupu").color(swatch().ink))
-                            .fill(swatch().accent),
-                    )
+                    .add_enabled(valid, settings_ui::primary("Potvrdit změnu přístupu"))
                     .clicked()
                 {
                     let request = epoch::Request {

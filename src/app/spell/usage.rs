@@ -1,10 +1,12 @@
 //! Read-only prefix trie, deletion buckets and 2–5 word contexts. See tools/build-compose-089.py.
 //! No startup deserialization. All offsets are from the built-in versioned datasets.
 use super::*;
-pub(super) const COUNTS: &str = include_str!("../../../vendor/cs_CZ/cs_usage.tsv");
+// Share one backing allocation between autocomplete and dictionary export.
+// A const slice can embed the entire index in multiple codegen units.
+pub(super) static COUNTS: &str = include_str!("../../../vendor/cs_CZ/cs_usage.tsv");
 pub(super) const CREDIT: &str = include_str!("../../../vendor/cs_CZ/USAGE.md");
-pub(super) const IDX: &[u8] = include_bytes!("../../../vendor/cs_CZ/cs89.idx");
-pub(super) const CTX: &[u8] = include_bytes!("../../../vendor/cs_CZ/cs89.ctx");
+pub(super) static IDX: &[u8] = include_bytes!("../../../vendor/cs_CZ/cs89.idx");
+pub(super) static CTX: &[u8] = include_bytes!("../../../vendor/cs_CZ/cs89.ctx");
 pub(super) const REP: &str = include_str!("../../../vendor/cs_CZ/cs89.rep");
 fn read(b: &[u8], i: usize) -> usize {
     u32::from_le_bytes(b[i..i + 4].try_into().unwrap()) as usize

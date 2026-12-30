@@ -3,29 +3,29 @@ use super::*;
 
 pub(super) fn highlight(ui: &Ui, hit: &Response, moving: bool, open: bool) {
     let c = swatch();
-    let active = hit.hovered() || hit.has_focus() || open;
     let t = if moving {
         ui.ctx()
-            .animate_bool_with_time(hit.id.with("hover"), active, 0.1)
+            .animate_bool_with_time(hit.id.with("open"), open, 0.1)
     } else {
-        f32::from(u8::from(active))
+        f32::from(u8::from(open))
     };
-    if t > 0. {
-        let r = hit.rect.shrink(1.);
-        let fill = if open { c.selected } else { c.field };
-        ui.painter()
-            .rect_filled(r, 4, c.panel.lerp_to_gamma(fill, t));
-        if hit.has_focus() {
-            ui.painter()
-                .rect_stroke(r, 4, Stroke::new(1.5_f32, c.accent), StrokeKind::Inside);
-        }
-    }
+    let base = c.selected.gamma_multiply(t);
+    let (fill, edge) = controls::interaction(hit, base, Color32::TRANSPARENT);
+    ui.painter().rect(
+        hit.rect.shrink(1.),
+        4,
+        fill,
+        Stroke::new(1_f32, edge),
+        StrokeKind::Inside,
+    );
+    controls::reveal(ui.painter(), hit, hit.rect.shrink(1.));
 }
 
 pub(super) fn speaking(ui: &Ui, at: Pos2, size: f32, right: f32, level: f32, moving: bool) {
     let p = ui.painter();
     let accent = swatch().accent;
-    let pulse = if moving {
+    let pulse = if moving && motion::visible(ui, Rect::from_center_size(at, Vec2::splat(size + 6.)))
+    {
         ui.ctx().request_repaint_after(Duration::from_millis(32));
         ui.input(|i| (i.time * 8.).sin() as f32 * 0.2 + 0.8)
     } else {
@@ -46,7 +46,7 @@ pub(super) fn speaking(ui: &Ui, at: Pos2, size: f32, right: f32, level: f32, mov
 }
 
 impl BitWave {
-    pub(super) fn member_card(&mut self, hit: &Response, peer: Peer) {
+    pub(super) fn member_card(&mut self, ui: &Ui, hit: &Response, peer: Peer) {
         let Some(m) = self.room.members.get(&peer) else {
             return;
         };
@@ -56,84 +56,68 @@ impl BitWave {
         };
         let name = m.name.clone();
         let c = swatch();
-        let frame = Frame::popup(&hit.ctx.style())
-            .fill(c.panel)
-            .stroke(Stroke::new(1_f32, c.border))
-            .inner_margin(14)
-            .corner_radius(radius(6));
-        Popup::from_toggle_button_response(hit)
+        let popup = Popup::from_toggle_button_response(hit)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .align(RectAlign::LEFT_START)
-            .gap(8.)
-            .frame(frame)
-            .width(274.)
-            .show(|ui| {
-                if self.effects.moving {
-                    let id = hit.id.with("profile-open");
-                    if hit.clicked() {
-                        ui.data_mut(|d| d.insert_temp(id, Instant::now()));
-                    }
-                    if let Some(start) = ui.data(|d| d.get_temp::<Instant>(id)) {
-                        let f = motion::progress(start, 160.);
-                        if f < 1. {
-                            ui.multiply_opacity(0.65 + 0.35 * f);
-                            ui.ctx().request_repaint();
-                        }
+            .gap(8.);
+        context_menu::surface(ui, popup, 246., |ui| {
+            if self.effects.moving {
+                let id = hit.id.with("profile-open");
+                if hit.clicked() {
+                    ui.data_mut(|d| d.insert_temp(id, Instant::now()));
+                }
+                if let Some(start) = ui.data(|d| d.get_temp::<Instant>(id)) {
+                    let f = motion::progress(start, 160.);
+                    if f < 1. {
+                        ui.multiply_opacity(0.65 + 0.35 * f);
+                        ui.ctx().request_repaint();
                     }
                 }
-                ui.set_width(246.);
-                ui.spacing_mut().item_spacing.y = 7.;
-                let (header, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 46.), Sense::hover());
-                let at = header.left_center() + vec2(21., 0.);
-                if !self
-                    .media
-                    .portraits
-                    .draw(ui, at, 42., self.media.names.avatar(&key))
-                {
-                    avatar_sized(ui.painter(), at, &name, peer, 42.);
-                }
-                let title = header
-                    .with_min_x(header.left() + 54.)
-                    .with_max_y(header.top() + 23.);
-                fit_text(ui.painter(), title, &name, 17., c.text);
-                let detail = if info.friend { "Přítel" } else { "Člen" };
-                fit_text(
-                    ui.painter(),
-                    title.translate(vec2(0., 22.)),
-                    &format!("{detail}  ·  {}", crate::net::identity::short(&key)),
-                    14.,
-                    c.sub,
-                );
-                ui.separator();
-                self.member_volume(ui, &key);
-                ui.separator();
-                let action = |ui: &mut Ui, title, glyph, fill, fg| {
-                    let r = Rect::from_min_size(
-                        ui.next_widget_position(),
-                        vec2(ui.available_width(), 36.),
-                    );
-                    button(ui, r, title, Some(glyph), fill, fg)
-                };
-                if info.friend {
-                    if action(ui, "Soukromá zpráva", Icon::Chat, c.selected, c.accent) {
-                        self.open_roster_peer(peer, false);
-                        ui.close();
-                    }
-                    ui.add_enabled_ui(info.call, |ui| {
-                        if action(ui, "Zavolat", Icon::Phone, c.action, c.text) {
-                            self.open_roster_peer(peer, true);
-                            ui.close();
-                        }
-                    })
-                    .response
-                    .on_disabled_hover_text("Volání vyžaduje dostupného přítele a volnou linku.");
-                }
-                if action(ui, "Zobrazit profil", Icon::Members, c.action, c.text) {
-                    self.open_roster_contact(peer);
+            }
+            let (header, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 46.), Sense::hover());
+            let at = header.left_center() + vec2(21., 0.);
+            if !self
+                .media
+                .portraits
+                .draw(ui, at, 42., self.media.names.avatar(&key))
+            {
+                avatar_sized(ui.painter(), at, &name, peer, 42.);
+            }
+            let title = header
+                .with_min_x(header.left() + 54.)
+                .with_max_y(header.top() + 23.);
+            fit_text(ui.painter(), title, &name, 17., c.text);
+            let detail = if info.friend { "Přítel" } else { "Člen" };
+            fit_text(
+                ui.painter(),
+                title.translate(vec2(0., 22.)),
+                &format!("{detail}  ·  {}", crate::net::identity::short(&key)),
+                14.,
+                c.sub,
+            );
+            ui.separator();
+            self.member_volume(ui, &key);
+            ui.separator();
+            if info.friend {
+                if context_menu::item(ui, Icon::Chat, "Soukromá zpráva") {
+                    self.open_roster_peer(peer, false);
                     ui.close();
                 }
-            });
+                ui.add_enabled_ui(info.call, |ui| {
+                    if context_menu::item(ui, Icon::Phone, "Zavolat") {
+                        self.open_roster_peer(peer, true);
+                        ui.close();
+                    }
+                })
+                .response
+                .on_disabled_hover_text("Volání vyžaduje dostupného přítele a volnou linku.");
+            }
+            if context_menu::item(ui, Icon::Person, "Zobrazit profil") {
+                self.open_roster_contact(peer);
+                ui.close();
+            }
+        });
     }
 }
 

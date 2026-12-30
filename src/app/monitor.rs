@@ -2,6 +2,48 @@ use super::*;
 use crate::metrics::Counters;
 use std::sync::atomic::Ordering;
 
+fn video_signal(m: Counters, reconnecting: bool) -> (usize, &'static str, &'static str) {
+    if reconnecting {
+        return (0, "Obnovuji spojení", "Počkej na obnovení spojení.");
+    }
+    if m.video_error {
+        return (1, "Chyba videa", "Zkus nižší rozlišení nebo SDR 8 bitů.");
+    }
+    let (level, label) = panels::signal(m.link);
+    if m.link.video_loss.is_some_and(|loss| loss >= 2.) {
+        return (1, "Výpadky videa", "Sniž datový tok nebo rozlišení u zdroje.");
+    }
+    if level == 1 {
+        return (1, label, "Omez další přenosy nebo zkus stabilnější připojení.");
+    }
+    if m.gpu_limited {
+        return (2, "GPU pod zátěží", "Sniž rozlišení nebo snímkovou frekvenci.");
+    }
+    if m.link.busy || m.link.queue_delay || m.link.video_loss.is_some_and(|loss| loss >= 0.5) {
+        return (2, "Přenos kolísá", "Při opakovaných výpadcích sniž datový tok.");
+    }
+    match level {
+        0 => (level, label, "Na vyhodnocení spojení zatím chybí měření."),
+        2 => (level, label, "Při výpadcích omez další síťový provoz."),
+        _ => (level, label, "Spojení je stabilní. Plynulost videa ovlivňuje i výkon zařízení."),
+    }
+}
+
+#[test]
+fn video_signal_distinguishes_unknown_network_gpu_and_reconnect() {
+    let mut m = Counters::default();
+    assert_eq!(video_signal(m, false).0, 0);
+    m.link.rtt_ms = Some(8);
+    assert_eq!(video_signal(m, false).0, 0);
+    m.link.loss = Some(0.);
+    assert_eq!(video_signal(m, false).0, 4);
+    m.gpu_limited = true;
+    assert_eq!(video_signal(m, false).1, "GPU pod zátěží");
+    m.link.video_loss = Some(3.);
+    assert_eq!(video_signal(m, false).0, 1);
+    assert_eq!(video_signal(m, true).0, 0);
+}
+
 #[derive(Default)]
 pub(super) struct View {
     pub(super) viewer: viewer::Viewer,
@@ -39,10 +81,11 @@ impl BitWave {
             share
                 .video
                 .preview_enabled
-                .store(!self.view.hidden, Ordering::Relaxed);
+                .store(!self.view.hidden && !self.social.open, Ordering::Relaxed);
             let image = share.video.preview.lock().unwrap().take();
             if let Some(image) = image
                 && !self.view.hidden
+                && !self.social.open
             {
                 crate::av1::Texture::show(&mut self.texture, &image);
             }
@@ -72,11 +115,35 @@ impl BitWave {
                 m.size.0, m.size.1, self.view.fps, self.view.mbps
             )
         };
-        let details = if mine {
-            format!("{}   ·   Cíl {:.1} Mb/s", m.scale, m.target as f32 / 1000.)
+        let mut details = if mine {
+            if m.rate.target > 0 {
+                format!(
+                    "{}  ·  {}  ·  Cíl {:.1} / {:.1} Mb/s\n{}  ·  {}",
+                    m.scale,
+                    m.rate.mode.label(),
+                    m.rate.target as f32 / 1000.,
+                    m.rate.limit as f32 / 1000.,
+                    m.rate.network,
+                    m.rate.last_change
+                )
+            } else {
+                format!("{}   ·   Cíl {:.1} Mb/s", m.scale, m.target as f32 / 1000.)
+            }
         } else {
             format!("Dekodér {}", m.scale)
         };
+        if !mine && let Some((delay, uncertainty)) = m.capture_to_ui {
+            details.push_str(&format!(
+                "\nZachycení → rozhraní ≈ {:.1} ms (± {:.1} ms)",
+                delay as f64 / 1000.,
+                uncertainty as f64 / 1000.
+            ));
+        }
+        if mine && m.link.unsupported_video > 0 {
+            details.push_str(&format!("\nBez podpory AV1 · {}", m.link.unsupported_video));
+        } else if m.link.legacy_timing > 0 {
+            details.push_str("\nStarší klient v místnosti omezuje měření zpoždění.");
+        }
         let p = ui.painter().with_clip_rect(r);
         let summary = if m.size.0 == 0 {
             label.clone()
@@ -87,6 +154,17 @@ impl BitWave {
             )
         };
         let viewer = self.watching() && !mine;
+        let (level, state, advice) = video_signal(m, self.room.reconnecting);
+        let c = swatch();
+        let tint = match level {
+            0 if viewer => Color32::LIGHT_GRAY,
+            0 => c.sub,
+            1 => c.danger,
+            2 => AMBER,
+            _ => c.accent,
+        };
+        panels::signal_bars(&p, r, level, tint);
+        let content = r.with_min_x(r.left() + 29.);
         if viewer {
             let size = if m.size.1 == 2160 && m.size.0 == 3840 {
                 "4K".to_owned()
@@ -107,18 +185,15 @@ impl BitWave {
             {
                 quality.push_str("  ·  HDR → SDR");
             }
-            fit_text(&p, r, &quality, 13., Color32::WHITE);
+            fit_text(&p, content, &quality, 13., Color32::WHITE);
         } else {
-            text(&p, r.left(), r.center().y, &summary, 13., swatch().sub);
-        }
-        if m.size.0 > 0 && !viewer {
-            let info = "Podrobnosti";
+            fit_text(&p, content.with_max_x(r.right() - 150.), &summary, 13., c.sub);
             p.text(
                 r.right_center(),
                 Align2::RIGHT_CENTER,
-                info,
+                state,
                 FontId::proportional(13.),
-                swatch().accent,
+                tint,
             );
         }
         let [pack, read, upload, display, preview, present, _, _, busy] = crate::av1::timings();
@@ -127,9 +202,35 @@ impl BitWave {
         } else {
             format!("GPU · nahrání AV1 {upload} µs · převod {display} µs · HDR {present} µs")
         };
-        if ui.allocate_rect(r,Sense::click()).on_hover_cursor(CursorIcon::PointingHand).on_hover_text(format!("Kliknutím otevřete výkon videa.\n{label}\n{details}\n{gpu}\nFronta GPU {}/{} · zpracování {:.2} ms · obsazeno {busy}× od spuštění\nVynecháno ve frontách nebo při dekódování {}\nFPS a tok videa za poslední interval. RTT je doba odezvy spojení.\nU více spojení se ukazuje nejvyšší RTT a nejvyšší podíl ztracených odchozích paketů QUIC.",m.in_flight,m.limit,m.latency_us as f32/1000.,m.skipped)).clicked() {
-            self.open_tab(Tab::Performance);
-        }
+        let hit = ui.allocate_rect(r, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let hint = format!("Kvalita přenosu · {state}\n{advice}");
+        hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &hint));
+        let hit = hit.on_hover_text(hint);
+        context_menu::surface(ui, Popup::menu(&hit), 334., |ui| {
+            settings_ui::control_style(ui);
+            ui.spacing_mut().item_spacing.y = 6.;
+            ui.colored_label(tint, RichText::new(state).strong());
+            ui.label(advice);
+            ui.separator();
+            ui.label(&label);
+            if let Some(loss) = m.link.video_loss {
+                ui.label(format!("Vynechané snímky u diváků  {loss:.2} %"));
+            }
+            settings_ui::hint(ui, "RTT a ztráty odchozích paketů ukazují nejvyšší hodnoty v místnosti. Pomlčka značí chybějící měření.");
+            if m.size.0 > 0 {
+                settings_ui::hint(ui, &details);
+                settings_ui::hint(ui, &gpu);
+                settings_ui::hint(ui, &format!(
+                    "Fronta GPU {}/{} · {:.2} ms · obsazeno {busy}× od spuštění\nVynecháno ve frontách nebo při dekódování {}",
+                    m.in_flight, m.limit, m.latency_us as f32 / 1000., m.skipped
+                ));
+            }
+            ui.separator();
+            if context_menu::item(ui, Icon::Performance, "Výkon videa") {
+                ui.close();
+                self.open_tab(Tab::Performance);
+            }
+        });
     }
 
     pub(super) fn detached(&mut self, ctx: &Context) {

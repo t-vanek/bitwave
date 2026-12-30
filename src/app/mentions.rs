@@ -288,51 +288,41 @@ impl BitWave {
             .order(Order::Foreground)
             .movable(false)
             .show(ui.ctx(), |ui| {
-                let area =
-                    Rect::from_min_size(ui.min_rect().min, vec2(width, count as f32 * 33. + 38.));
-                ui.set_min_size(area.size());
-                panel(ui.painter(), area, 12, swatch().panel, swatch().border);
-                fit_text(
-                    ui.painter(),
-                    rect(area.left() + 14., area.top() + 5., width - 28., 24.),
-                    "Zmínky   ·   Enter doplní   ·   Esc zavře",
-                    12.,
-                    swatch().sub,
-                );
-                for i in start..start + count {
-                    let name = &choices.names[i];
-                    let r = rect(
-                        area.left() + 6.,
-                        area.top() + 29. + (i - start) as f32 * 33.,
-                        width - 12.,
-                        32.,
+                let frame = context_menu::frame(ui);
+                let inner = (width - frame.total_margin().sum().x).max(1.);
+                frame.show(ui, |ui| {
+                    context_menu::layout(ui, inner);
+                    ui.add(
+                        Label::new(
+                            RichText::new("Zmínky   ·   Enter doplní   ·   Esc zavře")
+                                .size(12.)
+                                .color(swatch().sub),
+                        )
+                        .truncate(),
                     );
-                    let response = ui
-                        .interact(r, ui.id().with(i), Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
-                    if response.hovered() || picker.selected.unwrap_or(0) == i {
-                        ui.painter().rect_filled(r, radius(7), swatch().selected);
-                    }
-                    let label = if name == EVERYONE {
-                        "@everyone  ·  Všichni v místnosti".into()
-                    } else {
-                        format!("@{name}")
-                    };
-                    fit_text(
-                        ui.painter(),
-                        r.shrink2(vec2(8., 0.)),
-                        &label,
-                        15.,
-                        if name == EVERYONE {
-                            swatch().accent
+                    ui.separator();
+                    for i in start..start + count {
+                        let name = &choices.names[i];
+                        let selected = picker.selected.unwrap_or(0) == i;
+                        let (glyph, label) = if name == EVERYONE {
+                            (Icon::Members, "@everyone  ·  Všichni v místnosti".into())
                         } else {
-                            swatch().text
-                        },
-                    );
-                    if response.clicked() {
-                        chosen = Some(i);
+                            (Icon::Person, format!("@{name}"))
+                        };
+                        let response = context_menu::action_row(ui, glyph, &label, selected, "");
+                        response.widget_info(|| {
+                            WidgetInfo::selected(
+                                WidgetType::Button,
+                                ui.is_enabled(),
+                                selected,
+                                &label,
+                            )
+                        });
+                        if response.clicked() {
+                            chosen = Some(i);
+                        }
                     }
-                }
+                });
             });
         if let Some(index) = chosen {
             self.insert_mention(ui, draft.id, &choices, index);

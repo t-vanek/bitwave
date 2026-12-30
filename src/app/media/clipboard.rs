@@ -1,7 +1,8 @@
 //! Clipboard contents are read only for an explicit paste into the active chat.
 //! Copy the data under the Windows clipboard lock, then decode off the UI thread.
-use super::{Rendered, Selected, picture};
+use super::{Rendered, Selected, giphy, picture};
 use anyhow::{Result, bail, ensure};
+use eframe::egui::{Context, Event};
 use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
@@ -16,7 +17,7 @@ use windows_sys::Win32::{
             IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
         },
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
-        Ole::{CF_DIB, CF_DIBV5, CF_HDROP},
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
         WindowsProgramming::{DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE},
     },
     UI::Shell::DragQueryFileW,
@@ -31,7 +32,7 @@ pub(in crate::app) fn take_shortcut() -> Option<u32> {
     (seq != 0).then_some(seq)
 }
 
-pub(super) fn sequence() -> u32 {
+pub(in crate::app) fn sequence() -> u32 {
     // SAFETY: no pointers, just a version token for a user-initiated read.
     unsafe { GetClipboardSequenceNumber() }
 }
@@ -40,6 +41,8 @@ enum Content {
     File(PathBuf),
     Png(Vec<u8>),
     Dib(Vec<u8>),
+    Encoded(Vec<u8>),
+    Giphy(giphy::Gif),
 }
 
 struct Open;
@@ -77,7 +80,105 @@ unsafe fn file_paths(drop: windows_sys::Win32::UI::Shell::HDROP) -> Result<Vec<P
     }
 }
 
-fn snapshot(expected: u32, files_only: bool) -> Result<Vec<Content>> {
+// SAFETY: invoked while the clipboard remains open. All data is copied
+// before closing it. No HGLOBAL or borrowed pointer crosses the thread boundary.
+unsafe fn block(kind: u32, limit: usize) -> Option<Vec<u8>> {
+    unsafe {
+        if kind == 0 || IsClipboardFormatAvailable(kind) == 0 {
+            return None;
+        }
+        let handle = GetClipboardData(kind);
+        if handle.is_null() {
+            return None;
+        }
+        let size = GlobalSize(handle);
+        if !(1..=limit).contains(&size) {
+            return None;
+        }
+        let data = GlobalLock(handle).cast::<u8>();
+        if data.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(data, size).to_vec();
+        GlobalUnlock(handle);
+        Some(bytes)
+    }
+}
+
+fn formats() -> &'static [u32; 7] {
+    static FORMATS: std::sync::OnceLock<[u32; 7]> = std::sync::OnceLock::new();
+    // SAFETY: each name is a static, terminated UTF-16 literal.
+    FORMATS.get_or_init(|| unsafe {
+        [
+            RegisterClipboardFormatW(windows_sys::w!("GIF")),
+            RegisterClipboardFormatW(windows_sys::w!("image/gif")),
+            RegisterClipboardFormatW(windows_sys::w!("image/webp")),
+            RegisterClipboardFormatW(windows_sys::w!("PNG")),
+            RegisterClipboardFormatW(windows_sys::w!("image/png")),
+            RegisterClipboardFormatW(windows_sys::w!("JFIF")),
+            RegisterClipboardFormatW(windows_sys::w!("image/jpeg")),
+        ]
+    })
+}
+
+fn media_fallback(text: &str, native: bool) -> bool {
+    let text = text.trim();
+    giphy::parse(text).is_some()
+        || (native
+            && (text.is_empty()
+                || (!text.contains(char::is_whitespace)
+                    && ["https://", "http://", "file:///"]
+                        .iter()
+                        .any(|prefix| text.starts_with(prefix)))))
+}
+
+// A bitmap often has a second representation as a text URL. Consume only
+// the redundant event, leaving ordinary text, rich selections and paths alone.
+pub(in crate::app) fn prefer_media(ctx: &Context, seq: u32) {
+    if seq == 0
+        || sequence() != seq
+        || !ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Paste(_))))
+    {
+        return;
+    }
+    let native = formats()
+        .iter()
+        .copied()
+        .chain([CF_HDROP.into(), CF_DIBV5.into(), CF_DIB.into()])
+        .any(|k| k != 0 && unsafe { IsClipboardFormatAvailable(k) } != 0);
+    ctx.input_mut(|i| {
+        if i.events
+            .iter()
+            .any(|e| matches!(e,Event::Paste(s) if !media_fallback(s,native)))
+        {
+            return;
+        }
+        i.events.retain(|e| !matches!(e, Event::Paste(_)));
+    });
+}
+
+fn html_gif(data: &[u8], system_input: bool) -> Result<Option<Content>> {
+    // GlobalSize can include uninitialized padding after the CF_HTML NUL.
+    let bytes = data.split(|&v| v == 0).next().unwrap_or_default();
+    if !bytes
+        .windows(9)
+        .any(|s| s.eq_ignore_ascii_case(b"giphy.com"))
+    {
+        return Ok(None);
+    }
+    if let Some(gif) = std::str::from_utf8(bytes).ok().and_then(giphy::fragment) {
+        return Ok(Some(Content::Giphy(gif)));
+    }
+    // The Windows GIF panel also provides a DIB poster. Substituting it
+    // would silently send a still image, with no way to recover the frames.
+    ensure!(
+        !system_input,
+        "Odkaz na GIF z panelu Windows nelze rozpoznat. Vlož odkaz z GIPHY nebo soubor GIF."
+    );
+    Ok(None)
+}
+
+fn snapshot(expected: u32) -> Result<Vec<Content>> {
     let mut attempts = 0;
     let _clipboard = loop {
         ensure!(!crate::net::media_blocked(), "Zařízení je uzamčeno.");
@@ -105,33 +206,48 @@ fn snapshot(expected: u32, files_only: bool) -> Result<Vec<Content>> {
                 .map(Content::File)
                 .collect());
         }
-        ensure!(
-            !files_only,
-            "V soukromé konverzaci vlož soubory z Průzkumníka."
-        );
-        let png = RegisterClipboardFormatW(windows_sys::w!("PNG"));
-        for format in [png, CF_DIBV5.into(), CF_DIB.into()] {
-            if format == 0 || IsClipboardFormatAvailable(format) == 0 {
-                continue;
+        let [gif, mime_gif, webp, png, mime_png, jfif, jpg] = *formats();
+        for kind in [gif, mime_gif, webp] {
+            if let Some(bytes) = block(kind, picture::IMPORT_LIMIT) {
+                return Ok(vec![Content::Encoded(bytes)]);
             }
-            let handle = GetClipboardData(format);
-            if handle.is_null() {
-                continue;
+        }
+        let plain = block(CF_UNICODETEXT.into(), 16384).and_then(|b| {
+            let units = b
+                .chunks_exact(2)
+                .map(|p| u16::from_le_bytes([p[0], p[1]]))
+                .take_while(|&v| v != 0)
+                .collect::<Vec<_>>();
+            String::from_utf16(&units).ok()
+        });
+        if let Some(gif) = plain.as_deref().and_then(giphy::parse) {
+            return Ok(vec![Content::Giphy(gif)]);
+        }
+        if plain.as_deref().is_none_or(|s| s.trim().is_empty())
+            && let Some(data) = block(
+                RegisterClipboardFormatW(windows_sys::w!("HTML Format")),
+                256 * 1024,
+            )
+        {
+            let system =
+                RegisterClipboardFormatW(windows_sys::w!("SystemInputDataTransferContent"));
+            if let Some(content) = html_gif(
+                &data,
+                system != 0 && IsClipboardFormatAvailable(system) != 0,
+            )? {
+                return Ok(vec![content]);
             }
-            let len = GlobalSize(handle);
-            ensure!(
-                (1..=64 * 1024 * 1024).contains(&len),
-                "Obrázek je prázdný nebo příliš velký. Vlož ho jako soubor."
-            );
-            let data = GlobalLock(handle).cast::<u8>();
-            ensure!(!data.is_null(), "Nelze přečíst obrázek ve schránce.");
-            let bytes = std::slice::from_raw_parts(data, len).to_vec();
-            GlobalUnlock(handle);
-            return Ok(vec![if format == png {
-                Content::Png(bytes)
-            } else {
-                Content::Dib(bytes)
-            }]);
+        }
+        for kind in [png, mime_png, jfif, jpg, CF_DIBV5.into(), CF_DIB.into()] {
+            if let Some(bytes) = block(kind, picture::IMPORT_LIMIT) {
+                return Ok(vec![if kind == png || kind == mime_png {
+                    Content::Png(bytes)
+                } else if kind == jpg || kind == jfif {
+                    Content::Encoded(bytes)
+                } else {
+                    Content::Dib(bytes)
+                }]);
+            }
         }
     }
     bail!("Zkopíruj obrázek nebo soubory z Průzkumníka.")
@@ -159,32 +275,36 @@ fn local_file(path: PathBuf) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(in crate::app) fn private_files(sequence: u32) -> Result<Vec<PathBuf>> {
-    snapshot(sequence, true)?
-        .into_iter()
-        .map(|content| match content {
-            Content::File(path) => local_file(path),
-            _ => bail!("Vyber soubory v Průzkumníku."),
-        })
-        .collect()
+fn local_image(bytes: Vec<u8>) -> Result<(Vec<u8>, picture::Picture)> {
+    let pic = picture::decode(&bytes)?;
+    Ok((bytes, pic))
 }
 
 fn prepare(content: Content) -> Result<Selected> {
-    let bytes = match content {
+    let giphy = matches!(content, Content::Giphy(_));
+    let (bytes, pic) = match content {
+        Content::Giphy(gif) => gif.load()?,
         Content::File(path) => return Selected::read(local_file(path)?),
-        Content::Png(bytes) => picture::clipboard_image(&bytes, false)?,
-        Content::Dib(bytes) => picture::clipboard_image(&bytes, true)?,
+        Content::Encoded(bytes) => local_image(picture::import(&bytes)?)?,
+        Content::Png(bytes) => local_image(picture::clipboard_image(&bytes, false)?)?,
+        Content::Dib(bytes) => local_image(picture::clipboard_image(&bytes, true)?)?,
     };
-    let pic = picture::decode(&bytes)?;
+    let name = if giphy {
+        "GIF z GIPHY"
+    } else if pic.frames.len() > 1 {
+        "GIF ze schránky"
+    } else {
+        "Obrázek ze schránky"
+    };
     Ok(Selected::Image {
         item: Rendered::new(Arc::new(bytes), Some(pic)),
         from_pixels: true,
-        name: "Obrázek ze schránky".into(),
+        name: name.into(),
     })
 }
 
-pub(super) fn read(sequence: u32, capacity: usize) -> Result<Vec<Selected>> {
-    super::prepare_many(snapshot(sequence, false)?, capacity, prepare)
+pub(in crate::app) fn read(sequence: u32, capacity: usize) -> Result<Vec<Selected>> {
+    super::prepare_many(snapshot(sequence)?, capacity, prepare)
 }
 
 #[cfg(test)]
@@ -289,6 +409,160 @@ mod tests {
         assert!(!item.bytes.ends_with(b"unrelated data"));
         assert_eq!(&item.pic.unwrap().frames[0].pixels[..4], &[1, 150, 25, 100]);
         assert!(prepare(Content::Png(b"not an image".to_vec())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn windows_gif_html_takes_priority_over_the_bitmap_poster() -> Result<()> {
+        let expected = giphy::parse("https://giphy.com/embed/ABC123").unwrap();
+        let image = format!(
+            "<DIV><span><IMG\n width=100 SRC=\"https://media3.giphy.com/media/v1.{}==/ABC123/200.gif?cid=1&amp;rid=200.gif\" alt=\"A &gt; B\"></span><br></DIV>",
+            "x".repeat(155)
+        );
+        let header = |a, b| {
+            format!("Version:1.0\r\nStartFragment:{a:010}\r\nEndFragment:{b:010}\r\n<html><body>Ž")
+        };
+        let start = header(0, 0).len();
+        for html in [
+            format!(
+                "{}{}z</body></html>",
+                header(start, start + image.len()),
+                image
+            ),
+            format!("<html><body><!--StartFragment -->{image}<!--EndFragment --></body></html>"),
+            format!("<html><body><!--StartFragment-->{image}<!--EndFragment--></body></html>"),
+            format!("<html><body>{image}</body></html>"),
+        ] {
+            let mut padded = html.into_bytes();
+            padded.extend([0, 0xff, 0xfa]);
+            let Some(Content::Giphy(gif)) = html_gif(&padded, true)? else {
+                panic!("fell through to DIB")
+            };
+            assert_eq!(gif, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_panel_gifs_are_not_sent_as_bitmaps_and_normal_selections_are_ignored() -> Result<()>
+    {
+        let one = "<img src='https://media.giphy.com/media/ABC123/giphy.gif'>";
+        for markup in [
+            format!("{one}{one}"),
+            format!("{one} text"),
+            format!("<script>1</script>{one}"),
+            format!("<span hidden>{one}</span>"),
+            format!("<a href='https://example.org'>{one}</a>"),
+            "<img src='https://media.giphy.com.example.org/media/ABC123/200.gif'>".into(),
+            "<img src='http://media.giphy.com/media/ABC123/giphy.gif'>".into(),
+            "<img src='https://media.giphy.com/unknown'>".into(),
+        ] {
+            assert!(html_gif(markup.as_bytes(), true).is_err());
+            assert!(html_gif(markup.as_bytes(), false)?.is_none());
+        }
+        assert!(html_gif(b"<img src='https://example.org/sample.gif'>", true)?.is_none());
+        assert!(html_gif(b"<img src='file:///still.png'>\0giphy.com", true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn draft_animates_but_stops_after_leaving_view_and_keeps_the_wire_gif() -> Result<()> {
+        let Selected::Image { mut item, name, .. } =
+            prepare(Content::Encoded(picture::fixture(true)))?.compact()
+        else {
+            panic!()
+        };
+        assert_eq!(name, "GIF ze schránky");
+        assert_eq!(item.pic.as_ref().unwrap().frames.len(), 2);
+        let ctx = Context::default();
+        let draw = |item: &mut Rendered, visible: bool| {
+            item.next = std::time::Instant::now();
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let r = Rect::from_min_size(Pos2::new(30., 30.), vec2(62., 64.));
+                    if !visible {
+                        ui.set_clip_rect(Rect::from_min_size(Pos2::ZERO, vec2(12., 12.)));
+                    }
+                    item.paint_draft(ui, r, true);
+                });
+            });
+        };
+        draw(&mut item, true);
+        assert_eq!(item.frame, 0);
+        draw(&mut item, true);
+        assert_eq!(item.frame, 1);
+        draw(&mut item, false);
+        draw(&mut item, true);
+        assert!(item.manual);
+        assert_eq!(item.frame, 1);
+        assert_eq!(picture::decode(&item.bytes)?.frames.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn gif_clipboard_and_local_formats_keep_pixels_without_turning_into_files() -> Result<()> {
+        let Selected::Image { item, .. } = prepare(Content::Encoded(picture::fixture(true)))?
+        else {
+            panic!()
+        };
+        let frames = item.pic.unwrap().frames;
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].delay, 90);
+        assert_ne!(frames[0].pixels, frames[1].pixels);
+        for fmt in [
+            image::ImageFormat::Bmp,
+            image::ImageFormat::WebP,
+            image::ImageFormat::Jpeg,
+        ] {
+            let mut out = Cursor::new(Vec::new());
+            image::RgbImage::new(14, 9).write_to(&mut out, fmt)?;
+            let Selected::Image { item, .. } = prepare(Content::Encoded(out.into_inner()))? else {
+                panic!()
+            };
+            assert_eq!(item.pic.unwrap().size, [14, 9]);
+        }
+        assert!(!media_fallback("https://example.com/image.jpg", false));
+        assert!(media_fallback(
+            "https://media.giphy.com/media/ABC123/giphy.gif",
+            false
+        ));
+        assert!(media_fallback("https://example.com/image.jpg", true));
+        assert!(!media_fallback(
+            "Běžný text i s odkazem https://giphy.com/gifs/abc",
+            true
+        ));
+        assert!(!media_fallback(r"C:\text.jpg", true));
+        Ok(())
+    }
+
+    #[test]
+    fn long_clipboard_gif_stays_animated_and_preserves_playback_time() -> Result<()> {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = image::codecs::gif::GifEncoder::new(&mut bytes);
+            for n in 0..200u8 {
+                let pixels = image::RgbaImage::from_pixel(144, 80, image::Rgba([n, 110, 220, 255]));
+                enc.encode_frame(image::Frame::from_parts(
+                    pixels,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(90, 1),
+                ))?;
+            }
+        }
+        let Selected::Image { item, .. } = prepare(Content::Encoded(bytes))?.compact() else {
+            panic!()
+        };
+        let draft = item.pic.unwrap();
+        assert_eq!(draft.size, [72, 40]);
+        let frames = draft.frames;
+        assert!(frames.iter().all(|f| f.pixels.len() == 72 * 40 * 4));
+        let sent = picture::decode(&item.bytes)?;
+        assert_eq!(sent.size, [144, 80]);
+        assert!(sent.frames.len() > frames.len());
+        assert_eq!(sent.frames.iter().map(|f| f.delay).sum::<u64>(), 18000);
+        assert!((2..=32).contains(&frames.len()));
+        assert_eq!(frames.iter().map(|f| f.delay).sum::<u64>(), 18000);
         Ok(())
     }
 

@@ -3,6 +3,8 @@ use super::*;
 use crate::net::custom::Slot;
 use personal::Section;
 
+const NAME_ERROR: &str = "Seznam a připojení · zadej název (1–24 znaků).";
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
     Page(Section),
@@ -16,11 +18,54 @@ impl Section {
     }
 }
 
+// Prefer the visible page name to a passing mention in its search terms.
+// For multi-word queries the weakest match determines the rank.
+fn search_rank(query: &str, title: &str, terms: &str) -> Option<u8> {
+    let title = settings_nav::fold(title);
+    if title == query {
+        return Some(0);
+    }
+    if title.starts_with(query) {
+        return Some(1);
+    }
+    let terms = settings_nav::fold(terms);
+    let mut rank = 2;
+    for word in query.split_whitespace() {
+        let score = if title.split_whitespace().any(|part| part.starts_with(word)) {
+            2
+        } else if terms.split_whitespace().any(|part| part == word) {
+            3
+        } else if terms.split_whitespace().any(|part| part.starts_with(word)) {
+            4
+        } else if title.contains(word) || terms.contains(word) {
+            5
+        } else {
+            return None;
+        };
+        rank = rank.max(score);
+    }
+    Some(rank)
+}
+
+#[test]
+fn room_search_prioritizes_titles_then_whole_keywords() {
+    let rank = |title, terms| search_rank("zvuk", title, terms).unwrap();
+    assert!(rank("Zvuk", "") < rank("Zvukové pozadí", ""));
+    assert!(rank("Zvukové pozadí", "") < rank("Emoji a zvuky", ""));
+    assert!(rank("Emoji a zvuky", "") < rank("Hovor", "mikrofon zvuk"));
+    assert!(rank("Hovor", "mikrofon zvuk") < rank("Oznámení", "zvuky tón"));
+    assert!(search_rank("zvuk hovor", "Hovor", "mikrofon zvuk").is_some());
+    assert!(search_rank("zvuk hovor", "Zvukové pozadí", "atmosféra").is_none());
+}
+
 impl BitWave {
     pub(super) fn room_dirty(&mut self) -> bool {
         let e = &self.preferences.editor;
         if e.section == Section::Shared {
-            return self.my_room_key().is_some_and(|me| e.studio.busy(me));
+            return self.my_room_key().is_some_and(|me| {
+                e.studio.busy(me)
+                    || (e.studio.active(me) == Some(Slot::Profile(me)) && self.badge_dirty())
+            });
         }
         if e.section == Section::Access {
             return self.access.edit.unsaved();
@@ -39,7 +84,7 @@ impl BitWave {
     fn room_waiting(&self) -> bool {
         let e = &self.preferences.editor;
         match e.section {
-            Section::Shared => e.studio.waiting(),
+            Section::Shared => e.studio.waiting() || self.find.rooms.portrait.busy(),
             Section::Access => self.access.edit.pending(),
             _ => e.image.busy() || (e.detached.is_none() && self.find.rooms.portrait.busy()),
         }
@@ -49,6 +94,7 @@ impl BitWave {
         if self.room_waiting() || self.preferences.editor.confirm.is_some() {
             return;
         }
+        self.effects.preview = false;
         let current = self.preferences.editor.section;
         // Local pages share a single draft and one Save operation.
         if let Action::Page(to) = action
@@ -74,7 +120,9 @@ impl BitWave {
         if current == Section::Access {
             self.access.edit = Default::default();
         }
-        if !matches!(action, Action::Card(_) | Action::Page(Section::Access)) {
+        if !matches!(action, Action::Card(_) | Action::Page(Section::Access))
+            || matches!(action, Action::Card(Slot::Profile(_)))
+        {
             self.prepare_room();
         }
         let e = &mut self.preferences.editor;
@@ -101,26 +149,41 @@ impl BitWave {
         let Some(action) = self.preferences.editor.confirm else {
             return;
         };
+        let mut save = false;
         let mut discard = false;
         let mut cancel = false;
         let m = window_modal(Id::new(("discard-room", self.tab_id)), 22).show(ctx, |ui| {
-            settings_ui::style(ui);
-            ui.set_width(396.);
-            ui.heading("Zahodit neuložené změny?");
+            settings_ui::control_style(ui);
+            ui.set_width(486.);
+            ui.heading("Neuložené změny");
             ui.label(if self.preferences.editor.section.local() {
-                "Přijdeš o rozepsané změny ve všech částech „Jen pro mě“."
+                "Uložením nebo zahozením ovlivníš všechny úpravy v části „Jen pro mě“."
             } else {
                 "Rozepsané změny na této stránce se ztratí. Ostatním členům se nic neodešle."
             });
             ui.add_space(8.);
             ui.horizontal(|ui| {
-                cancel = ui.button("Pokračovat v úpravách").clicked();
+                cancel = ui.action_button("Pokračovat v úpravách").clicked();
+                if self.preferences.editor.section.local() && action != Action::Reset {
+                    save = ui
+                        .add_enabled(
+                            !self.invalid_local_name(),
+                            controls::secondary("Uložit a pokračovat"),
+                        )
+                        .on_disabled_hover_text(NAME_ERROR)
+                        .clicked();
+                }
                 discard = ui
-                    .button(RichText::new("Ano, zahodit").color(ROSE))
+                    .action_button(RichText::new("Ano, zahodit").color(ROSE))
                     .clicked();
             });
         });
-        if discard || cancel || m.should_close() {
+        if save {
+            self.preferences.editor.confirm = None;
+            if self.save_local_settings() {
+                self.apply_room_action(action);
+            }
+        } else if discard || cancel || m.should_close() {
             self.preferences.editor.confirm = None;
             if discard {
                 self.apply_room_action(action);
@@ -128,7 +191,7 @@ impl BitWave {
         }
     }
 
-    pub(super) fn room_navigation(&mut self, ui: &mut Ui, body: &mut Rect) {
+    pub(super) fn room_navigation(&mut self, ui: &mut Ui, body: &mut Rect, submit: bool) {
         use self::Action::{Card, Page};
         let e = &self.preferences.editor;
         let key = self.my_room_key();
@@ -147,23 +210,77 @@ impl BitWave {
         };
         let detached = e.detached.is_some();
         let managed = self.media.board.owner().is_some();
-        let side = body.with_max_x(body.left() + if body.width() < 885. { 182. } else { 210. });
-        body.min.x = side.right() + 15.;
+        let filter = settings_nav::fold(self.preferences.nav.query.trim());
+        let searching = !filter.is_empty();
         let c = swatch();
-        ui.painter()
-            .vline(side.right(), side.y_range(), Stroke::new(1_f32, c.border));
+        // Search replaces the editor without navigating away from its draft.
+        let side = if searching {
+            *body
+        } else {
+            let side = body.with_max_x(body.left() + if body.width() < 885. { 182. } else { 210. });
+            body.min.x = side.right() + 15.;
+            ui.painter()
+                .vline(side.right(), side.y_range(), Stroke::new(1_f32, c.border));
+            side
+        };
         let mut nav = ui.new_child(UiBuilder::new().max_rect(side).id_salt("room-nav"));
         if self.room_waiting() {
             nav.disable();
         }
         let step = ((side.height() - 55.) / 14.).floor().clamp(24., 40.);
         let mut pick = None;
+        let mut hits = Vec::new();
         ScrollArea::vertical()
-            .id_salt("sections")
+            .id_salt(("sections", searching))
             .max_height(side.height())
             .show(&mut nav, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.;
-                let mut item = |title: &str, entry: Option<(Action, Icon)>| {
+                if searching {
+                    ui.set_width(side.width() - 12.);
+                    settings_ui::heading(ui, "Výsledky hledání");
+                } else {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                }
+                let mut group = "";
+                let mut item = |title: &'static str, entry: Option<(Action, Icon)>| {
+                    if searching {
+                        let Some((action, glyph)) = entry else {
+                            group = title;
+                            return;
+                        };
+                        let terms = match title {
+                            "Seznam a připojení" => {
+                                "název značka oblíbená oblíbené připnout po restartu obnovit automatické připojení přeposílání sítě data p2p relay dht nat textové zkratky"
+                            }
+                            "Můj vzhled" => {
+                                "obrázek ikona motiv barvy vzor pozadí zvýraznění animace omezit pohyb kompaktní zprávy jas krytí společný vzhled uvítání"
+                            }
+                            "Hovor" => {
+                                "mikrofon hluk ruch šum ozvěna ozvěny zvuk potlačení citlivost hlasitost push to talk ptt automaticky připojit k poslechu prostorový rnnoise"
+                            }
+                            "Oznámení" => {
+                                "náhled zprávy ztišit vyzvánění zvuky hlasitost tón zmínky odpovědi příchody odchody"
+                            }
+                            "Zvukové pozadí" => "zvuky členů ztišit hlasitost ticho atmosféra ukázka",
+                            "Video" => {
+                                "sdílení obrazovky fps snímky rozlišení monitor datový tok bitrate hdr av1 enkodér encoder kodek gpu cpu d3d12va nvenc amf qsv barvy obraz v obraze pip plovoucí okno"
+                            }
+                            "Přístup" => {
+                                "soukromí heslo pozvánka šifrování bezpečnost zabezpečení historie vstup veřejná soukromá"
+                            }
+                            "Jméno a avatar" => "přezdívka profil obrázek",
+                            "Můj profil" => "jméno avatar obrázek přezdívka banner o mně barva zvuk vstupu",
+                            "Vzhled místnosti" => "ikona název banner značka záhlaví motiv barva vzor záře zvuk",
+                            "Uvítání" => "pravidla popis pozadí pozvánky",
+                            "Pozadí chatu" => "obrázek tapeta konverzace",
+                            "Emoji a zvuky" => "samolepky smajlíky obrázek vlastní wav",
+                            "Role a práva" => "oprávnění přiřazení členů správa sdílení obrazovky výchozí",
+                            _ => "",
+                        };
+                        if let Some(rank) = search_rank(&filter, title, terms) {
+                            hits.push((rank, group, title, glyph, action));
+                        }
+                        return;
+                    }
                     let (r, hit) = ui.allocate_exact_size(
                         vec2(side.width() - 9., if entry.is_some() { step } else { 27. }),
                         if entry.is_some() {
@@ -216,42 +333,63 @@ impl BitWave {
                 };
                 item("Jen pro mě", None);
                 if !detached {
-                    item("Můj seznam", Some((Page(Section::General), Icon::Folder)));
+                    item(
+                        "Seznam a připojení",
+                        Some((Page(Section::General), Icon::Folder)),
+                    );
                 }
                 for (s, label, glyph) in [
                     (Section::Look, "Můj vzhled", Icon::Image),
                     (Section::Alerts, "Oznámení", Icon::Bell),
                     (Section::Audio, "Hovor", Icon::Phone),
-                    (Section::Ambient, "Zvukové pozadí", Icon::Speaker),
+                    (Section::Ambient, "Zvukové pozadí", Icon::Wave),
                     (Section::Video, "Video", Icon::Display),
                 ] {
                     item(label, Some((Page(s), glyph)));
                 }
-                if detached {
+                if !detached {
+                    item("Pro členy místnosti", None);
+                    if let Some(me) = key {
+                        item("Můj profil", Some((Card(Slot::Profile(me)), Icon::Person)));
+                        if managed {
+                            item(
+                                "Vzhled místnosti",
+                                Some((Card(Slot::Style), Icon::Settings)),
+                            );
+                            item("Uvítání", Some((Card(Slot::Welcome), Icon::Chat)));
+                            item("Pozadí chatu", Some((Card(Slot::Wall), Icon::Image)));
+                            item("Emoji a zvuky", Some((Card(Slot::Pack), Icon::Smile)));
+                            item("Role a práva", Some((Card(Slot::Policy), Icon::Shield)));
+                        }
+                    } else {
+                        item("Jméno a avatar", Some((Page(Section::Badge), Icon::Edit)));
+                    }
+                    item("Přístup", Some((Page(Section::Access), Icon::Network)));
+                }
+                if !searching {
                     return;
                 }
-                item("Pro členy místnosti", None);
-                item("Jméno a avatar", Some((Page(Section::Badge), Icon::Edit)));
-                if let Some(me) = key {
-                    item(
-                        "Profil a banner",
-                        Some((Card(Slot::Profile(me)), Icon::Members)),
-                    );
-                    if managed {
-                        item(
-                            "Vzhled místnosti",
-                            Some((Card(Slot::Style), Icon::Settings)),
-                        );
-                        item("Uvítání", Some((Card(Slot::Welcome), Icon::Chat)));
-                        item("Pozadí chatu", Some((Card(Slot::Wall), Icon::Image)));
-                        item("Emoji a zvuky", Some((Card(Slot::Pack), Icon::Smile)));
-                        item("Role a práva", Some((Card(Slot::Policy), Icon::Shield)));
+                let Some(&(_, first_group, ..)) = hits.first() else {
+                    settings_nav::no_results(ui);
+                    return;
+                };
+                // Keep scope apparent even when ranked results alternate between groups.
+                let mixed = hits.iter().any(|row| row.1 != first_group);
+                if !mixed {
+                    settings_ui::heading(ui, first_group);
+                }
+                hits.sort_by_key(|row| row.0);
+                for (i, (_, group, title, glyph, action)) in hits.into_iter().enumerate() {
+                    if settings_nav::search_result(ui, title, glyph, mixed.then_some(group), submit && i == 0) {
+                        pick = Some(action);
                     }
                 }
-                item("Přístup", Some((Page(Section::Access), Icon::Network)));
             });
         if let Some(action) = pick {
-            self.request_room_action(action);
+            self.preferences.nav.query.clear();
+            if Some(action) != current {
+                self.request_room_action(action);
+            }
         }
     }
 
@@ -259,7 +397,20 @@ impl BitWave {
         let dirty = self.room_dirty();
         let waiting = self.room_waiting();
         let e = &self.preferences.editor;
-        let status = if waiting {
+        let status = if !dirty
+            && e.section.local()
+            && self
+                .preferences
+                .nav
+                .saved
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+        {
+            if self.find.ephemeral && e.detached.is_none() {
+                "Použito pro tuto návštěvu"
+            } else {
+                "Uloženo · jen pro mě"
+            }
+        } else if waiting {
             "Probíhá zpracování…"
         } else if e.section == Section::Shared {
             if e.studio.done && !dirty {
@@ -279,7 +430,7 @@ impl BitWave {
             if dirty {
                 "Neuložené změny přístupu"
             } else {
-                "Zabezpečení a pravidla vstupu"
+                ""
             }
         } else if e.section == Section::Badge {
             match (dirty, self.find.ephemeral) {
@@ -305,18 +456,35 @@ impl BitWave {
         } else {
             "Bez změn · jen pro mě"
         };
-        let (msg, color) = e
-            .error
-            .as_deref()
-            .map_or((status, swatch().sub), |err| (err, ROSE));
-        ui.add_sized(
-            [ui.available_width() - 300., 32.],
-            Label::new(RichText::new(msg).color(color).size(14.)).truncate(),
-        )
-        .on_hover_text(msg);
+        let size = [ui.available_width() - 300., 32.];
+        if e.section.local() && self.invalid_local_name() {
+            let link = RichText::new(NAME_ERROR).color(ROSE).size(14.).underline();
+            if ui
+                .add_enabled(!waiting, |ui: &mut Ui| {
+                    settings_ui::error_link(ui, size, link)
+                })
+                .on_hover_text("Opravit název na kartě Seznam a připojení")
+                .clicked()
+            {
+                self.preferences.nav.query.clear();
+                self.preferences.nav.focus = Some("");
+                self.request_room_action(Action::Page(Section::General));
+            }
+        } else if let Some(error) = e.error.as_deref() {
+            settings_ui::save_error(ui, size, error, error);
+        } else if !status.is_empty() {
+            ui.add_sized(
+                size,
+                Label::new(RichText::new(status).color(swatch().sub).size(14.)).truncate(),
+            )
+            .on_hover_text(status);
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if self.preferences.editor.section == Section::Access {
-                if ui.add_enabled(!waiting, Button::new("Zavřít")).clicked() {
+                if ui
+                    .add_enabled(!waiting, controls::secondary("Zavřít"))
+                    .clicked()
+                {
                     self.request_room_action(Action::Close);
                 }
             } else {

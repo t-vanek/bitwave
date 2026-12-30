@@ -104,19 +104,18 @@ impl Options {
     pub(super) fn settings(&mut self, ui: &mut Ui, book: &mut Book) {
         use settings_ui::{card, heading, hint, switch};
         card(ui, |ui| {
-            heading(ui, "Pravopis");
             switch(ui, &mut self.enabled, "Kontrola pravopisu");
             hint(
                 ui,
-                "Čeština · offline. Návrhy otevřeš pravým tlačítkem nebo přes Ctrl + mezerník. Šipkami vyber opravu, Enter ji použije a Esc nabídku zavře.",
+                "Čeština · offline. Návrhy otevřeš pravým tlačítkem nebo přes Ctrl + mezerník.",
             );
             ui.add_enabled_ui(self.enabled, |ui| {
                 switch(ui,&mut self.accents,"Kontrola diakritiky");
                 switch(ui,&mut self.typos,"Návrhy oprav překlepů");
                 ui.horizontal_wrapped(|ui|{
                     ui.label("Rozložení klávesnice");
-                    ui.selectable_value(&mut self.qwerty,false,"QWERTZ");
-                    ui.selectable_value(&mut self.qwerty,true,"QWERTY");
+                    settings_ui::choose(ui, &mut self.qwerty,false,"QWERTZ");
+                    settings_ui::choose(ui, &mut self.qwerty,true,"QWERTY");
                 });
                 hint(ui,"Modrá vlnovka značí diakritiku, červená neznámé slovo.");
                 ui.separator();
@@ -137,8 +136,8 @@ impl Options {
                 switch(ui, &mut self.suggestions, "Lišta návrhů a oprav při psaní");
                 ui.add_enabled_ui(self.suggestions, |ui| {
                     ui.horizontal_wrapped(|ui|{
-                        ui.selectable_value(&mut self.smart,false,"Základní");
-                        ui.selectable_value(&mut self.smart,true,"Chytrý");
+                        settings_ui::choose(ui, &mut self.smart,false,"Základní");
+                        settings_ui::choose(ui, &mut self.smart,true,"Chytrý");
                     });
                     hint(ui,"Základní režim nabízí slova a opravy. Chytrý přidává česká pravidla a běžné obraty bez AI.");
                     switch(ui,&mut self.words,"Doplňovat slova");
@@ -153,8 +152,8 @@ impl Options {
                     });
                     switch(ui,&mut self.ghost,"Ukázat pokračování za kurzorem");
                     switch(ui,&mut self.motion,"Animovat výběr návrhu");
-                    ui.add(Slider::new(&mut self.limit,1..=3).text("Počet návrhů"));
-                    ui.add(Slider::new(&mut self.delay_ms,0..=400).step_by(10.).suffix(" ms").text("Prodleva"));
+                    settings_ui::slider_row(ui, "Počet návrhů", Slider::new(&mut self.limit,1..=3));
+                    settings_ui::slider_row(ui, "Prodleva", Slider::new(&mut self.delay_ms,0..=400).step_by(10.).suffix(" ms"));
                     hint(ui,"↑ a ↓ vybírají návrh. Alt + 1 až 3 přijme viditelný návrh. Skrytou volbu nejprve zobrazí. Tab doplní vše, Ctrl + → jedno slovo věty. Esc skryje návrh, Ctrl + mezerník jej vyvolá nebo otevře opravy. Ctrl + Z vrátí změnu.");
                 });
             });

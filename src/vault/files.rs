@@ -22,7 +22,7 @@ fn check(attributes: u32, links: u32, directory: bool) -> Result<()> {
     Ok(())
 }
 
-fn checked_open(path: &Path, directory: bool) -> Result<File> {
+pub(crate) fn checked_open(path: &Path, directory: bool) -> Result<File> {
     // Open the entry itself, including when it is a junction or symlink.
     // Keep parent directories open without delete sharing during the walk.
     let file = OpenOptions::new()
@@ -103,6 +103,8 @@ mod tests {
             "friends/user.dpapi",
             "tcp-relays.dpapi",
             "klipy.dpapi",
+            "gif-cache/00.dpapi",
+            "gif-cache/index.dpapi",
             "spelling.dpapi",
             "compose.dpapi",
             "epochs/key.dpapi",

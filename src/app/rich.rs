@@ -39,10 +39,14 @@ impl Options {
     pub fn settings(&mut self, ui: &mut Ui) {
         use settings_ui::{card, heading, hint, switch};
         card(ui, |ui| {
-            heading(ui, "Formátování ve všech chatech");
+            heading(ui, "Vkládání a rozpoznávání");
             switch(ui, &mut self.preserve, "Zachovat formátování při vložení");
             switch(ui, &mut self.markdown, "Automaticky rozpoznávat Markdown");
             switch(ui, &mut self.code, "Automaticky rozpoznávat kód");
+            switch(ui, &mut self.indent, "Zachovat mezery a odsazení");
+            switch(ui, &mut self.tables, "Automaticky rozpoznávat tabulky");
+            ui.separator();
+            heading(ui, "Nástroje editoru");
             switch(ui, &mut self.syntax, "Zvýraznění syntaxe");
             switch(
                 ui,
@@ -54,9 +58,10 @@ impl Options {
                 &mut self.pin_tools,
                 "Trvale zobrazovat lištu formátování v editoru",
             );
-            switch(ui, &mut self.indent, "Zachovat mezery a odsazení");
-            switch(ui, &mut self.tables, "Automaticky rozpoznávat tabulky");
+
             switch(ui, &mut self.preview, "Živý náhled formátování");
+            ui.separator();
+            heading(ui, "Zobrazení zpráv");
             switch(
                 ui,
                 &mut self.fold,
@@ -160,9 +165,137 @@ fn address(raw: &str) -> Option<reqwest::Url> {
     (url.host_str().is_some() && url.username().is_empty() && url.password().is_none())
         .then_some(url)
 }
+// The cache belongs to one open conversation. Keep geometry only while the
+// message remains in the current page. Selection, folding and receipts stay live.
+#[derive(Default)]
+pub(super) struct Layouts {
+    entries: std::collections::HashMap<Id, Entry>,
+    atlas: Option<Arc<Galley>>,
+    style: Option<Id>,
+    bytes: usize,
+    generation: u64,
+    hits: u64,
+    misses: u64,
+}
+
+struct Entry {
+    source: Box<str>,
+    base: Document,
+    color: Color32,
+    signed: bool,
+    revealed: bool,
+    generation: u64,
+}
+
+impl Layouts {
+    pub fn begin(&mut self, ui: &Ui) {
+        let s = swatch();
+        let style = Id::new((
+            s.text,
+            s.sub,
+            s.input,
+            s.accent,
+            s.message_size.to_bits(),
+            s.line_spacing.to_bits(),
+            ui.ctx().pixels_per_point().to_bits(),
+            &ui.style().text_styles[&TextStyle::Heading].family,
+        ));
+        // A galley contains UVs in egui's font atlas. egui retains a job used
+        // every pass but replaces its Arc when rebuilding fonts or the atlas.
+        let atlas =
+            ui.painter()
+                .layout_no_wrap("Aa".into(), FontId::proportional(14.), Color32::WHITE);
+        if self.style != Some(style)
+            || self
+                .atlas
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, &atlas))
+        {
+            self.entries.clear();
+            self.bytes = 0;
+            self.style = Some(style);
+            self.atlas = Some(atlas);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    pub fn finish(&mut self, ui: &Ui, start: Instant) {
+        self.entries.retain(|_, entry| {
+            let keep = entry.generation == self.generation;
+            if !keep {
+                self.bytes -= entry.source.len();
+            }
+            keep
+        });
+        super::chat_render::record_layout(ui, self.hits, self.misses, start.elapsed());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn get(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        raw: &str,
+        color: Color32,
+        width: f32,
+        opts: Options,
+        signed: bool,
+    ) -> Document {
+        let width = width.max(32.);
+        if let Some(e) = self.entries.get_mut(&id) {
+            if e.base.max_width == width
+                && e.color == color
+                && e.signed == signed
+                && e.base.opts == opts
+                && e.source.as_ref() == raw
+                && (!e.base.spoilers || e.revealed == revealed(ui, id))
+                && e.base.blocks.iter().enumerate().all(|(i, b)| match b {
+                    Block::Code(c) => c.current(ui, id.with(i)),
+                    _ => true,
+                })
+            {
+                self.hits += 1;
+                e.generation = self.generation;
+                return e.base.clone();
+            }
+            self.bytes -= e.source.len();
+            self.entries.remove(&id);
+        }
+        self.misses += 1;
+        let doc = Document::new(ui, id, raw, color, width, opts, signed);
+        // Keep pathological pastes out of the long-lived galley set.
+        if self.entries.len() < 96
+            && raw.len() <= 8192
+            && self.bytes + raw.len() <= 64 * 1024
+            && doc.blocks.len() <= 96
+        {
+            self.bytes += raw.len();
+            self.entries.insert(
+                id,
+                Entry {
+                    source: raw.into(),
+                    color,
+                    signed,
+                    revealed: doc.spoilers && revealed(ui, id),
+                    base: doc.clone(),
+                    generation: self.generation,
+                },
+            );
+        }
+        doc
+    }
+}
+
+fn revealed(ui: &Ui, id: Id) -> bool {
+    ui.data(|d| d.get_temp::<bool>(id.with("reveal")).unwrap_or_default())
+}
+
+#[derive(Clone)]
 pub(super) struct Document {
     id: Id,
-    blocks: Vec<Block>,
+    blocks: Arc<[Block]>,
     bounds: Vec2,
     card: Option<reqwest::Url>,
     show_card: bool,
@@ -197,7 +330,7 @@ impl Document {
             let g = ui.painter().layout_job(job);
             Self {
                 id,
-                blocks: vec![Block::Text(g.clone())],
+                blocks: Arc::from([Block::Text(g.clone())]),
                 bounds: g.size(),
                 card: address(raw),
                 show_card: false,
@@ -228,7 +361,7 @@ impl Document {
         };
         let mut spoilers = false;
         let mut concealed = false;
-        let reveal = ui.data(|d| d.get_temp::<bool>(id.with("reveal")).unwrap_or_default());
+        let reveal = revealed(ui, id);
         let mut link = None;
         let mut cells = 0;
         let mut previous = None;
@@ -493,7 +626,7 @@ impl Document {
         }
         Self {
             id,
-            blocks,
+            blocks: blocks.into(),
             bounds,
             card: address(raw),
             show_card: false,
@@ -564,7 +697,12 @@ impl Document {
             hit.widget_info(|| {
                 WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Sbalit zprávu")
             });
-            let c = if hit.hovered() {
+            let (fill, border) =
+                controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
+            ui.painter()
+                .rect(r, 5, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
+            controls::reveal(ui.painter(), &hit, r);
+            let c = if hit.hovered() || hit.has_focus() {
                 swatch().accent
             } else {
                 swatch().sub
@@ -647,7 +785,7 @@ impl Document {
             if ui
                 .place(
                     rect(at.x, y + 2., self.bounds.x.min(138.), 24.),
-                    Button::new(if visible {
+                    controls::secondary(if visible {
                         "Skrýt spoiler"
                     } else {
                         "Zobrazit spoiler"
@@ -720,6 +858,62 @@ impl Document {
             actions,
         )
     }
+}
+
+#[test]
+fn chat_layout_identity_and_retention() {
+    let ctx = Context::default();
+    let mut cache = Layouts::default();
+    let id = Id::new("cached");
+    let run =
+        |cache: &mut Layouts, raw: &str, width: f32, opts: Options, signed: bool, dpi: f32| {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(dpi);
+            let _ = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    cache.begin(ui);
+                    let _ = cache.get(ui, id, raw, Color32::WHITE, width, opts, signed);
+                    cache.finish(ui, Instant::now());
+                });
+            });
+            cache.hits
+        };
+    let text = "**Tajné** ||schovat||";
+    let opts = Options::default();
+    assert_eq!(run(&mut cache, text, 317., opts, true, 1.), 0);
+    assert_eq!(run(&mut cache, text, 317., opts, true, 1.), 1);
+    ctx.data_mut(|d| d.insert_temp(id.with("reveal"), true));
+    assert_eq!(run(&mut cache, text, 317., opts, true, 1.), 0);
+    assert_eq!(run(&mut cache, text, 201., opts, true, 1.), 0);
+    assert_eq!(run(&mut cache, text, 201., opts, true, 1.5), 0);
+    assert_eq!(run(&mut cache, text, 201., opts, false, 1.5), 0);
+    assert_eq!(run(&mut cache, "upraveno", 201., opts, false, 1.5), 0);
+    assert_eq!(run(&mut cache, "upraveno", 201., opts, false, 1.5), 1);
+    assert_eq!(
+        run(
+            &mut cache,
+            "upraveno",
+            201.,
+            Options {
+                syntax: false,
+                ..opts
+            },
+            false,
+            1.5
+        ),
+        0
+    );
+    let code = format!("```rust\n{}```", "let x = 1;\n".repeat(40));
+    assert_eq!(run(&mut cache, &code, 201., opts, true, 1.5), 0);
+    assert_eq!(run(&mut cache, &code, 201., opts, true, 1.5), 1);
+    ctx.data_mut(|d| d.insert_temp(id.with(0usize), true));
+    assert_eq!(run(&mut cache, &code, 201., opts, true, 1.5), 0);
+    run(&mut cache, &"z".repeat(8193), 201., opts, true, 1.);
+    assert!(cache.entries.is_empty() && cache.bytes == 0);
 }
 
 #[cfg(test)]

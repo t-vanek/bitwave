@@ -1,5 +1,6 @@
 //! Inline folding and message actions. All state keys belong to a
 //! specific message in a specific conversation, including private chats.
+pub(super) use super::context_menu::open_at;
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -20,11 +21,18 @@ pub(super) struct View {
 impl View {
     pub fn new(ui: &Ui, id: Id, full: f32, cut: f32, hidden: usize) -> Self {
         let folded = !ui.data(|d| d.get_temp::<bool>(id.with("expanded")).unwrap_or_default());
-        let progress = ui.ctx().animate_bool_with_time(
-            id.with("expand"),
-            !folded,
-            ui.style().animation_time.min(0.16),
-        );
+        let area = ui
+            .available_rect_before_wrap()
+            .with_max_y(ui.cursor().top() + full + 37.);
+        let progress = if motion::visible(ui, area) {
+            ui.ctx().animate_bool_with_time(
+                id.with("expand"),
+                !folded,
+                ui.style().animation_time.min(0.16),
+            )
+        } else {
+            f32::from(!folded)
+        };
         Self {
             folded,
             hidden,
@@ -78,13 +86,14 @@ impl View {
             r.width().min(if self.folded { 312. } else { 86. }),
             29.,
         );
-        if ui
-            .place(
+        if controls::flat_button(ui, false, |ui| {
+            ui.place(
                 expand,
                 Button::new(RichText::new(text).size(14.).color(s.accent)).frame(false),
             )
-            .on_hover_text(full.clone())
-            .clicked()
+        })
+        .on_hover_text(full.clone())
+        .clicked()
         {
             ui.data_mut(|d| {
                 d.insert_temp(id.with("expanded"), self.folded);
@@ -146,9 +155,11 @@ fn reactions(ui: &mut Ui) -> Option<Command> {
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(&title);
             hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &title));
-            if hit.hovered() || hit.has_focus() {
-                ui.painter().rect_filled(r, 5, swatch().selected);
-            }
+            let (fill, border) =
+                controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
+            ui.painter()
+                .rect(r, 5, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
+            controls::reveal(ui.painter(), &hit, r);
             if n == 6 {
                 center(ui.painter(), r.center(), "+", 20., swatch().accent)
             } else {
@@ -167,44 +178,7 @@ fn reactions(ui: &mut Ui) -> Option<Command> {
     choice
 }
 pub(super) fn item(ui: &mut Ui, glyph: Icon, label: &str, danger: bool) -> bool {
-    let (r, hit) = ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::click());
-    let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
-    hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    let s = swatch();
-    let t = ui.ctx().animate_bool_with_time(
-        hit.id,
-        hit.hovered() || hit.has_focus(),
-        ui.style().animation_time.min(0.09),
-    );
-    ui.painter().rect_filled(r, 5, s.selected.gamma_multiply(t));
-    let ink = if danger {
-        ROSE
-    } else {
-        s.text.lerp_to_gamma(s.accent, t)
-    };
-    icon(
-        ui.painter(),
-        r.left_center() + vec2(17., 0.),
-        glyph,
-        if danger { ROSE } else { s.accent },
-    );
-    ui.painter().text(
-        r.left_center() + vec2(36., 0.),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.),
-        ink,
-    );
-    if label == "Kopírovat výběr" {
-        ui.painter().text(
-            r.right_center() - vec2(7., 0.),
-            Align2::RIGHT_CENTER,
-            "Ctrl+C",
-            FontId::proportional(12.),
-            s.sub,
-        );
-    }
-    hit.clicked()
+    context_menu::row(ui, glyph, label, danger).clicked()
 }
 
 pub fn menu(
@@ -237,16 +211,12 @@ pub fn menu(
         copy()
     }
     popup_menu(ui, popup, area, actions, |ui| {
-        if item(
-            ui,
-            Icon::Copy,
-            if selected {
-                "Kopírovat výběr"
-            } else {
-                "Kopírovat"
-            },
-            false,
-        ) {
+        let copy_hit = if selected {
+            context_menu::action_row(ui, Icon::Copy, "Kopírovat výběr", false, "Ctrl+C")
+        } else {
+            context_menu::row(ui, Icon::Copy, "Kopírovat", false)
+        };
+        if copy_hit.clicked() {
             copy();
             ui.close()
         }
@@ -259,48 +229,28 @@ pub fn menu(
             });
             ui.close()
         }
-        let sub = ui
-            .scope(|ui| {
-                ui.set_width(212.);
-                ui.spacing_mut().interact_size.y = 31.;
-                ui.visuals_mut().button_frame = false;
-                ui.menu_button("         Kopírovat jako…", |ui| {
-                    ui.set_width(136.);
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    ui.spacing_mut().interact_size.y = 31.;
-                    for (i, label) in ["Markdown", "HTML", "Citaci"].iter().enumerate() {
-                        if ui
-                            .add_sized(
-                                [136., 31.],
-                                Button::new(RichText::new(*label).size(14.)).frame(false),
-                            )
-                            .clicked()
-                        {
-                            paste::feedback(ui.ctx());
-                            ui.ctx().copy_text(match i {
-                                0 => md.to_owned(),
-                                1 => paste::export(md, markdown).1,
-                                _ => format!("> {}", md.replace('\n', "\n> ")),
-                            });
-                            Popup::close_id(ui.ctx(), popup);
-                            ui.close();
-                        }
-                    }
-                })
-                .response
-            })
-            .inner;
-        icon(
-            ui.painter(),
-            sub.rect.left_center() + vec2(17., 0.),
-            Icon::Folder,
-            swatch().accent,
-        );
+        context_menu::submenu(ui, Icon::Folder, "Kopírovat jako…", 136., |ui| {
+            for (i, (glyph, label)) in [
+                (Icon::Format, "Markdown"),
+                (Icon::Link, "HTML"),
+                (Icon::Reply, "Citaci"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if context_menu::item(ui, glyph, label) {
+                    paste::feedback(ui.ctx());
+                    ui.ctx().copy_text(match i {
+                        0 => md.to_owned(),
+                        1 => paste::export(md, markdown).1,
+                        _ => format!("> {}", md.replace('\n', "\n> ")),
+                    });
+                    Popup::close_id(ui.ctx(), popup);
+                    ui.close();
+                }
+            }
+        });
     })
-}
-pub(super) fn open_at(ui: &Ui, popup: Id, pos: Pos2) {
-    ui.data_mut(|d| d.insert_temp(popup.with("anchor"), pos));
-    Popup::open_id(ui.ctx(), popup);
 }
 
 // A reference is only a local history cursor. No invitation, key or network address.
@@ -358,67 +308,32 @@ pub(super) fn popup_menu(
     actions: Option<Actions>,
     extra: impl FnOnce(&mut Ui),
 ) -> Option<Command> {
-    if ui.is_enabled()
-        && ui.rect_contains_pointer(area)
-        && ui.input(|i| i.pointer.secondary_clicked())
-    {
-        let pointer = ui
-            .input(|i| i.pointer.interact_pos())
-            .unwrap_or(area.center());
-        let screen = ui.ctx().content_rect();
-        let x = if screen.right() - area.right() >= 236. {
-            area.right() + 4.
-        } else if area.left() - screen.left() >= 236. {
-            area.left() - 232.
-        } else {
-            pointer.x
-        };
-        open_at(ui, popup, pos2(x, pointer.y));
-    }
-    if !Popup::is_id_open(ui.ctx(), popup) {
-        return None;
-    }
-    let pos = ui
-        .data(|d| d.get_temp::<Pos2>(popup.with("anchor")))
-        .unwrap_or(area.center());
     let mut op = None;
-    Popup::new(popup, ui.ctx().clone(), pos, ui.layer_id())
-        .open_memory(None)
-        .width(212.)
-        .frame(
-            Frame::popup(ui.style())
-                .corner_radius(8)
-                .fill(swatch().panel.lerp_to_gamma(swatch().accent, 0.027)),
-        )
-        .layout(Layout::top_down_justified(Align::Min))
-        .show(|ui| {
-            ui.set_width(212.);
-            ui.spacing_mut().item_spacing.y = 2.;
-            if actions.is_some()
-                && let Some(chosen) = reactions(ui)
-            {
-                op = Some(chosen);
-                ui.close();
-            }
-            extra(ui);
-            if let Some(a) = actions {
-                ui.separator();
-                for (glyph, name) in [(Icon::Reply, "Odpovědět"), (Icon::Smile, "Přidat reakci")]
-                {
-                    if item(ui, glyph, name, false) {
-                        op = Some(Command::Action(glyph));
-                        ui.close()
-                    }
-                }
-                if a.editable && item(ui, Icon::Edit, "Upravit", false) {
-                    op = Some(Command::Action(Icon::Edit));
-                    ui.close()
-                }
-                if let Some(glyph) = secondary(ui, a) {
+    context_menu::show(ui, popup, area, |ui| {
+        if actions.is_some()
+            && let Some(chosen) = reactions(ui)
+        {
+            op = Some(chosen);
+            ui.close();
+        }
+        extra(ui);
+        if let Some(a) = actions {
+            ui.separator();
+            for (glyph, name) in [(Icon::Reply, "Odpovědět"), (Icon::Smile, "Přidat reakci")] {
+                if item(ui, glyph, name, false) {
                     op = Some(Command::Action(glyph));
                     ui.close()
                 }
             }
-        });
+            if a.editable && item(ui, Icon::Edit, "Upravit", false) {
+                op = Some(Command::Action(Icon::Edit));
+                ui.close()
+            }
+            if let Some(glyph) = secondary(ui, a) {
+                op = Some(Command::Action(glyph));
+                ui.close()
+            }
+        }
+    });
     op
 }

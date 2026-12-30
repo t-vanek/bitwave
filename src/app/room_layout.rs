@@ -34,7 +34,7 @@ impl RoomLayout {
         }
     }
 
-    pub fn fluent(area: Rect, hidden: bool, collapsed: bool) -> Self {
+    pub fn fluent(area: Rect, hidden: bool, collapsed: bool, roster_audio: bool) -> Self {
         let can_dock = area.width() >= 1000.;
         let mini = collapsed || !can_dock;
         let (rooms_width, members_width) = if area.width() >= 1440. {
@@ -50,7 +50,8 @@ impl RoomLayout {
         let footer = if members.is_none() {
             0.
         } else if mini {
-            174.
+            // Stacked profile, optional global listening switch and settings.
+            if roster_audio { 88. } else { 131. }
         } else {
             76.
         };
@@ -107,6 +108,7 @@ pub(super) struct Header {
     pub unread: Rect,
     pub files: Rect,
     pub search: Rect,
+    pub phone: Rect,
     pub pins: Rect,
     pub invite: Rect,
     pub toggle: Rect,
@@ -126,7 +128,8 @@ impl Header {
         let files = action();
         let pins = action();
         let search = action();
-        let end = search.left() - 8.;
+        let phone = action();
+        let end = phone.left() - 8.;
         let badge = Rect::from_min_size(pos2(end - 46., top + 12.), vec2(46., 24.));
         let title_end = if unread { badge.left() - 6. } else { end };
         Self {
@@ -136,6 +139,7 @@ impl Header {
             chevron,
             unread: badge,
             search,
+            phone,
             pins,
             files,
             toggle,
@@ -144,15 +148,19 @@ impl Header {
     }
 
     pub fn new(main: Rect, unread: bool) -> Self {
-        let inner = main.shrink2(vec2(24., 0.));
+        // The invite slot also hosts the mixer while media is active. Reserve
+        // its full width so starting playback cannot shift the other controls.
+        let tight = main.width() < 658.;
+        let inner = main.shrink2(vec2(if tight { 12. } else { 24. }, 0.));
         let mut right = inner.right();
         let top = main.top();
         let mut take = |width| {
             let r = Rect::from_min_size(pos2(right - width, top + 16.), vec2(width, 40.));
-            right = r.left() - if inner.width() < 585. { 6. } else { 8. };
+            right = r.left() - if tight { 4. } else { 8. };
             r
         };
-        let toggle = take(62.);
+        let toggle = take(if tight { 48. } else { 62. });
+        let phone = take(40.);
         let invite = take(94.);
         let files = take(if inner.width() >= 800. { 110. } else { 40. });
         let pins = take(40.);
@@ -183,6 +191,7 @@ impl Header {
             unread: badge,
             files,
             search,
+            phone,
             pins,
             invite,
             toggle,
@@ -193,6 +202,35 @@ impl Header {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_profile_reserves_only_the_controls_not_owned_by_the_roster() {
+        let area = Rect::from_min_size(pos2(0., 36.), vec2(1280., 554.));
+        for (in_call, reserved) in [(true, 88.), (false, 131.)] {
+            let docked = RoomLayout::fluent(area, false, true, in_call);
+            assert_eq!(area.bottom() - docked.rail.bottom(), reserved);
+            let compact = RoomLayout::fluent(area, true, true, in_call);
+            assert_eq!(area.bottom(), compact.rail.bottom());
+        }
+    }
+
+    #[test]
+    fn fluent_phone_clears_the_title_and_the_other_actions() {
+        for width in [860., 999., 1000., 1040., 1200., 1440., 1920.] {
+            let area = Rect::from_min_size(Pos2::ZERO, vec2(width, 590.));
+            for hidden in [false, true] {
+                let layout = RoomLayout::fluent(area, hidden, false, false);
+                for tools in [0., 44.] {
+                    let main = layout.main.with_max_x(layout.main.right() - tools);
+                    let h = Header::fluent(main, true, layout.members.is_some());
+                    assert!(main.contains_rect(h.phone));
+                    for other in [h.title, h.security, h.unread, h.files, h.search, h.pins, h.toggle, h.chevron] {
+                        assert!(!h.phone.intersects(other));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn header_and_video_fit_at_every_window_width() {
@@ -216,7 +254,7 @@ mod tests {
                         assert!(h.security.width() >= 180.);
                         let mut controls = vec![
                             h.title, h.chevron, h.security, h.files, h.search, h.pins, h.invite,
-                            h.toggle,
+                            h.toggle, h.phone,
                         ];
                         if !unread || h.unread != h.room_icon {
                             controls.push(h.room_icon);

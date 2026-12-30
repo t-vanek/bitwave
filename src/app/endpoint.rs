@@ -80,7 +80,12 @@ impl Endpoint {
     pub(super) fn events(&self) -> impl Iterator<Item = &str> {
         self.events.iter().map(String::as_str)
     }
-    fn note(&mut self, what: &str) {
+    fn note(&mut self, what: &'static str) {
+        if what == "Neúspěšné ověření hesla" {
+            crate::app::Category::Security.warn(what);
+        } else {
+            crate::app::Category::Security.record(what);
+        }
         self.events.push_front(format!(
             "{}    {what}",
             chrono::Local::now().format("%H:%M:%S")
@@ -231,7 +236,7 @@ impl BitWave {
             native::set_locked(false);
         }
     }
-    fn lock_endpoint(&mut self, reason: &str) {
+    fn lock_endpoint(&mut self, reason: &'static str) {
         // Dropping the challenge revokes its receiver and any one-use action.
         self.endpoint.challenge = None;
         self.endpoint.manual = false;

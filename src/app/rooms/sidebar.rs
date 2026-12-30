@@ -4,7 +4,7 @@ use crate::app::quick_find::fold;
 use crate::net::nearby::Tag;
 use tabs::Online;
 
-const NAV_HEIGHT: f32 = 119.;
+const NAV_HEIGHT: f32 = 83.;
 const FIRST_ROOM: f32 = 198. + NAV_HEIGHT;
 
 #[derive(Default)]
@@ -14,11 +14,13 @@ pub(in crate::app) struct Sidebar {
     temporary: bool,
     pub drawer: bool,
     pub sections_expanded: bool,
-    voice_selected: bool,
     query: String,
     filter: RoomFilter,
     focus: bool,
     revealed: Option<(u64, bool)>,
+    // The drawer and dock have separate egui parents. Carry just the last
+    // matching list position across that boundary, never the search string.
+    scroll: Option<(Id, Id, f32)>,
     icons: room_icon::Cache,
     moving: bool,
     // Only cache display labels. enter_saved still checks access on every join.
@@ -41,16 +43,21 @@ impl Sidebar {
         self.focus = true;
     }
 
-    pub fn clear(&mut self) {
-        self.icons = Default::default();
-        self.query.clear();
+    // A temporary overlay does not end the user's search or move the list.
+    pub fn dismiss(&mut self) {
         self.temporary = false;
-        self.kinds.clear();
-        self.revealed = None;
         self.drawer = false;
         self.sections_expanded = false;
-        self.voice_selected = false;
         self.focus = false;
+    }
+
+    pub fn clear(&mut self) {
+        self.dismiss();
+        self.icons = Default::default();
+        self.query.clear();
+        self.kinds.clear();
+        self.revealed = None;
+        self.scroll = None;
         self.filter = RoomFilter::All;
     }
 }
@@ -122,15 +129,14 @@ impl Entry<'_> {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Destination {
-    Friends,
-    Messages,
+    People,
     Downloads,
 }
 
 enum Action {
     Navigate(Destination),
     Quick,
-    VoicePanel,
+    Home,
     Preferences,
     Reorder(Tag, Tag),
     Select(u64),
@@ -152,23 +158,19 @@ const FLUENT_RAIL: f32 = 60.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Section {
+    Home,
     Rooms,
-    Friends,
-    Messages,
-    Calls,
-    Favorites,
+    People,
     Transfers,
     Recent,
     Preferences,
 }
 
 impl Section {
-    const ORDER: [Self; 8] = [
+    pub(super) const ORDER: [Self; 6] = [
+        Self::Home,
         Self::Rooms,
-        Self::Friends,
-        Self::Messages,
-        Self::Calls,
-        Self::Favorites,
+        Self::People,
         Self::Transfers,
         Self::Recent,
         Self::Preferences,
@@ -184,60 +186,41 @@ impl Section {
 
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::Home => "Domů",
             Self::Rooms => "Místnosti",
-            Self::Friends => "Přátelé",
-            Self::Messages => "Soukromé zprávy",
-            Self::Calls => "Hovory",
-            Self::Favorites => "Oblíbené",
-            Self::Transfers => "Přenosy",
-            Self::Recent => "Historie",
+            Self::People => "Přátelé a zprávy",
+            Self::Transfers => "Stahování",
+            Self::Recent => "Rychlé hledání",
             Self::Preferences => "Nastavení",
         }
     }
 
-    pub(super) fn count(self, app: &BitWave) -> usize {
+    fn count(self, app: &BitWave) -> usize {
         match self {
             Self::Rooms => app
                 .hub
                 .parked()
                 .fold(app.alerts.unread, |n, room| n.saturating_add(room.unread))
                 as usize,
-            Self::Friends => app.friend_requests(),
-            Self::Messages => app.private_unread(),
-            Self::Calls => app.room.listener_count(),
+            Self::People => app.private_unread(),
             Self::Transfers => app.pending_downloads(),
             _ => 0,
         }
     }
 
-    pub(super) fn draw(self, p: &Painter, at: Pos2, ink: Color32) {
+    fn draw(self, p: &Painter, at: Pos2, ink: Color32) {
         let glyph = match self {
+            Self::Home => Icon::Home,
             Self::Rooms => Icon::Chat,
-            Self::Friends => Icon::Members,
-            Self::Messages => {
-                let stroke = Stroke::new(1.4_f32, ink);
-                p.rect_stroke(
-                    Rect::from_center_size(at, vec2(18., 14.)),
-                    2,
-                    stroke,
-                    StrokeKind::Middle,
-                );
-                p.add(Shape::line(
-                    vec![at + vec2(-9., -5.), at + vec2(0., 1.), at + vec2(9., -5.)],
-                    stroke,
-                ));
-                return;
-            }
-            Self::Calls => Icon::Phone,
-            Self::Favorites => return rail_star(p, at, ink),
+            Self::People => Icon::Members,
             Self::Transfers => Icon::Download,
-            Self::Recent => Icon::History,
+            Self::Recent => Icon::Search,
             Self::Preferences => Icon::AppSettings,
         };
         icon(p, at, glyph, ink);
     }
 
-    fn center_y(self, area: Rect, menu: bool, labeled: bool) -> f32 {
+    pub(super) fn center_y(self, area: Rect, menu: bool, labeled: bool) -> f32 {
         // Keep a gap between the main destinations and secondary tools even
         // with a native title bar and the vertical profile controls.
         let top = if menu { 50. } else { 6. };
@@ -267,16 +250,6 @@ fn reveal_rooms(ui: &mut Ui, area: Rect, progress: f32) {
         let edge = area.left() + FLUENT_RAIL + progress * (area.width() - FLUENT_RAIL);
         ui.set_clip_rect(ui.clip_rect().intersect(area.with_max_x(edge)));
     }
-}
-
-pub(super) fn rail_star(p: &Painter, at: Pos2, color: Color32) {
-    let points = (0..10)
-        .map(|i| {
-            let angle = i as f32 * std::f32::consts::PI / 5. - std::f32::consts::FRAC_PI_2;
-            at + Vec2::angled(angle) * if i % 2 == 0 { 10. } else { 4.8 }
-        })
-        .collect();
-    p.add(Shape::closed_line(points, Stroke::new(1.45_f32, color)));
 }
 
 pub(super) fn room_symbol(p: &Painter, at: Pos2, locked: bool, tint: Color32) {
@@ -316,73 +289,122 @@ pub(super) fn flat_action(ui: &Ui, r: Rect, id: Id, label: &str) -> Response {
     let hit = ui
         .interact(r, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let active = hit.hovered() || hit.has_focus();
-    let hover = transition(ui, id.with("hover"), u8::from(active) as f32, 0.10);
-    if hover > 0. {
-        ui.painter()
-            .rect_filled(r, 2, Color32::from_white_alpha((21. * hover) as u8));
-    }
-    if hit.has_focus() {
-        ui.painter().rect_stroke(
-            r,
-            0,
-            Stroke::new(1_f32, swatch().accent),
-            StrokeKind::Inside,
-        );
-    }
+    let (fill, edge) = controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
+    panel(ui.painter(), r, 2, fill, edge);
+    controls::reveal(ui.painter(), &hit, r);
     hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
     hit
 }
 
-fn hover_color(ui: &Ui, hit: &Response, moving: bool, selected: bool) -> Color32 {
-    let active = hit.hovered() || hit.has_focus();
-    let t = if moving && ui.style().animation_time > 0. {
-        ui.ctx().animate_bool(hit.id, active)
-    } else {
-        u8::from(active) as f32
-    };
-    if selected {
-        swatch().selected.lerp_to_gamma(swatch().accent, 0.035 * t)
-    } else {
-        swatch().input.lerp_to_gamma(swatch().field, t)
+struct Link {
+    section: Section,
+    count: usize,
+    requests: usize,
+    calling: bool,
+}
+
+impl Link {
+    fn new(section: Section, app: &BitWave) -> Self {
+        Self {
+            section,
+            count: section.count(app),
+            requests: if section == Section::People {
+                app.friend_requests()
+            } else {
+                0
+            },
+            calling: section == Section::People && app.dm_calling(),
+        }
+    }
+
+    fn tip(&self, hint: &str) -> String {
+        let mut tip = hint.to_owned();
+        if self.calling {
+            tip.push_str("\nSoukromý hovor");
+        }
+        if self.count > 0 {
+            match self.section {
+                Section::People => tip.push_str("\nNepřečtené zprávy"),
+                Section::Transfers => tip.push_str("\nNedokončené přenosy"),
+                _ => {}
+            }
+            tip.push_str(&format!(" · {}", self.count));
+        }
+        if self.requests > 0 {
+            tip.push_str(&format!("\nŽádosti o přátelství · {}", self.requests));
+        }
+        tip
+    }
+
+    fn draw(&self, p: &Painter, at: Pos2, ink: Color32) {
+        self.section.draw(p, at, ink);
+        if self.calling {
+            // Keep the destination distinct from the room's phone icon below it.
+            let dot = at + vec2(8., 7.);
+            p.circle_filled(dot, 5., swatch().bg);
+            p.circle_filled(dot, 3.5, swatch().accent);
+        }
+    }
+
+    // Keep requests separate even on the 56-point strip. Stack the two
+    // counters in one column so neither can obscure the icon or the title.
+    fn badges(&self, p: &Painter, r: Rect, mini: bool) -> f32 {
+        let both = self.count > 0 && self.requests > 0;
+        let right = r.right() - if mini { 2. } else { 6. };
+        let mut edge = right;
+        for (n, request) in [(self.count, false), (self.requests, true)] {
+            if n == 0 {
+                continue;
+            }
+            let label = if n > 99 {
+                "99+".into()
+            } else if request {
+                format!("+{n}")
+            } else {
+                n.to_string()
+            };
+            let width = if label.len() > 2 { 27. } else { 20. };
+            let h = if both { 15. } else { 18. };
+            let y = r.center().y
+                + if both {
+                    if request { 8. } else { -8. }
+                } else {
+                    0.
+                };
+            let badge = rect(right - width, y - h * 0.5, width, h);
+            let ink = if request {
+                p.rect_filled(badge, 4, AMBER);
+                Color32::from_rgb(31, 24, 8)
+            } else {
+                p.rect_filled(badge, 9, swatch().accent);
+                swatch().ink
+            };
+            center(p, badge.center(), &label, if both { 11. } else { 12. }, ink);
+            edge = edge.min(badge.left() - 5.);
+        }
+        edge
     }
 }
 
-fn quick_links(ui: &mut Ui, area: Rect, app: &BitWave, mini: bool) -> Option<Action> {
-    let calling = app.dm_calling();
-    let mut action = None;
-    for (i, (dest, name, glyph, count)) in [
-        (
-            Destination::Friends,
-            "Přátelé",
-            Icon::Members,
-            app.friend_requests(),
-        ),
-        (
-            Destination::Messages,
-            "Soukromé zprávy",
-            if calling { Icon::Phone } else { Icon::Chat },
-            app.private_unread(),
-        ),
-        (
-            Destination::Downloads,
-            "Stahování",
-            Icon::Download,
-            app.pending_downloads(),
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let active = calling && dest == Destination::Messages;
-        let at = area.top() + i as f32 * 36.;
-        let r = rect(area.left(), at, area.width(), 34.);
+impl Section {
+    pub(super) fn quick_link(self, ui: &Ui, r: Rect, app: &BitWave) -> bool {
+        let mini = r.width() < 100.;
+        let label = self.label();
+        let link = Link::new(self, app);
+        let title = link.tip(label);
         let hit = ui
-            .interact(r, ui.id().with(("navigation", i)), Sense::click())
+            .interact(r, ui.id().with(("navigation", label)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        let bg = hover_color(ui, &hit, app.effects.moving, active);
+        let active = link.calling || self == Self::People && app.social.open;
+        let base = if active {
+            swatch().selected
+        } else {
+            swatch().input
+        };
+        let (fill, edge) = controls::interaction(&hit, base, Color32::TRANSPARENT);
         let p = ui.painter();
-        panel(p, r, 9, bg, if hit.has_focus() { IRIS } else { bg });
+        panel(p, r, 9, fill, edge);
+        controls::reveal(p, &hit, r);
         let ink = if active {
             swatch().accent
         } else if hit.hovered() || hit.has_focus() {
@@ -390,47 +412,19 @@ fn quick_links(ui: &mut Ui, area: Rect, app: &BitWave, mini: bool) -> Option<Act
         } else {
             swatch().sub
         };
-        let at = match (mini, count) {
-            (true, 0) => r.center(),
-            (true, _) => r.left_center() + vec2(14., 0.),
-            (false, _) => r.left_center() + vec2(18., 0.),
+        let at = if !mini {
+            r.left_center() + vec2(18., 0.)
+        } else if link.count > 0 || link.requests > 0 {
+            r.left_center() + vec2(14., 0.)
+        } else {
+            r.center()
         };
-        icon(p, at, glyph, ink);
-        let label = if active { "Soukromý hovor" } else { name };
-        let mut title = label.to_owned();
-        let mut right = r.right() - 6.;
-        if count > 0 {
-            let n = if count > 99 {
-                "99+".into()
-            } else {
-                count.to_string()
-            };
-            let width = if count > 99 { 27. } else { 20. };
-            let badge = if mini {
-                rect(r.right() - 2. - width, r.center().y - 8., width, 16.)
-            } else {
-                rect(right - width, r.center().y - 10., width, 20.)
-            };
-            p.rect_filled(badge, 10, swatch().accent);
-            center(
-                p,
-                badge.center(),
-                &n,
-                if mini { 11. } else { 12. },
-                swatch().ink,
-            );
-            right -= width + 5.;
-            let detail = match dest {
-                Destination::Friends => "Žádosti o přátelství",
-                Destination::Messages => "Nepřečtené zprávy",
-                Destination::Downloads => "Nedokončené přenosy",
-            };
-            title.push_str(&format!("\n{detail} · {count}"));
-        }
+        link.draw(p, at, ink);
+        let right = link.badges(p, r, mini);
         if !mini {
             fit_text(
                 p,
-                r.with_min_x(r.left() + 37.).with_max_x(right),
+                r.with_min_x(r.left() + 34.).with_max_x(right),
                 label,
                 15.,
                 if active {
@@ -441,7 +435,73 @@ fn quick_links(ui: &mut Ui, area: Rect, app: &BitWave, mini: bool) -> Option<Act
             );
         }
         hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &title));
-        if hit.on_hover_text(title).clicked() {
+        hit.on_hover_text(title).clicked()
+    }
+
+    pub(super) fn rail_link(
+        self,
+        ui: &Ui,
+        r: Rect,
+        app: &BitWave,
+        selected: Section,
+        hint: &str,
+        expand_rooms: bool,
+    ) -> bool {
+        let s = swatch();
+        let mut link = Link::new(self, app);
+        if self == Self::People && selected == Self::People {
+            // Counts remain visible on the two tabs next to the rail.
+            link.count = 0;
+            link.requests = 0;
+        }
+        let tip = link.tip(hint);
+        let label = self.label();
+        let hit = flat_action(ui, r, ui.id().with(("rail-link", label)), &tip);
+        let active = self == selected;
+        let tint = if active || hit.hovered() || hit.has_focus() || link.calling {
+            s.accent
+        } else {
+            s.text
+        };
+        let p = ui.painter();
+        if active {
+            p.rect_filled(r.shrink2(vec2(6., 0.)), 3, s.accent.gamma_multiply(0.10));
+        }
+        let mini = r.width() <= FLUENT_RAIL;
+        let mut at = r.left_center() + vec2(FLUENT_RAIL * 0.5, 0.);
+        if mini && self == Self::People && (link.count > 0 || link.requests > 0) {
+            at.x = r.left() + 16.;
+        }
+        link.draw(p, at, tint);
+        if !mini {
+            text(p, r.left() + FLUENT_RAIL, at.y, label, 16., tint);
+        } else if self == Self::Rooms && expand_rooms {
+            let edge = at + vec2(21., if link.count > 0 { 6. } else { 0. });
+            p.add(Shape::line(
+                vec![edge - vec2(5., 6.), edge, edge + vec2(-5., 6.)],
+                Stroke::new(2_f32, tint),
+            ));
+        }
+        if mini && self != Self::People {
+            link.badges(p, r.translate(vec2(0., -10.)), true);
+        } else {
+            link.badges(p, r, mini);
+        }
+        hit.on_hover_text(tip).clicked()
+    }
+}
+
+fn quick_links(ui: &mut Ui, area: Rect, app: &BitWave) -> Option<Action> {
+    let mut action = None;
+    for (i, (section, dest)) in [
+        (Section::People, Destination::People),
+        (Section::Transfers, Destination::Downloads),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = rect(area.left(), area.top() + i as f32 * 36., area.width(), 34.);
+        if section.quick_link(ui, r, app) {
             action = Some(Action::Navigate(dest));
         }
     }
@@ -555,8 +615,10 @@ impl Sidebar {
     fn filter_rows(&self, rows: &mut Vec<Entry<'_>>, history: Option<&History>) {
         let query = fold(self.query.trim());
         rows.retain(|r| {
-            self.filter
-                .matches(r.pinned(), || history?.folders.for_code(&r.saved?.code))
+            (history.is_none()
+                || self
+                    .filter
+                    .matches(r.pinned(), || history?.folders.for_code(&r.saved?.code)))
                 && (query.is_empty() || fold(r.title()).contains(&query))
         });
     }
@@ -585,8 +647,8 @@ impl Sidebar {
         let mut action = icon_button(
             ui,
             recent,
-            Icon::History,
-            "Nedávné místnosti a hledání  ·  Ctrl + K",
+            Icon::Search,
+            "Rychlé hledání  ·  Ctrl + K",
             swatch().field,
             swatch().text,
         )
@@ -660,21 +722,12 @@ impl Sidebar {
         let s = swatch();
         let labeled = self.sections_expanded;
         let menu = labeled || caption::reserved(ui.ctx()) == 0.;
-        let favorites = self.filter == RoomFilter::Favorites;
         let selected = if app.social.open {
-            if app.social.conversations {
-                Messages
-            } else {
-                Friends
-            }
+            People
         } else if app.downloads_open {
             Transfers
         } else if app.quick.open {
             Recent
-        } else if self.voice_selected {
-            Calls
-        } else if favorites {
-            Favorites
         } else {
             Rooms
         };
@@ -710,172 +763,37 @@ impl Sidebar {
         } else {
             target
         };
-        p.rect_filled(rect(area.left(), y - 16., 4., 32.), 2, s.accent);
         let mut action = None;
         for section in Section::visible(labeled) {
             let y = section.center_y(area, menu, labeled);
             let r = rect(area.left(), y - 19., area.width(), 38.);
-            let count = section.count(app);
-            let label = section.label();
             let hint = match section {
-                Rooms if mini => "Zobrazit místnosti  ·  /",
-                Rooms if labeled || self.filter != RoomFilter::All => "Všechny místnosti",
-                Rooms => "Sbalit seznam místností",
-                Calls => "Hovory a členové místnosti",
-                Messages if app.dm_calling() => "Soukromý hovor",
-                Favorites => "Oblíbené místnosti",
-                Transfers => "Přenosy souborů",
-                Recent => "Historie místností a hledání  ·  Ctrl + K",
-                _ => label,
+                Home => "Domů · připojené místnosti zůstanou otevřené",
+                Rooms => "Zobrazit místnosti  ·  /",
+                Recent => "Rychlé hledání  ·  Ctrl + K",
+                _ => section.label(),
             };
-            let tip = if count > 0 {
-                format!("{hint} · {count}")
-            } else {
-                hint.to_owned()
-            };
-            let hit = flat_action(ui, r, ui.id().with(("rail-link", label)), &tip);
-            let active = section == selected;
-            let tint = if active
-                || hit.hovered()
-                || hit.has_focus()
-                || section == Messages && app.dm_calling()
-            {
-                s.accent
-            } else {
-                s.text
-            };
-            if active {
-                p.rect_filled(r.shrink2(vec2(6., 0.)), 3, s.accent.gamma_multiply(0.10));
-            }
-            let at = pos2(x, y);
-            section.draw(p, at, tint);
-            if labeled {
-                text(p, area.left() + FLUENT_RAIL, y, label, 16., tint);
-            } else if section == Rooms && mini {
-                let edge = at + vec2(21., if count > 0 { 6. } else { 0. });
-                p.add(Shape::line(
-                    vec![edge - vec2(5., 6.), edge, edge + vec2(-5., 6.)],
-                    Stroke::new(2_f32, tint),
-                ));
-            }
-            if count > 0 {
-                let badge = Rect::from_center_size(
-                    if labeled {
-                        r.right_center() - vec2(25., 0.)
-                    } else {
-                        at + vec2(14., -10.)
-                    },
-                    vec2(if count > 9 { 26. } else { 18. }, 18.),
-                );
-                p.rect_filled(badge, 9, s.accent);
-                let label = if count > 99 {
-                    "99+".into()
-                } else {
-                    count.to_string()
-                };
-                center(p, badge.center(), &label, 12., s.ink);
-            }
-            if hit.on_hover_text(tip).clicked() {
+            if section.rail_link(ui, r, app, selected, hint, mini) {
                 self.sections_expanded = false;
-                self.voice_selected = false;
                 ui.ctx().request_repaint();
-                // egui hit-tests the next pointer press against this frame's
-                // widgets. Keep registering the rows below the clicked one.
                 action = match section {
+                    Home => Some(Action::Home),
                     Rooms => {
-                        if mini || labeled || self.filter != RoomFilter::All {
-                            self.filter = RoomFilter::All;
-                            self.query.clear();
-                            if mini {
-                                self.expand(can_dock);
-                            }
-                        } else {
-                            if can_dock {
-                                self.collapsed = true;
-                            }
-                            self.clear();
-                        }
-                        None
-                    }
-                    Friends => Some(Action::Navigate(Destination::Friends)),
-                    Messages => Some(Action::Navigate(Destination::Messages)),
-                    Calls => Some(Action::VoicePanel),
-                    Favorites => {
                         if mini {
                             self.expand(can_dock);
-                            self.focus = false;
-                        }
-                        self.query.clear();
-                        self.filter = if favorites && !mini && !labeled {
-                            RoomFilter::All
                         } else {
-                            RoomFilter::Favorites
-                        };
+                            self.focus = true;
+                        }
                         None
                     }
+                    People => Some(Action::Navigate(Destination::People)),
                     Transfers => Some(Action::Navigate(Destination::Downloads)),
                     Recent => Some(Action::Quick),
                     Preferences => Some(Action::Preferences),
                 };
             }
         }
-        let last = Favorites.center_y(area, menu, labeled);
-        let next = Transfers.center_y(area, menu, labeled);
-        let normal = next - last >= 77.;
-        let home = if normal {
-            rect(
-                area.left(),
-                last + ((next - last) * 0.5).min(52.) - 19.,
-                area.width(),
-                38.,
-            )
-        } else {
-            // At the minimum native-window height, share the menu row.
-            rect(area.right() - 58., area.top() + 4., 56., 36.)
-        };
-        let hit = flat_action(ui, home, ui.id().with("rail-home"), "Domů");
-        let ink = if hit.hovered() || hit.has_focus() {
-            s.accent
-        } else {
-            s.sub
-        };
-        if normal {
-            let at = pos2(x, home.center().y - if labeled { 0. } else { 8. });
-            p.add(Shape::line(
-                [
-                    (-9., 0.),
-                    (0., -8.),
-                    (9., 0.),
-                    (7., 0.),
-                    (7., 7.),
-                    (2., 7.),
-                    (2., 2.),
-                    (-2., 2.),
-                    (-2., 7.),
-                    (-7., 7.),
-                    (-7., 0.),
-                    (-9., 0.),
-                ]
-                .into_iter()
-                .map(|(x, y)| at + vec2(x, y))
-                .collect(),
-                Stroke::new(1.4_f32, ink),
-            ));
-            if labeled {
-                text(p, area.left() + FLUENT_RAIL, at.y, "Domů", 16., ink);
-            } else {
-                center(p, home.center() + vec2(0., 10.), "Domů", 13., ink);
-            }
-        } else {
-            center(p, home.center(), "Domů", 14., ink);
-        }
-        if hit
-            .on_hover_text("Domů · připojené místnosti zůstanou otevřené")
-            .clicked()
-        {
-            self.clear();
-            return Some(Action::Add);
-        }
+        p.rect_filled(rect(area.left(), y - 16., 4., 32.), 2, s.accent);
         action
     }
 
@@ -923,9 +841,8 @@ impl Sidebar {
                 } else {
                     hit
                 };
-                result = self.folder_menu(&menu, folders);
+                result = self.folder_menu(ui, &menu, folders);
             } else if hit.clicked() {
-                self.voice_selected = false;
                 self.filter = if i == 0 {
                     RoomFilter::All
                 } else {
@@ -1006,28 +923,27 @@ impl Sidebar {
             vec![at - vec2(4., 2.), at + vec2(0., 2.), at + vec2(4., -2.)],
             Stroke::new(1.5_f32, tint),
         ));
-        self.folder_menu(&menu, folders)
+        self.folder_menu(ui, &menu, folders)
     }
 
-    fn folder_menu(&mut self, menu: &Response, folders: &Folders) -> Option<Action> {
+    fn folder_menu(&mut self, ui: &Ui, menu: &Response, folders: &Folders) -> Option<Action> {
         let mut result = None;
-        Popup::menu(menu).show(|ui| {
-            ui.set_width(190.);
-            ScrollArea::vertical().max_height(225.).show(ui, |ui| {
-                for choice in std::iter::once(RoomFilter::Unfiled)
-                    .chain(folders.names().map(|n| RoomFilter::Named(n.into())))
-                {
-                    if ui
-                        .selectable_label(self.filter == choice, choice.label())
-                        .clicked()
+        context_menu::surface(ui, Popup::menu(menu), context_menu::WIDTH, |ui| {
+            ScrollArea::vertical()
+                .max_height(225.)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for choice in std::iter::once(RoomFilter::Unfiled)
+                        .chain(folders.names().map(|n| RoomFilter::Named(n.into())))
                     {
-                        self.filter = choice;
-                        ui.close();
+                        if menu::folder_row(ui, self.filter == choice, &choice.label()) {
+                            self.filter = choice;
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
             ui.separator();
-            if ui.button("Spravovat složky…").clicked() {
+            if context_menu::item(ui, Icon::Edit, "Spravovat složky…") {
                 result = Some(Action::Folders(FolderEditor::default()));
                 ui.close();
             }
@@ -1095,7 +1011,6 @@ impl Sidebar {
                     .with_min_y(top + 80.)
                     .with_max_y(top + 80. + NAV_HEIGHT),
                 app,
-                mini,
             )
         };
         let mut enter = false;
@@ -1112,8 +1027,8 @@ impl Sidebar {
             if icon_button(
                 ui,
                 rect(area.center().x - 20., start, 40., 36.),
-                Icon::History,
-                "Nedávné místnosti a hledání  ·  Ctrl + K",
+                Icon::Search,
+                "Rychlé hledání  ·  Ctrl + K",
                 swatch().input,
                 swatch().sub,
             ) {
@@ -1150,7 +1065,7 @@ impl Sidebar {
                     if can_dock {
                         self.collapsed = true;
                     }
-                    self.clear();
+                    self.dismiss();
                 }
                 rect(inner.left(), top + 54., inner.width(), 36.)
             } else {
@@ -1166,7 +1081,7 @@ impl Sidebar {
                     if can_dock {
                         self.collapsed = true;
                     }
-                    self.clear();
+                    self.dismiss();
                 }
                 text(
                     &p,
@@ -1359,7 +1274,8 @@ impl Sidebar {
             if enter {
                 ui.memory_mut(|m| m.request_focus(Id::new("sidebar-room-query")));
             }
-            let favorites_only = self.filter == RoomFilter::Favorites && self.query.is_empty();
+            let favorites_only =
+                history.is_some() && self.filter == RoomFilter::Favorites && self.query.is_empty();
             center(
                 &p,
                 view.center() - vec2(0., if favorites_only { 37. } else { 20. }),
@@ -1392,7 +1308,9 @@ impl Sidebar {
                 swatch().field,
                 swatch().accent,
             ) {
-                self.filter = RoomFilter::All;
+                if history.is_some() {
+                    self.filter = RoomFilter::All;
+                }
                 self.query.clear();
             }
             return action;
@@ -1400,77 +1318,86 @@ impl Sidebar {
         let selected = (app.tab_id, mini);
         let reveal = self.revealed.replace(selected) != Some(selected);
         let split = favorites + rows[favorites..].partition_point(|r| r.live.is_some());
-        ScrollArea::vertical()
+        let key = Id::new(("rooms", mini, &self.query, &self.filter, history.is_some()));
+        let mut scroll = ScrollArea::vertical()
             .auto_shrink([false, false])
-            .id_salt(("rooms", mini, &self.query, &self.filter))
-            .show(&mut list, |ui| {
-                ui.spacing_mut().item_spacing.y = if fluent { 0. } else { 3. };
-                for (label, group) in [
-                    ("★ OBLÍBENÉ", &rows[..favorites]),
-                    ("PŘIPOJENÉ", &rows[favorites..split]),
-                    ("ULOŽENÉ", &rows[split..]),
-                ] {
-                    if group.is_empty() {
+            .id_salt(key);
+        if !reveal
+            && let Some((saved, parent, offset)) = self.scroll
+            && saved == key
+            && parent != list.id()
+        {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        let output = scroll.show(&mut list, |ui| {
+            ui.spacing_mut().item_spacing.y = if fluent { 0. } else { 3. };
+            // Fluent already marks favorites with a tab and a star on each row.
+            for (label, group) in [
+                ((!fluent).then_some("★ OBLÍBENÉ"), &rows[..favorites]),
+                (Some("PŘIPOJENÉ"), &rows[favorites..split]),
+                (Some("ULOŽENÉ"), &rows[split..]),
+            ] {
+                if group.is_empty() {
+                    continue;
+                }
+                if !mini && let Some(label) = label {
+                    let (r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::hover());
+                    let heading = if fluent {
+                        if label == "ULOŽENÉ"
+                            && matches!(self.filter, RoomFilter::Named(_) | RoomFilter::Unfiled)
+                        {
+                            self.filter.label().to_uppercase()
+                        } else {
+                            label.to_owned()
+                        }
+                    } else {
+                        format!("{label}   {}", group.len())
+                    };
+                    let ink = if fluent {
+                        swatch().text.gamma_multiply(0.82)
+                    } else {
+                        swatch().sub
+                    };
+                    fit_text(
+                        ui.painter(),
+                        r.with_min_x(r.left() + if fluent { 12. } else { 4. }),
+                        &heading,
+                        13.,
+                        ink,
+                    );
+                }
+                for row in group {
+                    let height = if fluent {
+                        if row.live.is_some() { 56. } else { 48. }
+                    } else if mini {
+                        46.
+                    } else {
+                        50.
+                    };
+                    let (tile, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width() - if fluent { 0. } else { 4. }, height),
+                        Sense::hover(),
+                    );
+                    if reveal && row.live.as_ref().is_some_and(|s| s.id == app.tab_id) {
+                        ui.scroll_to_rect(tile, None);
+                    }
+                    if !ui.is_rect_visible(tile) {
                         continue;
                     }
-                    if !mini {
-                        let (r, _) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::hover());
-                        let heading = if fluent {
-                            if label == "ULOŽENÉ"
-                                && matches!(self.filter, RoomFilter::Named(_) | RoomFilter::Unfiled)
-                            {
-                                self.filter.label().to_uppercase()
-                            } else {
-                                label.trim_start_matches("★ ").to_owned()
-                            }
-                        } else {
-                            format!("{label}   {}", group.len())
-                        };
-                        let ink = if fluent {
-                            swatch().text.gamma_multiply(0.82)
-                        } else {
-                            swatch().sub
-                        };
-                        fit_text(
-                            ui.painter(),
-                            r.with_min_x(r.left() + if fluent { 12. } else { 4. }),
-                            &heading,
-                            13.,
-                            ink,
-                        );
-                    }
-                    for row in group {
-                        let height = if fluent {
-                            if row.live.is_some() { 56. } else { 48. }
-                        } else if mini {
-                            46.
-                        } else {
-                            50.
-                        };
-                        let (tile, _) = ui.allocate_exact_size(
-                            vec2(ui.available_width() - if fluent { 0. } else { 4. }, height),
-                            Sense::hover(),
-                        );
-                        if reveal && row.live.as_ref().is_some_and(|s| s.id == app.tab_id) {
-                            ui.scroll_to_rect(tile, None);
-                        }
-                        if !ui.is_rect_visible(tile) {
-                            continue;
-                        }
-                        let key = row
-                            .live
-                            .as_ref()
-                            .map(|s| Id::new(("tab", s.id)))
-                            .unwrap_or_else(|| Id::new(&row.saved.unwrap().code));
-                        let mut item = ui.new_child(UiBuilder::new().id_salt(key).max_rect(tile));
-                        if let Some(a) = row.paint(&mut item, tile, app.tab_id, history, mini, self)
-                        {
-                            action = Some(a);
-                        }
+                    let key = row
+                        .live
+                        .as_ref()
+                        .map(|s| Id::new(("tab", s.id)))
+                        .unwrap_or_else(|| Id::new(&row.saved.unwrap().code));
+                    let mut item = ui.new_child(UiBuilder::new().id_salt(key).max_rect(tile));
+                    if let Some(a) = row.paint(&mut item, tile, app.tab_id, history, mini, self) {
+                        action = Some(a);
                     }
                 }
-            });
+            }
+        });
+        self.scroll = Some((key, list.id(), output.state.offset.y));
         action
     }
 }
@@ -1525,28 +1452,15 @@ impl Entry<'_> {
         hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, title));
         let show_tools = ui.rect_contains_pointer(tile) || hit.has_focus();
         let p = ui.painter();
-        let bg = if fluent {
-            if active || hit.dragged() {
-                swatch().accent.gamma_multiply(0.15)
-            } else {
-                let t = transition(
-                    ui,
-                    hit.id.with("row-hover"),
-                    u8::from(show_tools) as f32,
-                    0.1,
-                );
-                Color32::from_white_alpha((19. * t) as u8)
-            }
-        } else {
-            hover_color(ui, &hit, nav.moving, active || hit.dragged())
+        let base = match (fluent, active || hit.dragged() || menu::is_open(ui)) {
+            (true, true) => swatch().accent.gamma_multiply(0.15),
+            (true, false) => Color32::TRANSPARENT,
+            (false, true) => swatch().selected,
+            (false, false) => swatch().input,
         };
-        panel(
-            p,
-            tile,
-            if fluent { 0 } else { 10 },
-            bg,
-            if hit.has_focus() { IRIS } else { bg },
-        );
+        let (bg, edge) = controls::interaction(&hit, base, Color32::TRANSPARENT);
+        panel(p, tile, if fluent { 0 } else { 10 }, bg, edge);
+        controls::reveal(p, &hit, main);
         let y = tile.center().y;
         if active {
             if fluent {
@@ -1760,65 +1674,33 @@ impl Entry<'_> {
                 ui.colored_label(swatch().sub, "Přetažením přesuň do složky");
             }
             ui.colored_label(swatch().sub, "Pravé tlačítko · Další možnosti");
-        })
-        .context_menu(|ui| {
-            ui.set_width(204.);
-            if ui.button("Nastavení místnosti").clicked() {
-                action = Some(settings());
-                ui.close();
-            }
-            if let Some((e, h)) = self.saved.zip(history) {
-                if e.pinned
-                    && let Some(tag) = self.tag
-                {
-                    for (offset, label) in [(-1, "Posunout nahoru"), (1, "Posunout dolů")] {
-                        if let Some(other) = h.adjacent_favorite(tag, offset)
-                            && ui.button(label).clicked()
-                        {
-                            action = Some(Action::Reorder(tag, other));
-                            ui.close();
-                        }
-                    }
-                }
-                if ui
-                    .button(if e.pinned {
-                        "Odebrat z oblíbených"
-                    } else {
-                        "Přidat k oblíbeným"
-                    })
-                    .clicked()
-                {
-                    action = Some(Action::Pin(e.clone()));
-                    ui.close();
-                }
-                let folder = h.folders.for_code(&e.code);
-                ui.separator();
-                settings_ui::heading(ui, "Přesunout do složky");
-                ScrollArea::vertical().max_height(180.).show(ui, |ui| {
-                    if let Some(choice) = folder_choices(ui, &h.folders, folder) {
-                        action = Some(Action::Assign(e.code.clone(), choice));
-                        ui.close();
-                    }
-                });
-                if ui.button("Spravovat složky…").clicked() {
-                    action = Some(Action::Folders(FolderEditor::select(folder)));
-                    ui.close();
-                }
-            }
         });
+        if let Some(choice) =
+            menu::show(
+                ui,
+                tile,
+                self.saved.zip(history),
+                menu::Location::Sidebar(self.tag.filter(|_| {
+                    mini || matches!(nav.filter, RoomFilter::All | RoomFilter::Favorites)
+                })),
+            )
+        {
+            action = Some(match choice {
+                menu::Choice::Settings => settings(),
+                menu::Choice::Favorite => Action::Pin(self.saved.unwrap().clone()),
+                menu::Choice::Reorder(tag, other) => Action::Reorder(tag, other),
+                menu::Choice::Move(name) => Action::Assign(self.saved.unwrap().code.clone(), name),
+                menu::Choice::Manage(editor) => Action::Folders(editor),
+                menu::Choice::Backup => unreachable!("only Home offers backups"),
+            });
+        }
         if !mini {
             let mut gear = rect(tile.right() - 28., y - 13., 26., 26.);
             if let Some(e) = self.saved {
                 let half = if fluent { tile.height() * 0.5 } else { 25. };
                 let star = rect(tile.right() - 28., tile.top(), 26., half);
-                let hit = ui
-                    .interact(star, ui.id().with("star"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(if e.pinned {
-                        "Odebrat z oblíbených"
-                    } else {
-                        "Přidat k oblíbeným"
-                    });
+                let hint = menu::favorite_label(e.pinned);
+                let hit = flat_action(ui, star, ui.id().with("star"), hint).on_hover_text(hint);
                 let tint = if e.pinned || hit.hovered() || hit.has_focus() {
                     color(2)
                 } else {
@@ -1855,7 +1737,6 @@ impl BitWave {
         let ctx = ui.ctx();
         let mut nav = std::mem::take(&mut self.hub.sidebar);
         nav.sections_expanded &= swatch().fluent;
-        nav.voice_selected &= layout.members.is_some() || self.members_drawer;
         if layout.can_dock {
             nav.temporary |= nav.drawer && nav.collapsed;
             nav.drawer = false;
@@ -1886,12 +1767,10 @@ impl BitWave {
             }
             if (nav.drawer
                 || nav.temporary
-                || ctx.memory(|m| m.has_focus(Id::new("sidebar-room-query")))
-                || (!ctx.wants_keyboard_input()
-                    && (!nav.query.is_empty() || nav.filter != RoomFilter::All)))
+                || ctx.memory(|m| m.has_focus(Id::new("sidebar-room-query"))))
                 && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
             {
-                nav.clear();
+                nav.dismiss();
                 ctx.memory_mut(|m| m.surrender_focus(Id::new("sidebar-room-query")));
             }
         }
@@ -1911,8 +1790,12 @@ impl BitWave {
             (1., 1.)
         };
         let action = if nav.drawer || sections {
-            // The compact call bar is outside the room and remains usable.
-            let area = ui.max_rect().with_max_y(layout.main.bottom());
+            // Cover only the chat, leaving both the compact bar and the
+            // docked call controls in their usual positions and clickable.
+            let area = ui
+                .max_rect()
+                .with_max_y(layout.main.bottom())
+                .with_max_x(layout.main.right());
             Area::new(Id::new(("rooms-drawer", sections)))
                 .order(Order::Foreground)
                 .movable(false)
@@ -1949,7 +1832,7 @@ impl BitWave {
                         if sections {
                             nav.sections_expanded = false;
                         } else {
-                            nav.clear();
+                            nav.dismiss();
                         }
                         ctx.request_repaint();
                         return None;
@@ -1975,53 +1858,36 @@ impl BitWave {
         let Some(action) = action else {
             return false;
         };
+        if !matches!(
+            action,
+            Action::Reorder(..) | Action::Pin(_) | Action::Assign(..)
+        ) {
+            self.hub.sidebar.dismiss();
+        }
         match action {
-            Action::VoicePanel => {
-                self.hub.sidebar.clear();
-                let visible = layout.members.is_some() || self.members_drawer;
-                self.hub.sidebar.voice_selected = !visible;
-                if layout.can_dock {
-                    self.hub.members_hidden = visible;
-                    self.hub.members_shown = !visible;
-                } else {
-                    self.members_drawer = !visible;
-                }
-                ui.ctx().request_repaint();
+            Action::Home => {
+                self.go_home();
+                return true;
             }
-            Action::Quick => {
-                self.hub.sidebar.clear();
-                self.open_quick();
-            }
-            Action::Preferences => {
-                self.hub.sidebar.clear();
-                self.open_tab(Tab::Voice);
-            }
+            Action::Quick => self.open_quick(),
+            Action::Preferences => self.open_app_settings(),
             Action::Reorder(source, target) => {
                 if let Err(e) = self.find.saved().move_favorite(source, target) {
                     self.error = e.to_string();
                 }
             }
-            Action::Navigate(dest) => {
-                self.hub.sidebar.clear();
-                match dest {
-                    Destination::Friends => self.open_friends(false),
-                    Destination::Messages => self.open_friends(true),
-                    Destination::Downloads => self.open_downloads(),
-                }
-            }
+            Action::Navigate(Destination::People) => self.open_people(),
+            Action::Navigate(Destination::Downloads) => self.open_downloads(),
             Action::Select(id) => {
-                self.hub.sidebar.clear();
                 if self.tab_id != id {
                     self.hub.select(id);
                 }
             }
             Action::Join(e) => {
-                self.hub.sidebar.clear();
                 self.find.rooms.next = Some(e);
             }
-            Action::Add => return true,
+            Action::Add => self.show_add_room_menu(),
             Action::Settings(id) => {
-                self.hub.sidebar.clear();
                 if self.tab_id == id {
                     self.open_tab(Tab::Room);
                 } else {
@@ -2029,7 +1895,6 @@ impl BitWave {
                 }
             }
             Action::Edit(e) => {
-                self.hub.sidebar.clear();
                 self.edit_saved(&e);
             }
             Action::Pin(e) => {
@@ -2046,10 +1911,7 @@ impl BitWave {
                     self.error = err.to_string();
                 }
             }
-            Action::Folders(editor) => {
-                self.hub.sidebar.clear();
-                self.find.rooms.folders = Some(editor);
-            }
+            Action::Folders(editor) => self.find.rooms.folders = Some(editor),
         }
         false
     }
@@ -2097,6 +1959,86 @@ mod tests {
     }
 
     #[test]
+    fn people_link_distinguishes_private_messages_requests_and_call() {
+        let link = Link {
+            section: Section::People,
+            count: 132,
+            requests: 12,
+            calling: true,
+        };
+        assert_eq!(
+            link.tip(Section::People.label()),
+            "Přátelé a zprávy\nSoukromý hovor\nNepřečtené zprávy · 132\nŽádosti o přátelství · 12"
+        );
+        let ctx = Context::default();
+        let out = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let area = rect(0., 0., 56., 34.);
+                link.badges(ui.painter(), area, true);
+            });
+        });
+        let bounds = |label: &str| {
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let unread = bounds("99+");
+        let requests = bounds("+12");
+        let space = rect(25., 0., 31., 34.);
+        assert!(space.contains_rect(unread) && space.contains_rect(requests));
+        assert!(unread.bottom() <= requests.top());
+    }
+
+    #[test]
+    fn people_navigation_preserves_room_and_draft_in_both_layouts() {
+        for width in [860., 1040.] {
+            let ctx = Context::default();
+            let mut app = BitWave {
+                me: Some(1),
+                draft: "Rozepsáno".into(),
+                ..Default::default()
+            };
+            app.room.join(1, "Eva".into()).unwrap();
+            app.hub.sidebar.collapsed = true;
+            app.hub.sidebar.filter = RoomFilter::Favorites;
+            app.hub.sidebar.query = "Klub".into();
+            let original = app.tab_id;
+            app.open_people();
+            assert!(app.social.open);
+            let pos = pos2(30., 84.);
+            for events in [vec![], pointer(pos, true), pointer(pos, false)] {
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(rect(0., 0., width, 538.)),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                            app.people_rail(ui, rect(0., 0., 60., 538.));
+                        });
+                    },
+                );
+            }
+            assert!(!app.social.open);
+            assert_eq!(app.tab_id, original);
+            assert!(app.room.members.contains_key(&1));
+            assert_eq!(app.draft, "Rozepsáno");
+            let nav = &app.hub.sidebar;
+            assert!(nav.filter == RoomFilter::Favorites && !nav.drawer);
+            assert_eq!(nav.query, "Klub");
+            assert!(!app.members_drawer);
+            assert!(nav.collapsed);
+        }
+    }
+
+    #[test]
     fn fluent_buttons_and_room_rows_follow_the_compact_rail() {
         crate::design::activate(Appearance {
             scheme: Scheme::Fluent,
@@ -2131,15 +2073,13 @@ mod tests {
                 assert!(frame(pointer(at, true)).0.is_none());
                 frame(pointer(at, false)).0
             };
-            assert!(matches!(
-                click(128.),
-                Some(Action::Navigate(Destination::Friends))
-            ));
+            assert!(matches!(click(76.), Some(Action::Home)));
+            assert!(click(128.).is_none());
             assert!(matches!(
                 click(180.),
-                Some(Action::Navigate(Destination::Messages))
+                Some(Action::Navigate(Destination::People))
             ));
-            assert!(matches!(click(232.), Some(Action::VoicePanel)));
+            assert!(click(232.).is_none());
             assert!(matches!(
                 click(516.),
                 Some(Action::Navigate(Destination::Downloads))
@@ -2212,6 +2152,9 @@ mod tests {
                 assert!(app.hub.sidebar.sections_expanded);
                 frame(app, vec![]);
                 let out = frame(app, vec![]);
+                assert!(!out.shapes.iter().any(|entry| {
+                    matches!(&entry.shape, Shape::Text(t) if t.galley.text() == "Oblíbené")
+                }));
                 for section in Section::ORDER {
                     assert!(out.shapes.iter().any(|entry| {
                     matches!(&entry.shape, Shape::Text(t) if t.galley.text() == section.label())
@@ -2237,8 +2180,9 @@ mod tests {
         open(&mut app);
         click(&mut app, pos2(130., 180.));
         assert!(!app.hub.sidebar.sections_expanded && app.hub.sidebar.collapsed);
-        assert!(app.social.open && app.social.conversations);
+        assert!(app.social.open);
         assert_eq!(app.draft, "Rozepsáno");
+        assert_eq!(app.hub.sidebar.query, "Klub");
         crate::design::activate(Appearance {
             scheme: Scheme::Emerald,
             ..Default::default()
@@ -2251,13 +2195,9 @@ mod tests {
         for width in [64., 232.] {
             let mut frame = nav_frame(&app, width);
             assert!(frame(vec![]).0.is_none());
-            for (i, dest) in [
-                Destination::Friends,
-                Destination::Messages,
-                Destination::Downloads,
-            ]
-            .into_iter()
-            .enumerate()
+            for (i, dest) in [Destination::People, Destination::Downloads]
+                .into_iter()
+                .enumerate()
             {
                 let at = pos2(32., 97. + i as f32 * 36.);
                 assert!(frame(pointer(at, true)).0.is_none());
@@ -2407,6 +2347,110 @@ mod tests {
         nav.filter_rows(&mut rows, Some(&h));
         assert!(rows.is_empty());
         assert_eq!(nav.entries(open(), None, true).len(), 2);
+        nav.query.clear();
+        let mut temporary = nav.entries(open(), None, false);
+        nav.filter_rows(&mut temporary, None);
+        assert_eq!(temporary.len(), 2);
+        assert!(nav.filter == RoomFilter::Favorites);
+    }
+
+    #[test]
+    fn dock_and_drawer_keep_the_same_filtered_scroll_position() {
+        crate::design::activate(Appearance {
+            scheme: Scheme::Fluent,
+            ..Default::default()
+        });
+        let mut app = BitWave::default();
+        let mut nav = Sidebar::default();
+        let mut h = History::default();
+        for id in 1..=35 {
+            let code = format!("saved-{id}");
+            nav.tags.insert(Id::new(&code), Some([id; 16]));
+            h.entries.push(Saved {
+                title: format!("Klub {id}"),
+                code,
+                pinned: true,
+                ..Default::default()
+            });
+        }
+        app.find.ephemeral = false;
+        app.find.history = Some(h);
+        nav.filter = RoomFilter::Favorites;
+        nav.query = "Klub".into();
+        let ctx = Context::default();
+        let frame = |nav: &mut Sidebar, docked, events| {
+            let width = if docked { 316. } else { 264. };
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(rect(0., 0., if docked { 1280. } else { 860. }, 600.)),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        let mut panel = ui.new_child(UiBuilder::new().id_salt(("panel", docked)));
+                        nav.show(&mut panel, rect(0., 0., width, 600.), &app, docked);
+                    });
+                },
+            );
+            nav.scroll.unwrap()
+        };
+        frame(&mut nav, true, vec![]);
+        frame(
+            &mut nav,
+            true,
+            vec![
+                E::PointerMoved(pos2(175., 350.)),
+                E::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta: vec2(0., -240.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..30 {
+            frame(&mut nav, true, vec![]);
+        }
+        let (_, dock, y) = frame(&mut nav, true, vec![E::PointerGone]);
+        assert!(y > 80., "wheel did not scroll the list: {y}");
+        nav.dismiss();
+        let (_, drawer, moved) = frame(&mut nav, false, vec![]);
+        assert_ne!(dock, drawer);
+        assert!((moved - y).abs() < 1.);
+        assert!((frame(&mut nav, true, vec![]).2 - y).abs() < 1.);
+        nav.clear();
+        assert!(nav.scroll.is_none());
+    }
+
+    #[test]
+    fn quick_find_from_narrow_drawer_preserves_filter_query_and_scroll_target() {
+        let ctx = Context::default();
+        let mut app = BitWave::default();
+        let sidebar = &mut app.hub.sidebar;
+        sidebar.drawer = true;
+        sidebar.filter = RoomFilter::Favorites;
+        sidebar.query = "Klub".into();
+        sidebar.revealed = Some((9, false));
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(rect(0., 0., 860., 590.)),
+                modifiers: Modifiers::CTRL,
+                events: vec![E::Key {
+                    key: Key::K,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::CTRL,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.quick_shortcut(ctx),
+        );
+        let sidebar = &app.hub.sidebar;
+        assert!(app.quick.open && !sidebar.drawer);
+        assert!(sidebar.filter == RoomFilter::Favorites);
+        assert_eq!(sidebar.query, "Klub");
+        assert_eq!(sidebar.revealed, Some((9, false)));
     }
 
     #[test]
@@ -2482,7 +2526,8 @@ mod tests {
         frame(&mut a, 860., key(Key::Backspace));
         assert_eq!(a.hub.sidebar.query, "vypravy");
         click(&mut a, 860., 500., 230.);
-        assert!(!a.hub.sidebar.drawer && a.hub.sidebar.query.is_empty());
+        assert!(!a.hub.sidebar.drawer);
+        assert_eq!(a.hub.sidebar.query, "vypravy");
         frame(&mut a, 1040., vec![]);
         frame(&mut a, 1040., vec![]);
         let layout =

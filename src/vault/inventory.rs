@@ -4,6 +4,7 @@ pub(super) enum Item {
     Root,
     Keys,
     Attachments,
+    GifCache,
     FileRoom,
     Chat,
     Import,
@@ -32,9 +33,20 @@ impl Item {
                 }
                 "epochs" | "identity-keys" | "friends" => Some(Keys),
                 "attachments" => Some(Attachments),
+                "gif-cache" if directory => Some(GifCache),
                 "chat" => Some(Chat),
                 _ => None,
             },
+            GifCache
+                if !directory
+                    && ext == "dpapi"
+                    && (stem == "index"
+                        || (stem.len() == 2
+                            && stem.bytes().all(|c| c.is_ascii_digit())
+                            && stem < "16")) =>
+            {
+                Some(Blob)
+            }
             Keys if ext == "dpapi" => Some(Blob),
             Attachments if attachment_key(&name) => Some(FileRoom),
             FileRoom if ext == "dpapi" && attachment_key(stem) => Some(Blob),

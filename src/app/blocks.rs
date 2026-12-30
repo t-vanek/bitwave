@@ -119,6 +119,10 @@ pub(super) struct Code {
     folded: bool,
 }
 impl Code {
+    pub fn current(&self, ui: &Ui, id: Id) -> bool {
+        self.lines <= 14 || self.folded != ui.data(|d| d.get_temp::<bool>(id).unwrap_or_default())
+    }
+
     pub fn new(ui: &Ui, id: Id, mut raw: String, mut lang: String, opts: rich::Options) -> Self {
         // A fenced block includes the separator before the closing fence.
         if raw.ends_with('\n') {
@@ -173,12 +177,13 @@ impl Code {
             13.,
             s.accent,
         );
-        let copy = ui
-            .place(
+        let copy = controls::flat_button(ui, false, |ui| {
+            ui.place(
                 rect(r.right() - cw - 3., r.top() + 3., cw, 24.),
                 Button::new(if compact { "⧉" } else { "Kopírovat" }).frame(false),
             )
-            .on_hover_text("Kopírovat kód bez čísel řádků");
+        })
+        .on_hover_text("Kopírovat kód bez čísel řádků");
         if copy.clicked() {
             ui.ctx().copy_text(self.raw.clone())
         }
@@ -205,12 +210,13 @@ impl Code {
             } else {
                 "Sbalit kód".into()
             };
-            if ui
-                .place(
+            if controls::flat_button(ui, false, |ui| {
+                ui.place(
                     rect(r.left() + 3., r.bottom() - 29., r.width() - 6., 26.),
                     Button::new(label).frame(false),
                 )
-                .clicked()
+            })
+            .clicked()
             {
                 ui.data_mut(|d| d.insert_temp(id, self.folded));
                 ui.ctx().request_repaint();

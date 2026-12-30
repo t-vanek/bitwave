@@ -5,6 +5,7 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Place {
     Home,
+    People,
     Room(u64),
 }
 
@@ -27,7 +28,12 @@ impl Navigation {
         self.entries.push_back(place);
     }
 
-    fn next(&self, forward: bool, hub: &tabs::Hub) -> Option<(usize, Place)> {
+    fn next(
+        &self,
+        forward: bool,
+        hub: &tabs::Hub,
+        active_room: Option<u64>,
+    ) -> Option<(usize, Place)> {
         let current = *self.entries.get(self.index)?;
         let mut i = self.index;
         loop {
@@ -35,8 +41,8 @@ impl Navigation {
             let place = *self.entries.get(i)?;
             if place != current
                 && match place {
-                    Place::Home => true,
-                    Place::Room(id) => hub.parked().any(|s| s.id == id),
+                    Place::Home | Place::People => true,
+                    Place::Room(id) => active_room == Some(id) || hub.parked().any(|s| s.id == id),
                 }
             {
                 return Some((i, place));
@@ -47,7 +53,9 @@ impl Navigation {
 
 impl BitWave {
     fn current_place(&self) -> Option<Place> {
-        if self.in_room() {
+        if self.social.open {
+            Some(Place::People)
+        } else if self.in_room() {
             Some(Place::Room(self.tab_id))
         } else if self.session.is_none() {
             Some(Place::Home)
@@ -56,20 +64,38 @@ impl BitWave {
         }
     }
 
+    fn next_place(&self, forward: bool) -> Option<(usize, Place)> {
+        self.hub
+            .navigation
+            .next(forward, &self.hub, self.in_room().then_some(self.tab_id))
+    }
+
     pub(super) fn can_navigate(&self, forward: bool) -> bool {
-        self.hub.navigation.next(forward, &self.hub).is_some()
+        self.next_place(forward).is_some()
     }
 
     pub(super) fn navigate(&mut self, forward: bool) {
-        let Some((index, place)) = self.hub.navigation.next(forward, &self.hub) else {
+        let Some((index, place)) = self.next_place(forward) else {
             return;
         };
         match place {
+            Place::People => self.open_people(),
+            // Going back to the lobby restores its form. Only the Home button
+            // explicitly requests the landing page.
             Place::Home => self.add_room(),
             Place::Room(id) => self.activate(id),
         }
         if self.current_place() == Some(place) {
             self.hub.navigation.index = index;
+        }
+    }
+
+    // Use the same cursor as Alt+Left, even with native window decorations.
+    pub(in crate::app) fn people_back(&mut self) {
+        if self.can_navigate(false) {
+            self.navigate(false);
+        } else {
+            self.leave_people();
         }
     }
 
@@ -118,7 +144,7 @@ mod tests {
         trail.visit(Place::Room(0));
         trail.visit(Place::Room(1));
         let empty = tabs::Hub::default();
-        assert_eq!(trail.next(false, &empty), Some((0, Place::Home)));
+        assert_eq!(trail.next(false, &empty, None), Some((0, Place::Home)));
         assert_eq!(trail.entries.len(), 3);
         trail.index = 0;
         trail.visit(Place::Room(2));
@@ -128,6 +154,22 @@ mod tests {
         }
         assert_eq!(trail.entries.len(), 64);
         assert_eq!(trail.index, 63);
-        assert_eq!(trail.next(false, &empty), None);
+        assert_eq!(trail.next(false, &empty, None), None);
+    }
+
+    #[test]
+    fn people_travel_keeps_the_live_room_and_skips_closed_ones() {
+        let mut trail = Navigation::default();
+        let empty = tabs::Hub::default();
+        trail.visit(Place::Home);
+        trail.visit(Place::Room(7));
+        trail.visit(Place::People);
+        assert_eq!(
+            trail.next(false, &empty, Some(7)),
+            Some((1, Place::Room(7)))
+        );
+        assert_eq!(trail.next(false, &empty, None), Some((0, Place::Home)));
+        trail.index = 1;
+        assert_eq!(trail.next(true, &empty, Some(7)), Some((2, Place::People)));
     }
 }

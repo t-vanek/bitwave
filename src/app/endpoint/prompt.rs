@@ -273,21 +273,26 @@ impl Challenge {
                 } else {
                     &mut self.pass
                 };
-                let response = ui.add(
-                    TextEdit::singleline(&mut **value)
-                        .id_salt(("endpoint-password", confirm))
-                        .password(true)
-                        .char_limit(256)
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(10, 9))
-                        .hint_text(if confirm {
-                            "Zopakuj heslo"
-                        } else if setup {
-                            "Nové místní heslo"
-                        } else {
-                            "Místní heslo BitWave"
-                        }),
-                );
+                let label = ui.label(if confirm {
+                    "Potvrzení hesla"
+                } else if setup {
+                    "Nové místní heslo"
+                } else {
+                    "Místní heslo BitWave"
+                });
+                let response = ui
+                    .add(
+                        TextBox::secret(value, 256)
+                            .id_salt(("endpoint-password", confirm))
+                            .hint(if confirm {
+                                "Zopakuj heslo"
+                            } else if setup {
+                                "Alespoň 12 znaků"
+                            } else {
+                                "Zadej heslo"
+                            }),
+                    )
+                    .labelled_by(label.id);
                 enter |= response.lost_focus()
                     && ui.input(|i| i.key_pressed(Key::Enter))
                     && (!setup || confirm);
@@ -321,10 +326,8 @@ impl Challenge {
             if ui
                 .add_enabled(
                     enabled,
-                    Button::new(RichText::new(label).color(swatch().ink).strong())
-                        .fill(swatch().accent)
-                        .min_size(vec2(ui.available_width(), 40.))
-                        .corner_radius(radius(10)),
+                    settings_ui::primary(label)
+                        .min_size(vec2(ui.available_width(), TEXT_BOX_HEIGHT)),
                 )
                 .clicked()
                 || (enabled && enter)
@@ -343,7 +346,9 @@ impl Challenge {
                 command = Command::Back;
             }
         }
-        if !unlock && (ui.button("Zrušit").clicked() || ui.input(|i| i.key_pressed(Key::Escape))) {
+        if !unlock
+            && (ui.action_button("Zrušit").clicked() || ui.input(|i| i.key_pressed(Key::Escape)))
+        {
             command = Command::Cancel;
         }
         command
@@ -373,6 +378,7 @@ impl BitWave {
                 Frame::new().fill(swatch().panel).stroke(Stroke::new(1.0_f32,swatch().border)).corner_radius(18)
             };
             frame.inner_margin(26).show(&mut box_ui,|ui|{
+                crate::design::controls::apply(ui.style_mut());
                 ui.set_width(width);
                 ui.horizontal(|ui|{
                     let (r,_)=ui.allocate_exact_size(vec2(24.,26.),Sense::hover());

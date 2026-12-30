@@ -1,11 +1,15 @@
 use eframe::egui::*;
 
 mod acrylic;
+pub mod controls;
 pub use acrylic::{acrylic, acrylic_panel, set_aurora_phase};
+pub use controls::FluentButtons;
 #[path = "fluent_colors.rs"]
 mod fluent_colors;
 mod surfaces;
 pub use surfaces::*;
+mod textbox;
+pub use textbox::{TEXT_BOX_HEIGHT, TextBox};
 mod theme;
 pub use theme::*;
 
@@ -25,7 +29,6 @@ pub fn visuals() -> Visuals {
     v.hyperlink_color = swatch().accent;
     v.window_shadow = window_shadow();
     v.popup_shadow = window_shadow();
-    v.widgets.inactive.fg_stroke.color = swatch().text;
     v.widgets.noninteractive.fg_stroke.color = swatch().sub;
     v.selection.stroke = Stroke::new(1_f32, swatch().accent);
     v.extreme_bg_color = swatch().input;
@@ -33,27 +36,9 @@ pub fn visuals() -> Visuals {
     v.selection.bg_fill = swatch().input.lerp_to_gamma(swatch().accent, 0.34);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, swatch().border);
     v.widgets.noninteractive.bg_fill = swatch().input;
-    v.widgets.inactive.bg_fill = swatch().input;
-    v.widgets.inactive.bg_stroke = Stroke::new(1_f32, swatch().control_border());
-    v.widgets.inactive.weak_bg_fill = swatch().action;
-    v.widgets.hovered.weak_bg_fill = swatch().action.lerp_to_gamma(swatch().accent, 0.09);
-    v.widgets.hovered.bg_stroke = Stroke::new(1_f32, swatch().accent);
-    v.widgets.active.bg_stroke = Stroke::new(1_f32, swatch().accent);
-    v.widgets.active.weak_bg_fill = swatch().selected;
-    v.widgets.active.fg_stroke.color = swatch().accent;
-    v.widgets.inactive.corner_radius = 4.into();
-    v.widgets.hovered.corner_radius = 4.into();
-    v.widgets.active.corner_radius = 4.into();
+    controls::button_visuals(&mut v);
     if swatch().fluent {
-        v.widgets.open.corner_radius = 4.into();
         v.widgets.noninteractive.corner_radius = 2.into();
-        v.widgets.hovered.fg_stroke.color = swatch().text;
-        v.widgets.open.bg_fill = swatch().selected;
-        v.widgets.open.weak_bg_fill = swatch().selected;
-        v.widgets.open.bg_stroke = Stroke::new(1_f32, swatch().accent);
-        v.widgets.open.fg_stroke.color = swatch().accent;
-        v.widgets.hovered.bg_fill = swatch().field;
-        v.widgets.active.bg_fill = swatch().selected;
         v.warn_fg_color = AMBER;
         v.error_fg_color = swatch().danger;
     }
@@ -143,6 +128,13 @@ pub fn avatar_sized(p: &Painter, at: Pos2, name: &str, id: u32, side: f32) {
 pub enum Icon {
     Sidebar,
     Members,
+    Person,
+    Lock,
+    Wave,
+    Spelling,
+    Format,
+    Table,
+    ClearSearch,
     Close,
     Shield,
     Speaker,
@@ -155,7 +147,10 @@ pub enum Icon {
     Push,
     Settings,
     AppSettings,
+    Back,
     Arrow,
+    ArrowUp,
+    ArrowDown,
     Copy,
     Mic,
     Mute,
@@ -170,6 +165,9 @@ pub enum Icon {
     Trash,
     Search,
     Folder,
+    Home,
+    Star,
+    WindowTop,
     Pin,
     History,
     Storage,
@@ -199,6 +197,60 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
         );
     };
     match kind {
+        Icon::Table => {
+            outline(-8., -7., 16., 14., 2);
+            path(&[(-8., -2.), (8., -2.)]);
+            path(&[(-8., 2.5), (8., 2.5)]);
+            path(&[(-2., -7.), (-2., 7.)]);
+        }
+        Icon::Person => {
+            p.circle_stroke(at + vec2(0., -4.), 4., stroke);
+            path(&[
+                (-8., 8.),
+                (-8., 6.),
+                (-6., 3.),
+                (-3., 2.),
+                (3., 2.),
+                (6., 3.),
+                (8., 6.),
+                (8., 8.),
+            ]);
+        }
+        Icon::Lock => {
+            outline(-7., -1., 14., 10., 2);
+            path(&[
+                (-4., -1.),
+                (-4., -5.),
+                (-3., -7.),
+                (-1., -8.),
+                (1., -8.),
+                (3., -7.),
+                (4., -5.),
+                (4., -1.),
+            ]);
+            path(&[(0., 3.), (0., 5.)]);
+        }
+        Icon::Wave => {
+            for (x, h) in [(-8., 2.), (-4., 5.), (0., 8.), (4., 4.), (8., 2.)] {
+                path(&[(x, -h), (x, h)]);
+            }
+        }
+        Icon::Spelling => {
+            path(&[(-8., 4.), (-3., -8.), (2., 4.)]);
+            path(&[(-6., 0.), (0., 0.)]);
+            path(&[(1., 6.), (4., 8.), (9., 2.)]);
+        }
+        Icon::Format => {
+            path(&[(-8., -4.), (-8., -7.), (8., -7.), (8., -4.)]);
+            path(&[(0., -7.), (0., 5.)]);
+            path(&[(-4., 5.), (4., 5.)]);
+            path(&[(-8., 9.), (8., 9.)]);
+        }
+        Icon::ClearSearch => {
+            p.circle_stroke(at, 7.5, stroke);
+            path(&[(-2.5, -2.5), (2.5, 2.5)]);
+            path(&[(-2.5, 2.5), (2.5, -2.5)]);
+        }
         Icon::More => {
             for dx in [-6., 0., 6.] {
                 p.circle_filled(at + vec2(dx, 0.), 1.65, c);
@@ -375,9 +427,22 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
                 p.circle_stroke(at + vec2(x, y), 2.3, stroke);
             }
         }
+        Icon::Back => {
+            path(&[(8., 0.), (-8., 0.)]);
+            path(&[(-2., -6.), (-8., 0.), (-2., 6.)]);
+        }
         Icon::Arrow => {
             path(&[(-8., 0.), (8., 0.)]);
             path(&[(2., -6.), (8., 0.), (2., 6.)]);
+        }
+        Icon::ArrowUp | Icon::ArrowDown => {
+            let d = if matches!(kind, Icon::ArrowUp) {
+                -1.
+            } else {
+                1.
+            };
+            path(&[(0., -8. * d), (0., 8. * d)]);
+            path(&[(-6., 2. * d), (0., 8. * d), (6., 2. * d)]);
         }
         Icon::Plus => {
             path(&[(-7., 0.), (7., 0.)]);
@@ -466,6 +531,34 @@ pub fn icon(p: &Painter, at: Pos2, kind: Icon, c: Color32) {
         Icon::Search => {
             p.circle_stroke(at + vec2(-2., -2.), 6., stroke);
             path(&[(2.5, 2.5), (8., 8.)]);
+        }
+        Icon::Home => path(&[
+            (-9., 0.),
+            (0., -8.),
+            (9., 0.),
+            (7., 0.),
+            (7., 7.),
+            (2., 7.),
+            (2., 2.),
+            (-2., 2.),
+            (-2., 7.),
+            (-7., 7.),
+            (-7., 0.),
+            (-9., 0.),
+        ]),
+        Icon::Star => {
+            let points = (0..10)
+                .map(|i| {
+                    let angle = i as f32 * std::f32::consts::PI / 5. - std::f32::consts::FRAC_PI_2;
+                    at + Vec2::angled(angle) * if i % 2 == 0 { 10. } else { 4.8 }
+                })
+                .collect();
+            p.add(Shape::closed_line(points, stroke));
+        }
+        Icon::WindowTop => {
+            outline(-9., -7., 18., 14., 2);
+            path(&[(-9., -3.), (9., -3.)]);
+            path(&[(-3., 3.), (0., 0.), (3., 3.)]);
         }
         Icon::Pin => {
             path(&[(1., -8.), (8., -1.)]);
@@ -565,24 +658,17 @@ pub fn button_response(
         .allocate_rect(r, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     let p = ui.painter();
-    let hover = if ui.style().animation_time > 0. {
-        ui.ctx()
-            .animate_bool_with_time(response.id.with("hover"), response.hovered(), 0.10)
+    let c = swatch();
+    let tint = if [ROSE, c.danger].contains(&bg) {
+        bg
+    } else if [ROSE, c.danger].contains(&fg) {
+        fg
     } else {
-        u8::from(response.hovered()) as f32
+        c.accent
     };
-    let fill = if response.is_pointer_button_down_on() {
-        bg.gamma_multiply(0.8)
-    } else {
-        bg.lerp_to_gamma(Color32::WHITE, 0.10 * hover)
-    };
-    panel(
-        p,
-        r,
-        10,
-        fill,
-        if response.has_focus() { IRIS } else { fill },
-    );
+    let (fill, edge) = controls::interaction_tinted(&response, bg, bg, tint);
+    panel(p, r, 8, fill, edge);
+    controls::reveal(p, &response, r);
     let p = &p.with_clip_rect(r.intersect(ui.clip_rect()));
     let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(15.), fg);
     let gap = if glyph.is_some() && !label.is_empty() {
@@ -613,6 +699,119 @@ pub fn button_response(
     );
     response
 }
+/// Single-line search with fixed edges. Typing swaps the shortcut for the
+/// clear action without moving the caret, the left inset or the outer frame.
+pub fn search_field(
+    ui: &mut Ui,
+    bounds: Rect,
+    value: &mut String,
+    hint: &str,
+    limit: usize,
+    shortcut: Option<&str>,
+) -> Response {
+    let c = swatch();
+    let id = ui.make_persistent_id(hint);
+    let focus = ui.memory(|m| m.has_focus(id));
+    let mut row = ui.new_child(UiBuilder::new().max_rect(bounds).id_salt(id));
+    let p = row
+        .painter()
+        .with_clip_rect(bounds.intersect(row.clip_rect()));
+    let hovered = row.rect_contains_pointer(bounds);
+    p.add(textbox::input_frame(bounds, focus, hovered));
+    let magnifier = bounds.width() >= 100.;
+    let left = if magnifier { 34. } else { 7. };
+    if magnifier {
+        let lens = bounds.with_max_x(bounds.left() + left);
+        icon(
+            &p,
+            lens.center(),
+            Icon::Search,
+            if focus { c.accent } else { c.sub },
+        );
+        // The lens and shortcut focus the editor without adding extra Tab stops.
+        if row
+            .interact(lens, id.with("lens"), Sense::CLICK)
+            .on_hover_cursor(CursorIcon::Text)
+            .clicked()
+        {
+            row.memory_mut(|m| m.request_focus(id));
+        }
+    }
+    let empty = value.is_empty();
+    let shortcut = shortcut.filter(|_| empty && !focus && bounds.width() >= 225.);
+    let right = if shortcut.is_some() {
+        62.
+    } else if !empty && bounds.width() >= 80. {
+        34.
+    } else {
+        8.
+    };
+    let text_area = rect(
+        bounds.left() + left,
+        bounds.top(),
+        (bounds.width() - left - right).max(1.),
+        bounds.height(),
+    );
+    let mut response = row.place(
+        text_area,
+        TextEdit::singleline(value)
+            .id(id)
+            .frame(false)
+            .margin(0)
+            .font(FontId::proportional(if bounds.height() >= 40. {
+                16.
+            } else {
+                14.
+            }))
+            .vertical_align(Align::Center)
+            .desired_width(text_area.width())
+            .text_color(c.text)
+            .hint_text(RichText::new(hint).color(c.sub))
+            .char_limit(limit),
+    );
+    if !value.is_empty() && bounds.width() >= 80. {
+        let clear = bounds.with_min_x(bounds.right() - 34.);
+        let button = row
+            .interact(clear, id.with("clear"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        button.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, row.is_enabled(), "Vymazat hledání")
+        });
+        let hot = button.hovered() || button.has_focus();
+        let (fill, edge) =
+            controls::interaction(&button, Color32::TRANSPARENT, Color32::TRANSPARENT);
+        panel(&p, clear.shrink(4.), 6, fill, edge);
+        controls::reveal(&p, &button, clear.shrink(4.));
+        icon(
+            &p,
+            clear.center(),
+            Icon::ClearSearch,
+            if hot { c.accent } else { c.sub },
+        );
+        if button.on_hover_text("Vymazat hledání").clicked() {
+            value.clear();
+            response.mark_changed();
+            response.request_focus();
+        }
+    } else if let Some(key) = shortcut {
+        let chip = Rect::from_center_size(bounds.right_center() - vec2(31., 0.), vec2(48., 21.));
+        panel(&p, chip, 5, c.panel, c.border);
+        center(&p, chip.center(), key, 12., c.sub);
+        if row
+            .interact(
+                bounds.with_min_x(text_area.right()),
+                id.with("focus"),
+                Sense::CLICK,
+            )
+            .on_hover_cursor(CursorIcon::Text)
+            .clicked()
+        {
+            response.request_focus();
+        }
+    }
+    response
+}
+
 pub fn field(
     ui: &mut Ui,
     r: Rect,

@@ -132,7 +132,7 @@ fn choose(ui: &Ui, id: Id, opts: rich::Options) -> Option<String> {
             .iter()
             .enumerate()
             {
-                if ui.button(*label).clicked()
+                if ui.action_button(*label).clicked()
                     && let Some(raw) = paste::current(seq)
                 {
                     let text = paste::normalize(&raw, true);
@@ -148,7 +148,7 @@ fn choose(ui: &Ui, id: Id, opts: rich::Options) -> Option<String> {
         } else {
             ui.label("Schránka se změnila nebo neobsahuje podporovaný text.");
         }
-        done = ui.button("Zrušit").clicked();
+        done = ui.action_button("Zrušit").clicked();
     });
     if done || resp.should_close() || result.is_some() {
         ui.data_mut(|d| d.remove::<u32>(key));
@@ -386,24 +386,33 @@ pub(super) fn status(
         if wide {
             ui.label(RichText::new(label).size(13.).color(swatch().accent));
         }
-        ui.menu_button(if wide { "Možnosti" } else { "Vložit jako" }, |ui| {
-            for (i, label) in [
-                "Zachovat formátování",
-                "Prostý text",
-                "Markdown",
-                "Blok kódu",
-                "Tabulka",
-                "Vrátit automatickou úpravu",
-            ]
-            .iter()
-            .enumerate()
-            {
-                if ui.button(*label).clicked() {
-                    op = Some(i);
-                    ui.close();
+        let hit = ui.add(Button::new(if wide { "Možnosti" } else { "Vložit jako" }).frame(false));
+        context_menu::surface(
+            ui,
+            Popup::menu(&hit).align(RectAlign::TOP_START),
+            244.,
+            |ui| {
+                for (i, (glyph, label)) in [
+                    (Icon::Format, "Zachovat formátování"),
+                    (Icon::Chat, "Prostý text"),
+                    (Icon::Edit, "Markdown"),
+                    (Icon::Keyboard, "Blok kódu"),
+                    (Icon::Table, "Tabulka"),
+                    (Icon::Reply, "Vrátit automatickou úpravu"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if i == 5 {
+                        ui.separator();
+                    }
+                    if context_menu::item(ui, glyph, label) {
+                        op = Some(i);
+                        ui.close();
+                    }
                 }
-            }
-        });
+            },
+        );
     });
     let Some(mode) = op else { return false };
     let Some(raw) = paste::current(recent.seq) else {
@@ -500,12 +509,7 @@ pub(super) fn aa_button(ui: &mut Ui, id: Id, area: Rect, open: bool) -> Rect {
     if reserve == 0. {
         return area;
     }
-    let slot = rect(
-        area.right() - 34.,
-        area.bottom() - area.height().min(48.) * 0.5 - 15.,
-        32.,
-        30.,
-    );
+    let slot = rect(area.right() - 34., area.center().y - 15., 32., 30.);
     let hint = if open {
         "Skrýt formátování"
     } else {
@@ -517,19 +521,30 @@ pub(super) fn aa_button(ui: &mut Ui, id: Id, area: Rect, open: bool) -> Rect {
         .on_hover_text(hint);
     hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
     let active = open || hit.hovered() || hit.has_focus();
-    let t = ui.ctx().animate_bool_with_time(
-        key.with("hover"),
-        active,
-        ui.style().animation_time.min(0.10),
+    let base = if open {
+        swatch().selected
+    } else {
+        Color32::TRANSPARENT
+    };
+    let (fill, border) = controls::interaction(&hit, base, Color32::TRANSPARENT);
+    ui.painter().rect(
+        slot,
+        5,
+        fill,
+        Stroke::new(1_f32, border),
+        StrokeKind::Inside,
     );
-    ui.painter()
-        .rect_filled(slot, 5, swatch().selected.gamma_multiply(t));
+    controls::reveal(ui.painter(), &hit, slot);
     center(
         ui.painter(),
         slot.center(),
         "Aa",
         16.,
-        swatch().sub.lerp_to_gamma(swatch().accent, t),
+        if active {
+            swatch().accent
+        } else {
+            swatch().sub
+        },
     );
     if hit.clicked()
         || open
@@ -583,9 +598,14 @@ fn draw_tool(ui: &Ui, id: Id, r: Rect, action: Tool, hint: &str, active: bool) -
     } else {
         swatch().text
     };
-    if active || hit.hovered() || hit.has_focus() {
-        p.rect_filled(r, 4, swatch().selected);
-    }
+    let base = if active {
+        swatch().selected
+    } else {
+        Color32::TRANSPARENT
+    };
+    let (fill, border) = controls::interaction(&hit, base, Color32::TRANSPARENT);
+    p.rect(r, 4, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
+    controls::reveal(p, &hit, r);
     let a = r.center();
     let stroke = Stroke::new(1.55_f32, c);
     let path = |pts: &[(f32, f32)]| {
@@ -688,7 +708,7 @@ pub(super) fn toolbar(ui: &Ui, id: Id, area: Rect, value: &mut String) -> bool {
     if ui.data(|d| d.get_temp::<bool>(invalid).unwrap_or_default()) {
         let out = Modal::new(invalid).show(ui.ctx(), |ui| {
             ui.label("V textu se nepodařilo rozpoznat sloupce. Vložený text zůstává beze změny.");
-            ui.button("Zavřít").clicked()
+            ui.action_button("Zavřít").clicked()
         });
         if out.inner || out.should_close() {
             ui.data_mut(|d| d.remove::<bool>(invalid));
@@ -699,7 +719,7 @@ pub(super) fn toolbar(ui: &Ui, id: Id, area: Rect, value: &mut String) -> bool {
         let r = Modal::new(key).show(ui.ctx(), |ui| {
             ui.heading("Text je pro editor příliš dlouhý");
             ui.label("Vlož menší část nebo přilož celý soubor. Původní zpráva zůstala zachovaná.");
-            ui.button("Zavřít").clicked()
+            ui.action_button("Zavřít").clicked()
         });
         if r.inner || r.should_close() {
             ui.data_mut(|d| d.remove::<bool>(key))
@@ -786,6 +806,13 @@ pub(super) fn toolbar(ui: &Ui, id: Id, area: Rect, value: &mut String) -> bool {
                     Sense::hover()
                 },
             );
+            if enabled {
+                let (fill, border) =
+                    controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
+                ui.painter()
+                    .rect(r, 4, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
+                controls::reveal(ui.painter(), &hit, r);
+            }
             let tint = if !enabled {
                 swatch().border
             } else if hit.hovered() || hit.has_focus() {
@@ -890,21 +917,21 @@ pub(super) fn overflow(ui: &Ui, r: &Response, value: &str, can_send: bool) -> Ov
         .pivot(Align2::LEFT_BOTTOM)
         .fixed_pos(r.rect.left_top() - vec2(0., 4.))
         .show(ui.ctx(), |ui| {
-            Frame::popup(ui.style()).show(ui, |ui| {
+            context_menu::frame(ui).show(ui, |ui| {
+                context_menu::layout(
+                    ui,
+                    282_f32.min((ui.ctx().content_rect().width() - 24.).max(1.)),
+                );
                 ui.label(
                     RichText::new(format!("{len} / 16 384 znaků · zkrať text nebo ho rozděl"))
                         .color(AMBER),
                 );
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(can_send, Button::new("Odeslat po částech"))
-                        .clicked()
-                    {
+                ui.separator();
+                ui.add_enabled_ui(can_send, |ui| {
+                    if context_menu::item(ui, Icon::Send, "Odeslat po částech") {
                         action = Overflow::Split
                     }
-                    if ui
-                        .add_enabled(can_send, Button::new("Přiložit jako TXT"))
-                        .clicked()
+                    if context_menu::item(ui, Icon::Folder, "Přiložit jako TXT")
                         && let Some(path) = crate::files::choose_save("Zpráva.txt")
                         && !crate::net::media_blocked()
                     {

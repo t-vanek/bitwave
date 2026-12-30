@@ -64,9 +64,8 @@ impl BitWave {
         if !info.profile || call && !info.call {
             return;
         }
+        self.open_friends(conversation && info.friend);
         self.social.choose(key);
-        self.social.conversations = conversation && info.friend;
-        self.social.open = true;
         if call {
             self.dial(key);
         }

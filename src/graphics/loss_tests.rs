@@ -84,10 +84,15 @@ fn rebind(remove: bool) -> anyhow::Result<()> {
             None,
             Default::default(),
         ))?;
+        let previous = av1::adapter_epoch();
         av1::bind(&renderer, generation != 0)?;
+        let bound = av1::adapter_epoch();
+        assert_ne!(bound, previous);
         println!("Generation {generation}");
         exercise(&renderer, remove && generation == 0)?;
         av1::unbind()?;
+        assert_ne!(av1::adapter_epoch(), bound);
+        assert!(!av1::available());
         assert!(av1::Codec::decoder().is_none());
         assert!(av1::adapter_name().is_none());
         let stats = av1::stats();

@@ -45,11 +45,11 @@ pub(super) fn stop_confirmation(
         "Zpráva a stažené kopie zůstanou. Pro nové sdílení musíš soubor poslat znovu.",
     );
     ui.horizontal(|ui| {
-        if ui.button("Zrušit").clicked() {
+        if ui.action_button("Zrušit").clicked() {
             answer = Some(false);
         }
         if ui
-            .button(RichText::new("Ukončit sdílení").color(ROSE))
+            .action_button(RichText::new("Ukončit sdílení").color(ROSE))
             .clicked()
         {
             answer = Some(true);
@@ -184,10 +184,16 @@ impl Toolbar {
                 .on_hover_cursor(CursorIcon::PointingHand);
             hit.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
             let more = matches!(glyph, Icon::More);
-            let hot = hit.hovered() || hit.has_focus() || more && opened;
-            if hot {
-                p.rect_filled(r, 6, s.selected);
-            }
+            let selected = more && opened;
+            let hot = hit.hovered() || hit.has_focus() || selected;
+            let base = if selected {
+                s.selected
+            } else {
+                Color32::TRANSPARENT
+            };
+            let (fill, border) = controls::interaction(&hit, base, Color32::TRANSPARENT);
+            p.rect(r, 6, fill, Stroke::new(1_f32, border), StrokeKind::Inside);
+            controls::reveal(&p, &hit, r);
             icon(&p, r.center(), glyph, if hot { s.accent } else { s.text });
             if hit.clicked() {
                 if more {
@@ -360,7 +366,7 @@ pub(super) fn perform(
     }
 }
 fn edit_text(line: &Line) -> String {
-    line.klipy()
+    line.legacy_media()
         .map_or(line.body.as_str(), |(_, caption)| caption)
         .to_owned()
 }
@@ -382,9 +388,9 @@ pub(super) fn quote(
         return "Původní zpráva byla smazána".into();
     }
     let name = line.display_name(names);
-    let text = if let Some((id, caption)) = line.klipy() {
+    let text = if let Some((id, caption)) = line.legacy_media() {
         if caption.is_empty() {
-            id.kind.label()
+            id.label()
         } else {
             caption
         }
@@ -451,7 +457,6 @@ impl BitWave {
         ) || ui.input(|i| i.key_pressed(Key::Escape))
             && !spell::strip::active(ui, ui.make_persistent_id("Napiš zprávu…"))
             && !Popup::is_any_open(ui.ctx())
-            && !self.media.emoji
             && self.media.menu.is_none()
         {
             self.media.reply = None;
@@ -504,20 +509,20 @@ impl BitWave {
                     if !only_reactions {
                         ui.add_space(4.);
                         ui.horizontal(|ui|{
-                            if ui.button(RichText::new("↩  Odpovědět").color(swatch().accent)).clicked(){
+                            if ui.action_button(RichText::new("↩  Odpovědět").color(swatch().accent)).clicked(){
                                 self.media.reply=Some(id);
                                 self.media.focus=true;
                                 close=true;
                             }
-                            if ui.button(if details.pin()==Some(true) {"Odepnout"} else {"Připnout"}).clicked(){
+                            if ui.action_button(if details.pin()==Some(true) {"Odepnout"} else {"Připnout"}).clicked(){
                                 change=Some(Change::React(id,PIN.into()));
                             }
                             if editable{
-                                if ui.button("Upravit").clicked(){next=Some(Menu::Edit(id,edit_text(line)));}
-                                if ui.button(RichText::new("Smazat").color(ROSE)).clicked(){next=Some(Menu::Delete(id));}
+                                if ui.action_button("Upravit").clicked(){next=Some(Menu::Edit(id,edit_text(line)));}
+                                if ui.action_button(RichText::new("Smazat").color(ROSE)).clicked(){next=Some(Menu::Delete(id));}
                             }
                         });
-                        if sharing.is_some() && ui.button(RichText::new("Ukončit sdílení souboru").color(ROSE)).clicked() {
+                        if sharing.is_some() && ui.action_button(RichText::new("Ukončit sdílení souboru").color(ROSE)).clicked() {
                             next = Some(Menu::StopSharing(id));
                         }
                         ui.separator();
@@ -537,8 +542,8 @@ impl BitWave {
                         });
                     }
                     ui.horizontal(|ui|{
-                        if ui.button("Zavřít").clicked(){close=true;}
-                        if ui.button(RichText::new("Emoji Windows   ·   Win + .").color(swatch().accent)).clicked(){next=Some(Menu::Windows(id,String::new(),true));}
+                        if ui.action_button("Zavřít").clicked(){close=true;}
+                        if ui.action_button(RichText::new("Emoji Windows   ·   Win + .").color(swatch().accent)).clicked(){next=Some(Menu::Windows(id,String::new(),true));}
                     });
                 }
                 Menu::Windows(_,text,open)=>{
@@ -547,25 +552,25 @@ impl BitWave {
                     let field=crate::emoji::edit(ui,text,|e|e.desired_width(380.).char_limit(48).hint_text("Win + tečka"));
                     if std::mem::take(open){field.request_focus();crate::emoji::open();}
                     ui.horizontal(|ui|{
-                        if ui.button("Zpět").clicked(){next=Some(Menu::Choose(id));}
-                        if ui.button("Otevřít panel").clicked(){field.request_focus();crate::emoji::open();}
-                        if ui.add_enabled(crate::emoji::valid(text),Button::new(RichText::new("Potvrdit").color(swatch().ink)).fill(swatch().accent)).clicked(){
+                        if ui.action_button("Zpět").clicked(){next=Some(Menu::Choose(id));}
+                        if ui.action_button("Otevřít panel").clicked(){field.request_focus();crate::emoji::open();}
+                        if ui.add_enabled(crate::emoji::valid(text),settings_ui::primary("Potvrdit")).clicked(){
                             change=Some(Change::React(id,text.clone()));
                         }
                     });
                 }
                 Menu::Edit(_,text) if editable=>{
-                    let external=line.klipy();
+                    let external=line.legacy_media();
                     let attachment=meta.image.is_some() || details.file.is_some() || external.is_some();
                     ui.heading(if attachment{"Upravit popisek"}else{"Upravit zprávu"});
                     let submit=self.preferences.chat.dialog(ui,ui.make_persistent_id(("edit-message",id)),text,"Text zprávy…",380.,spell::Input::room(&mut self.spellbook,self.tab_id,&self.room).in_room(self.effects.room_key));
                     let message=external.map_or_else(||text.clone(),|(item,_)|item.message(text));
                     let too_long=message.chars().count()>CHAT_LIMIT;
-                    if too_long { ui.colored_label(ROSE,"Zkrať text na nejvýše 16 384 znaků včetně případného odkazu KLIPY."); }
+                    if too_long { ui.colored_label(ROSE,"Zkrať text na nejvýše 16 384 znaků včetně označení média."); }
                     let ok=!too_long && (attachment||!message.trim().is_empty()) && message!=line.body;
                     ui.horizontal(|ui|{
-                        if ui.button("Zrušit").clicked(){close=true;}
-                        if ui.add_enabled(ok,Button::new(RichText::new("Uložit změny").color(swatch().ink)).fill(swatch().accent)).clicked()
+                        if ui.action_button("Zrušit").clicked(){close=true;}
+                        if ui.add_enabled(ok,settings_ui::primary("Uložit změny")).clicked()
                         ||ok && submit {
                             change=Some(Change::Edit(id,message));
                         }
@@ -584,8 +589,8 @@ impl BitWave {
                     ui.add(Label::new(RichText::new(quote(&self.chat,id,&self.media.names)).color(swatch().text)).truncate());
                     ui.label("Po synchronizaci zmizí i příloha a reakce. Uložené kopie mimo BitWave mohou zůstat.");
                     ui.horizontal(|ui|{
-                        if ui.button("Zrušit").clicked(){close=true;}
-                        if ui.button(RichText::new("Smazat zprávu").color(ROSE)).clicked(){change=Some(Change::Delete(id));}
+                        if ui.action_button("Zrušit").clicked(){close=true;}
+                        if ui.action_button(RichText::new("Smazat zprávu").color(ROSE)).clicked(){change=Some(Change::Delete(id));}
                     });
                 }
                 _=>close=true,

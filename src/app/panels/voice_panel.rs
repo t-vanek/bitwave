@@ -40,7 +40,7 @@ fn listeners(room: &Room, me: Option<Peer>) -> (String, String) {
 
 // Use the worst currently measured QUIC path, just as the video HUD does.
 // Missing samples are distinct from a measured absence of packet loss.
-fn signal(link: LinkSample) -> (usize, &'static str) {
+pub(in crate::app) fn signal(link: LinkSample) -> (usize, &'static str) {
     if link.loss.is_some_and(|p| p >= 2.) {
         (1, "Ztráty paketů")
     } else if let Some(ms) = link.rtt_ms {
@@ -62,7 +62,36 @@ fn signal(link: LinkSample) -> (usize, &'static str) {
     }
 }
 
-fn quality(ui: &Ui, r: Rect, link: LinkSample, direct: bool) {
+fn stream_details(ui: &mut Ui, name: &str, stats: Option<crate::audio::opus::Stats>, stereo: bool) {
+    ui.separator();
+    ui.add(Label::new(RichText::new(name).strong()).truncate());
+    let Some(s) = stats else {
+        ui.label("PCM · 16 kHz · starší klient");
+        return;
+    };
+    let mode = if stereo { "stereo" } else { "mono" };
+    ui.label(format!("Opus · 48 kHz · {mode} · {:.0} kb/s", s.kbps))
+        .on_hover_text("Průměrný datový tok přijatých snímků bez síťové režie.");
+    ui.label(format!("Kolísání příchodu   {:.1} ms", s.jitter_ms));
+    ui.label(format!(
+        "V paměti   {} ms   ·   cíl {} ms",
+        s.buffered_ms, s.target_ms
+    ));
+    if !stereo {
+        ui.label(format!("Obnoveno (FEC)   {}", s.fec))
+            .on_hover_text("Chybějící snímky obnovené pomocí dat v dalším paketu.");
+    }
+    ui.label(format!("Nahrazeno (PLC)   {}", s.plc))
+        .on_hover_text("Chybějící snímky, jejichž zvuk odhadl dekodér.");
+    ui.label(format!(
+        "Pozdě   {}   ·   vynecháno   {}",
+        s.late, s.dropped
+    ));
+    ui.label(format!("Opětovné načtení   {}", s.restarts))
+        .on_hover_text("Kolikrát musel přehrávač po výpadku znovu naplnit paměť.");
+}
+
+fn quality(ui: &Ui, r: Rect, link: LinkSample, direct: bool, details: impl FnOnce(&mut Ui)) {
     let c = swatch();
     let (level, hint) = signal(link);
     let tint = match level {
@@ -75,21 +104,10 @@ fn quality(ui: &Ui, r: Rect, link: LinkSample, direct: bool) {
     let loss = link.loss.map_or("—".into(), |v| format!("{v:.1} %"));
     let hit = ui.interact(r, ui.id().with("link-quality"), Sense::click());
     let p = ui.painter();
-    if hit.hovered() || hit.has_focus() {
-        p.rect_filled(r, 4, c.action);
-    }
-    for i in 0..4 {
-        let h = 4. + 3. * i as f32;
-        p.rect_filled(
-            rect(r.left() + 4. + 5. * i as f32, r.center().y + 6. - h, 3., h),
-            1,
-            if i < level {
-                tint
-            } else {
-                c.border.lerp_to_gamma(c.sub, 0.42)
-            },
-        );
-    }
+    let (fill, edge) = controls::interaction(&hit, Color32::TRANSPARENT, Color32::TRANSPARENT);
+    p.rect(r, 4, fill, Stroke::new(1_f32, edge), StrokeKind::Inside);
+    controls::reveal(p, &hit, r);
+    signal_bars(p, r, level, tint);
     let summary = if link.rtt_ms.is_none() {
         hint.to_owned()
     } else {
@@ -113,8 +131,7 @@ fn quality(ui: &Ui, r: Rect, link: LinkSample, direct: bool) {
         .on_hover_cursor(CursorIcon::PointingHand)
         .on_hover_text(desc);
     if ui.is_enabled() {
-        Popup::menu(&hit).show(|ui| {
-            ui.set_width(245.);
+        context_menu::surface(ui, Popup::menu(&hit), 245., |ui| {
             ui.colored_label(
                 c.text,
                 if direct {
@@ -131,42 +148,137 @@ fn quality(ui: &Ui, r: Rect, link: LinkSample, direct: bool) {
             } else {
                 "Nejvyšší hodnoty všech spojení QUIC v místnosti. Pomlčka značí nedostupné měření."
             });
+            if level <= 2 {
+                ui.colored_label(c.sub, match level {
+                    1 => "Omez další přenosy nebo zkus stabilnější připojení.",
+                    2 => "Při výpadcích sniž datový tok sdílení.",
+                    _ => "Na vyhodnocení kvality zatím chybí měření.",
+                });
+            }
+            details(ui);
         });
     }
 }
 
-fn voice_heading(ui: &Ui, heading: Rect, title: &str, hint: &str, activity: f32) -> bool {
+pub(in crate::app) fn signal_bars(p: &Painter, r: Rect, level: usize, tint: Color32) {
+    let c = swatch();
+    for i in 0..4 {
+        let h = 4. + 3. * i as f32;
+        p.rect_filled(
+            rect(r.left() + 4. + 5. * i as f32, r.center().y + 6. - h, 3., h),
+            1,
+            if i < level { tint } else { c.border.lerp_to_gamma(c.sub, 0.42) },
+        );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ShareAction {
+    Start,
+    Stop,
+}
+
+impl ShareAction {
+    fn available(direct: bool, remote: bool, sharing: bool, start_blocked: bool) -> Option<Self> {
+        if direct {
+            None
+        } else if sharing {
+            // Stopping our own stream must stay possible from any room.
+            Some(Self::Stop)
+        } else if remote || start_blocked {
+            None
+        } else {
+            Some(Self::Start)
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Start => "Sdílet",
+            Self::Stop => "Zastavit",
+        }
+    }
+
+    fn clicked(self, ui: &Ui, r: Rect, enabled: bool) -> bool {
+        let (icon, hint) = match self {
+            Self::Start => (Icon::Display, "Sdílet obrazovku"),
+            Self::Stop => (Icon::Stop, "Zastavit sdílení obrazovky"),
+        };
+        voice_control(ui, r, Some(icon), hint, self == Self::Stop, enabled)
+    }
+}
+
+fn listening_button(ui: &Ui, r: Rect, silent: bool, enabled: bool) -> bool {
+    voice_control(
+        ui,
+        r,
+        Some(if silent { Icon::Silent } else { Icon::Speaker }),
+        if silent {
+            "Zapnout poslech"
+        } else {
+            "Vypnout poslech hovoru, sdílení a pozadí"
+        },
+        !silent,
+        enabled,
+    )
+}
+
+fn voice_heading(
+    ui: &Ui,
+    heading: Rect,
+    title: &str,
+    hint: Option<&str>,
+    activity: f32,
+    go_back: bool,
+) -> bool {
     let c = swatch();
     let p = ui.painter();
-    let head = ui.interact(heading, ui.id().with("voice-title"), Sense::click());
-    if head.hovered() || head.has_focus() {
-        p.rect_filled(heading, 4, c.action);
-    }
-    let wave_at = heading.left_center() + vec2(12., 0.);
-    let phase = if activity > 0. {
-        ui.input(|i| i.time as f32) * 8.
-    } else {
-        0.
-    };
-    for (i, h) in [7., 13., 18., 10., 7.].into_iter().enumerate() {
-        let height = h + activity.min(1.).sqrt() * (phase + i as f32 * 1.6).sin() * 4.;
-        p.rect_filled(
-            Rect::from_center_size(wave_at + vec2((i as f32 - 2.) * 4.5, 0.), vec2(2.4, height)),
-            1,
-            c.accent,
+    let clicked = hint.is_some_and(|hint| {
+        let head = ui.interact(heading, ui.id().with("voice-title"), Sense::click());
+        let (fill, edge) = controls::interaction(&head, Color32::TRANSPARENT, Color32::TRANSPARENT);
+        p.rect(
+            heading,
+            4,
+            fill,
+            Stroke::new(1_f32, edge),
+            StrokeKind::Inside,
         );
+        controls::reveal(p, &head, heading);
+        head.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
+        head.on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(hint)
+            .clicked()
+    });
+    let wave_at = heading.left_center() + vec2(12., 0.);
+    if go_back {
+        icon(p, wave_at, Icon::Back, c.accent);
+    } else {
+        let phase =
+            if activity > 0. && ui.style().animation_time > 0. && motion::visible(ui, heading) {
+                ui.input(|i| i.time as f32) * 8.
+            } else {
+                0.
+            };
+        for (i, h) in [7., 13., 18., 10., 7.].into_iter().enumerate() {
+            let height = h + activity.min(1.).sqrt() * (phase + i as f32 * 1.6).sin() * 4.;
+            p.rect_filled(
+                Rect::from_center_size(
+                    wave_at + vec2((i as f32 - 2.) * 4.5, 0.),
+                    vec2(2.4, height),
+                ),
+                1,
+                c.accent,
+            );
+        }
     }
     fit_text(
         p,
         heading.with_min_x(heading.left() + 33.),
         title,
         16.,
-        c.text,
+        if go_back { c.accent } else { c.text },
     );
-    head.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), hint));
-    head.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(hint)
-        .clicked()
+    clicked
 }
 
 impl BitWave {
@@ -206,7 +318,6 @@ impl BitWave {
             && !self.alerts.private
             && !self.endpoint.updating()
             && !self.room_dialog_open()
-            && !self.hub.sidebar.sections_expanded
             && !self.hub.sidebar.drawer
             && ui.is_enabled();
         let mut controls = ui.new_child(
@@ -244,11 +355,16 @@ impl BitWave {
                 "Otevřít soukromý hovor".to_owned(),
             )
         } else if let Some(tab) = &remote {
-            (tab.title, format!("Vrátit se do místnosti · {}", tab.title))
+            let back = if call.is_some() {
+                "Zpět k hovoru"
+            } else {
+                "Zpět do místnosti"
+            };
+            (tab.title, format!("{back} · {}", tab.title))
         } else {
             ("Hlasový chat", "Nastavení zvuku".to_owned())
         };
-        let activity = if !direct && call.is_some() && self.effects.moving {
+        let activity = if !direct && remote_id.is_none() && call.is_some() && self.effects.moving {
             session.map_or(0., |s| {
                 room.members
                     .values()
@@ -259,21 +375,39 @@ impl BitWave {
         } else {
             0.
         };
-        let open = voice_heading(&controls, heading, title, &header_hint, activity);
-        let screen_hint = if sharing {
-            "Zastavit sdílení obrazovky"
-        } else if direct {
-            "Sdílení při soukromém hovoru není dostupné"
-        } else if room.sharing.is_some() {
-            "Obrazovku už sdílí někdo jiný"
-        } else if remote_id.is_some() {
-            &header_hint
-        } else {
-            "Sdílet obrazovku"
-        };
-        let screen_enabled = can_act && !direct && (sharing || room.sharing.is_none());
-        let screen_glyph = Some(if sharing { Icon::Stop } else { Icon::Display });
-        let (mut join, mut hang, mut mic, mut sound) = (false, false, false, false);
+        // Without live audio the explicit return button below already does this.
+        let go_back = remote_id.is_some() && call.is_some();
+        let clickable = call.is_some() || (!direct && remote_id.is_none());
+        // The narrow drawer also covers the profile's global listening switch.
+        let drawer_listen = self.members_drawer && call.is_none();
+        let mut sound = drawer_listen
+            && listening_button(
+                &controls,
+                heading
+                    .with_min_x(heading.right() - 34.)
+                    .shrink2(vec2(0., 2.)),
+                self.voice_settings.silent(),
+                can_act,
+            );
+        let open = voice_heading(
+            &controls,
+            if drawer_listen {
+                heading.with_max_x(heading.right() - 40.)
+            } else {
+                heading
+            },
+            if go_back { header_hint.as_str() } else { title },
+            clickable.then_some(header_hint.as_str()),
+            activity,
+            go_back,
+        );
+        let share = ShareAction::available(
+            direct,
+            remote_id.is_some(),
+            sharing,
+            room.sharing.is_some() || !self.role_allows_share(),
+        );
+        let (mut join, mut hang, mut mic) = (false, false, false);
         let screen;
         let (ptt, blocked) = self.owner_ptt();
         if let Some(call) = call {
@@ -307,8 +441,33 @@ impl BitWave {
                 .filter(|_| !reconnecting)
                 .map(|s| s.metrics.snapshot().link)
                 .unwrap_or_default();
-            quality(&controls, bottom, link, direct);
-            let width = (buttons.width() - 3. * 7.) / 4.;
+            quality(&controls, bottom, link, direct, |ui| {
+                let Some(session) = session.filter(|_| !reconnecting) else {
+                    return;
+                };
+                let speakers = session.mixer.diagnostics();
+                let sound = session.track.stats();
+                if speakers.is_empty() && sound.is_none() {
+                    ui.weak("Čekám na příchozí zvuk.");
+                    return;
+                }
+                ui.ctx().request_repaint_after(Duration::from_millis(500));
+                ScrollArea::vertical().max_height(280.).show(ui, |ui| {
+                    for (id, stats) in speakers {
+                        let name = if direct {
+                            self.social.audio_friend().map_or("Hlas", |(_, n)| n)
+                        } else {
+                            room.members.get(&id).map_or("Hlas", |m| m.name.as_str())
+                        };
+                        stream_details(ui, name, stats, false);
+                    }
+                    if let Some(stats) = sound {
+                        stream_details(ui, "Zvuk sdílené aplikace", Some(stats), true);
+                    }
+                });
+            });
+            let count = if share.is_some() { 4. } else { 3. };
+            let width = (buttons.width() - (count - 1.) * 7.) / count;
             let slot = |i: f32| {
                 rect(
                     buttons.left() + i * (width + 7.),
@@ -363,12 +522,19 @@ impl BitWave {
             }
             if !compact {
                 for (i, label) in [
-                    if mic_on { "Mikrofon" } else { "Ztlumeno" },
-                    "Zvuk",
-                    if sharing { "Zastavit" } else { "Sdílet" },
-                    "Zavěsit",
+                    Some(if ptt {
+                        "PTT"
+                    } else if mic_on {
+                        "Mikrofon"
+                    } else {
+                        "Ztlumeno"
+                    }),
+                    Some("Zvuk"),
+                    share.map(ShareAction::label),
+                    Some("Zavěsit"),
                 ]
-                .iter()
+                .into_iter()
+                .flatten()
                 .enumerate()
                 {
                     let r = slot(i as f32);
@@ -381,28 +547,16 @@ impl BitWave {
                     );
                 }
             }
-            let silent = self.voice_settings.silent();
-            sound = voice_control(
+            sound = listening_button(&controls, slot(1.), self.voice_settings.silent(), can_act);
+            screen = share.filter(|action| action.clicked(&controls, slot(2.), can_act));
+            hang = voice_control(
                 &controls,
-                slot(1.),
-                Some(if silent { Icon::Silent } else { Icon::Speaker }),
-                if silent {
-                    "Zapnout poslech"
-                } else {
-                    "Vypnout poslech hovoru, sdílení a pozadí"
-                },
-                !silent,
+                slot(count - 1.),
+                None,
+                "Ukončit hovor",
+                false,
                 can_act,
             );
-            screen = voice_control(
-                &controls,
-                slot(2.),
-                screen_glyph,
-                screen_hint,
-                sharing,
-                screen_enabled,
-            );
-            hang = voice_control(&controls, slot(3.), None, "Ukončit hovor", false, can_act);
         } else {
             let (names, count) = listeners(room, self.me.filter(|_| remote_id.is_none()));
             let (primary, secondary) = if direct {
@@ -432,12 +586,16 @@ impl BitWave {
             } else {
                 "Připojit k hovoru"
             };
-            let left = buttons.with_max_x(buttons.right() - 48.);
-            if !compact && !direct {
+            let left = if share.is_some() {
+                buttons.with_max_x(buttons.right() - 48.)
+            } else {
+                buttons
+            };
+            if !compact && let Some(action) = share {
                 center(
                     &p,
                     pos2(buttons.right() - 20., buttons.bottom() + 9.),
-                    if sharing { "Zastavit" } else { "Sdílet" },
+                    action.label(),
                     11.,
                     c.sub,
                 );
@@ -451,14 +609,9 @@ impl BitWave {
                     "Připojit k hovoru se ztlumeným mikrofonem"
                 })
                 .clicked();
-            screen = voice_control(
-                &controls,
-                buttons.with_min_x(left.right() + 8.),
-                screen_glyph,
-                screen_hint,
-                sharing,
-                screen_enabled,
-            );
+            screen = share.filter(|action| {
+                action.clicked(&controls, buttons.with_min_x(left.right() + 8.), can_act)
+            });
         }
         if !can_act {
             return;
@@ -485,16 +638,16 @@ impl BitWave {
             }
         } else if sound {
             self.toggle_sound();
-        } else if screen && sharing {
+        } else if screen == Some(ShareAction::Stop) {
             self.with_owner(Self::stop_share);
             self.hub.restore_audio |= remote_id.is_some();
-        } else if open || join || screen {
+        } else if screen == Some(ShareAction::Start) {
+            self.choose_source();
+        } else if open || join {
             if let Some(id) = remote_id {
                 self.hub.select(id);
             } else if direct {
-                self.open_friends(true);
-            } else if screen {
-                self.choose_source();
+                self.open_direct_call();
             } else if open {
                 self.open_tab(Tab::Voice);
             } else {
@@ -524,22 +677,22 @@ pub(in crate::app) fn voice_control(
             Sense::hover()
         },
     );
-    let hot = enabled && (hit.hovered() || hit.has_focus());
     let p = ui.painter();
     if let Some(glyph) = glyph {
-        panel(
-            p,
-            r,
-            3,
-            if hot {
-                c.action
-            } else if active {
-                c.selected
-            } else {
-                c.panel
-            },
-            if hot || active { c.accent } else { c.border },
-        );
+        let (base, border) = if active {
+            (c.selected, c.accent)
+        } else {
+            (c.panel, c.border)
+        };
+        let (fill, edge) = if enabled {
+            controls::interaction(&hit, base, border)
+        } else {
+            (base, border)
+        };
+        panel(p, r, 3, fill, edge);
+        if enabled {
+            controls::reveal(p, &hit, r);
+        }
         if matches!(glyph, Icon::Speaker | Icon::Silent) {
             fluent::headphones(p, r.center(), matches!(glyph, Icon::Silent));
         } else {
@@ -559,17 +712,20 @@ pub(in crate::app) fn voice_control(
             );
         }
     } else {
-        p.rect_filled(
-            r,
-            3,
-            if !enabled {
-                c.action
-            } else if hot {
-                c.danger
-            } else {
-                Color32::from_rgb(210, 59, 61)
-            },
-        );
+        let (fill, edge) = if enabled {
+            controls::interaction_tinted(
+                &hit,
+                Color32::from_rgb(210, 59, 61),
+                Color32::TRANSPARENT,
+                c.danger,
+            )
+        } else {
+            (c.action, Color32::TRANSPARENT)
+        };
+        p.rect(r, 3, fill, Stroke::new(1_f32, edge), StrokeKind::Inside);
+        if enabled {
+            controls::reveal(p, &hit, r);
+        }
         let pt = r.center();
         p.add(Shape::line(
             vec![
@@ -598,6 +754,65 @@ pub(in crate::app) fn voice_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_only_starts_here_and_stop_stays_with_parked_owner() {
+        use ShareAction::{Start, Stop};
+        let available = ShareAction::available;
+        assert_eq!(available(false, false, false, false), Some(Start));
+        assert_eq!(available(false, false, false, true), None);
+        assert_eq!(available(false, true, false, false), None);
+        assert_eq!(available(true, false, false, false), None);
+        for remote in [false, true] {
+            for occupied in [false, true] {
+                assert_eq!(available(false, remote, true, occupied), Some(Stop));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_drawer_keeps_listening_available_before_joining() {
+        use eframe::egui::Event as InputEvent;
+        let ctx = Context::default();
+        let mut app = BitWave {
+            me: Some(1),
+            members_drawer: true,
+            ..Default::default()
+        };
+        app.alerts.prefs.volume = 0;
+        app.room.join(1, "Eva".into()).unwrap();
+        let muted = app.voice_settings.silent();
+        let panel = rect(0., 0., 264., 122.);
+        let pos = pos2(231., 16.);
+        let mut frame = |events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(panel),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        app.fluent_voice_panel(ui, panel);
+                    });
+                },
+            );
+        };
+        frame(vec![]);
+        for pressed in [true, false] {
+            frame(vec![
+                InputEvent::PointerMoved(pos),
+                InputEvent::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        assert_ne!(app.voice_settings.silent(), muted);
+        assert!(app.preferences.tab.is_none() && app.call.is_none());
+    }
 
     #[test]
     fn timer_runs_past_an_hour() {
@@ -700,13 +915,23 @@ mod tests {
         let frame = |events| {
             ctx.run(
                 RawInput {
-                    screen_rect: Some(rect(0., 0., 400., 400.)),
+                    screen_rect: Some(rect(0., 0., 440., 800.)),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
                     CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        quality(ui, row, link, true);
+                        quality(ui, row, link, true, |ui| {
+                            let stats = crate::audio::opus::Stats {
+                                target_ms: 60,
+                                buffered_ms: 40,
+                                fec: 3,
+                                plc: 2,
+                                kbps: 62.,
+                                ..Default::default()
+                            };
+                            stream_details(ui, "Klára", Some(stats), false);
+                        });
                     });
                 },
             )
@@ -725,7 +950,15 @@ mod tests {
         }
         assert!(Popup::is_any_open(&ctx));
         let out = frame(vec![]);
-        for expected in ["Soukromý hovor", "87 ms", "3.5 %"] {
+        for expected in [
+            "Soukromý hovor",
+            "87 ms",
+            "3.5 %",
+            "Opus · 48 kHz",
+            "cíl 60 ms",
+            "Obnoveno (FEC)   3",
+            "Nahrazeno (PLC)   2",
+        ] {
             assert!(out.shapes.iter().any(|entry|
                 matches!(&entry.shape, Shape::Text(t) if t.galley.text().contains(expected))),
                 "{expected}");
