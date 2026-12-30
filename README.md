@@ -1,4 +1,4 @@
-# BitWave 0.96.5
+# BitWave 0.97.0
 
 Aplikace pro Windows 11 24H2 (sestavení 26100) nebo novější, x64, v Rustu a egui. V každé místnosti může až 10 účastníků psát do společného chatu, mluvit a sledovat jeden sdílený zdroj obrazu. Novou instalaci spustíš souborem BitWave-win-Setup.exe.
 
@@ -21,13 +21,19 @@ Při vlastním sdílení spusť Nahrávat MKV nebo Nahrávat MP4. Záznam začne
 Video se ukládá bez dalšího kódování ve formátu přenosu. Kvůli zarovnání snímků může soubor obsahovat několik řádků nebo sloupců navíc, například 1920 × 1088 při sdílení 1920 × 1080. MKV podporuje AV1, H.264, HEVC, VP8 a VP9. Při volbě MP4 se části s VP8 uloží do MKV. Změna kodeku, rozměrů nebo barevného režimu otevře další číslovanou část. Zvuk aplikace se ukládá jako AAC 48 kHz ve dvou kanálech. Při přetížení zápisu se nahrávání zastaví a sdílení pokračuje.
 
 <!-- release -->
+BitWave 0.97.0 · Logování a správa protokolů
+
+- V **Nastavení → Logování → Události** můžeš vybrat oblast, hledat v záznamech a filtrovat podle závažnosti, období a spuštění.
+- Všechny oblasti sdílejí jeden denní soubor. Výchozí limity jsou 7 souborů, 7 dní a 5 MiB denně. Před změnou limitů, která by odstranila záznamy, uvidíš její dopad.
+- V **Úložišti** najdeš využité místo, seznam denních souborů a export vybraných událostí do ZIP.
+<!-- /release -->
+
 BitWave 0.96.5 · Obnova sdílení a měření videa
 
 - Při opakovaném selhání H.264 nebo H.265 klient znovu dohodne AV1 s účastníky. Předvolba zůstane uložená. Po změně spojení nebo formátu se staré snímky H.264 a H.265 zahodí.
 - Automatická fronta při 4K60 udržuje dva až tři rozpracované snímky. Při nedostatku paměti zůstává limit jeden snímek. Ručně zvolené profily fronty se nemění.
 - Diagnostika uvádí použitý kodek u každého rozlišení. H.264 a H.265 ověřuje pro každou frekvenci zvlášť. Místní test 4K umožňuje zvolit kodek a minutu měření na režim.
 - Test stability uvádí počet vynechaných snímků podle příčiny a rozestupy mezi dekódovanými snímky. H.264 měří SDR, AV1 a H.265 měří SDR i HDR. Úspěšné dokončení testu samo o sobě nezaručuje plynulých 60 FPS.
-<!-- /release -->
 
 BitWave 0.96.4 · Volba kodeku pro sdílení obrazovky
 
@@ -1325,7 +1331,7 @@ Mezi texturami uvnitř GPU se data kopírují. Běžný přenos, zobrazení a n�
 
 ## BitWave Update Engine
 
-### Instalace a přechod na 0.96.5
+### Instalace a přechod na 0.97.0
 
 Spusť BitWave-win-Setup.exe. Volba **Pro můj účet** nabídne registrovanou cestu nebo výchozí složku %LOCALAPPDATA%\Programs\BitWave. **Přenosná kopie** přenáší jen program. Identita a historie zůstávají pod tvým účtem Windows. Instalátor hledá přenosnou verzi vedle sebe a ve výchozí přenosné složce. Další kopii vyber tlačítkem **Změnit…**. Každý režim si do zavření okna pamatuje svoji cestu. Průvodce převezme češtinu pro české a slovenské prostředí Windows, jinak angličtinu. Jazyk i motiv lze přepnout v záhlaví. Pohyb záře respektuje nastavení animací ve Windows. Na pozadí a při minimalizaci si záře nevyžaduje další snímky.
 
@@ -1427,9 +1433,9 @@ Pro samostatnou edici MSIX použij [postup pro Microsoft Store a zkušební bal�
 Po sestavení klienta, spouštěče, nástroje vydavatele a knihovny videa postupuj podle [správy vydavatelských klíčů](docs/BUE.md). Vydání vyžaduje aktuální veřejný soubor `.bwkeys` a soukromý klíč vydavatele chráněný Windows DPAPI. Klíče pro podepisování nikdy nepřibaluj k aplikaci.
 
 ```powershell
-./tools/Publish.ps1 -Target ./target -Releases ./Releases/0.96.5 -PrivateKey "$keys/publisher.dpapi" -KeyPolicy "$keys/1.bwkeys"
+./tools/Publish.ps1 -Target ./target -Releases ./Releases/0.97.0 -PrivateKey "$keys/publisher.dpapi" -KeyPolicy "$keys/1.bwkeys"
 cargo test --release --no-run --locked
-./tools/Verify-Release.ps1 -Release ./Releases/0.96.5 -Previous ./Releases/0.96.4 -TestBinary './target/release/deps/bitwave-<hash>.exe' -EngineTestBinary './target/release/deps/bitwave_engine-<hash>.exe' -Target ./target
+./tools/Verify-Release.ps1 -Release ./Releases/0.97.0 -Previous ./Releases/0.96.5 -TestBinary './target/release/deps/bitwave-<hash>.exe' -EngineTestBinary './target/release/deps/bitwave_engine-<hash>.exe' -Target ./target
 ```
 
 Doplň adresář klíčů `$keys`, platnou generaci a skutečnou cestu k testovacímu programu klienta. Parametr `-Previous` lze použít od druhého vydání formátu BUE2. Volitelné přepínače `-LegacyBridge -LegacyPrivateKey <cesta> -Vpk ./.tools/vpk.exe` slouží pouze pro samostatný přechodový balíček Velopacku. Starý veřejný klíč `src/publisher.bin` patří tomuto přechodu.
