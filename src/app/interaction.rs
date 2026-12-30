@@ -7,7 +7,9 @@ fn paint(ctx: &Context, app: &mut BitWave, events: Vec<E>) {
 
 fn desktop(ui: &mut Ui, app: &mut BitWave) {
     let r = ui.max_rect();
-    if let Some(me) = app.me
+    if app.social.open {
+        app.people_page(ui);
+    } else if let Some(me) = app.me
         && app.room.members.contains_key(&me)
     {
         // A simulated current room can render the real footer without a network session.
@@ -31,7 +33,6 @@ fn render(ctx: &Context, app: &mut BitWave, events: Vec<E>) -> FullOutput {
             desktop(ui, app);
         });
         app.room_dialogs(ctx);
-        app.social_ui(ctx);
         app.downloads_dialog(ctx);
         app.settings_window(ctx);
     })
@@ -110,26 +111,46 @@ fn edit_quality_with_pointer() {
     let mut quality = crate::video::Quality::default();
     let mut frame = |events: Vec<E>| {
         let input = RawInput {
-            screen_rect: Some(rect(0., 0., 600., 300.)),
+            screen_rect: Some(rect(0., 0., 600., 600.)),
             events,
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
                 BitWave::dialog_style(ui);
-                BitWave::quality_ui(ui, &mut quality, Some((3840, 2160)), false);
+                BitWave::quality_ui(
+                    ui,
+                    &mut quality,
+                    &display_survey::Profile::basic(Some((3840, 2160)), false),
+                );
             });
-        });
+        })
     };
-    frame(vec![]);
-    for pos in [
-        pos2(260., 16.),
-        pos2(229., 55.),
-        pos2(337., 95.),
-        pos2(322., 134.),
+    // Locate rows from their current labels, including optional codec hints.
+    for (label, slider_x) in [
+        ("H.265", None),
+        ("D3D12VA", None),
+        ("Rozlišení", Some(260.)),
+        ("24", None),
+        ("Datový tok", Some(337.)),
+        ("HDR 10 bitů", None),
     ] {
+        let out = frame(vec![]);
+        let pos = out
+            .shapes
+            .into_iter()
+            .find_map(|s| {
+                if let Shape::Text(t) = s.shape
+                    && t.galley.text() == label
+                {
+                    let center = t.pos + t.galley.size() * 0.5;
+                    return Some(pos2(slider_x.unwrap_or(center.x), center.y));
+                }
+                None
+            })
+            .unwrap_or_else(|| panic!("Missing control {label}"));
         for pressed in [true, false] {
-            frame(vec![
+            let _ = frame(vec![
                 E::PointerMoved(pos),
                 E::PointerButton {
                     pos,
@@ -140,6 +161,8 @@ fn edit_quality_with_pointer() {
             ]);
         }
     }
+    assert_eq!(quality.codec, crate::video::VideoCodec::Hevc);
+    assert_eq!(quality.encoder, crate::video::EncoderChoice::D3d12);
     assert!((1082..2160).contains(&quality.height) && quality.height.is_multiple_of(2));
     assert_eq!(quality.fps, 24);
     assert_eq!(quality.color, crate::video::Color::Hdr10);
@@ -290,8 +313,8 @@ fn create_join_chat_and_leave_by_clicking() {
     assert_eq!(host.room.hybrid_links(host.me.unwrap()), (0, 0));
     assert_eq!(host.find.title, "Herní večery");
     let out = render(&a, &mut host, vec![]);
-    assert!(has_label(&out, "Pozvat"));
-    assert!(has_label(&out, "Kopírovat pozvánku"));
+    assert!(has_label(&out, "Kopírovat"));
+    assert!(!has_label(&out, "Kopírovat pozvánku"));
     room_action(&a, &mut host, "Nastavení místnosti");
     assert_eq!(host.preferences.tab, Some(Tab::Room));
     host.close_tabs();
@@ -394,17 +417,10 @@ fn create_join_chat_and_leave_by_clicking() {
     );
     click(&b, &mut guest, 933., 580.);
     paint(&b, &mut guest, vec![]);
-    // Locate the first emoji below the tabs, independent of the picker size.
-    let first = render(&b, &mut guest, vec![])
-        .shapes
-        .into_iter()
-        .skip_while(|s| !matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Emoji"))
-        .find_map(|s| match s.shape {
-            Shape::Rect(r) if r.rect.size() == vec2(40., 40.) => Some(r.rect),
-            _ => None,
-        })
-        .expect("first emoji button");
-    click_control(&b, &mut guest, first);
+    // The Windows picker owns its UI. Simulate the resulting Unicode input
+    // and verify that the smile button left focus in this room's composer.
+    assert!(guest.draft.is_empty());
+    paint(&b, &mut guest, vec![E::Text("😀".into())]);
     assert_eq!(guest.draft, "😀");
     paint(&b, &mut guest, vec![]);
     paint(&b, &mut guest, vec![]);
@@ -681,7 +697,7 @@ fn full_roster_fits_beside_shared_video_with_audio() {
     }
 }
 
-fn studio_fixture(slot: crate::net::custom::Slot) -> BitWave {
+pub(super) fn studio_fixture(slot: crate::net::custom::Slot) -> BitWave {
     use crate::net::custom::{Profile, Style, Value, Welcome, fixture};
     let mut a = BitWave {
         me: Some(1),
@@ -799,6 +815,7 @@ fn room_settings_escape_preserves_local_drafts_until_discard_confirmed() {
 fn room_settings_small_window_keeps_navigation_and_role_rights_visible() {
     let ctx = Context::default();
     let mut a = studio_fixture(crate::net::custom::Slot::Policy);
+    a.preferences.editor.studio.preview_only = true;
     let mut frame = || {
         ctx.run(
             RawInput {
@@ -813,7 +830,7 @@ fn room_settings_small_window_keeps_navigation_and_role_rights_visible() {
     }
     let out = frame();
     for label in [
-        "Můj seznam",
+        "Seznam a připojení",
         "Zvukové pozadí",
         "Vzhled místnosti",
         "Role a práva",
@@ -841,7 +858,9 @@ fn fluent_home_from_chat_keeps_draft_and_room() {
     until(&ctx, &mut a, |a| a.in_room() && !a.ticket.is_empty());
     let id = a.tab_id;
     a.draft = "Napíšu později".into();
-    click_label(&ctx, &mut a, "Domů");
+    // The native title bar places the Home icon below the navigation menu.
+    paint(&ctx, &mut a, vec![]);
+    click(&ctx, &mut a, 30., 76.);
     assert!(a.hub.parked().any(|s| s.id == id));
     assert!(!a.in_room());
     a.activate(id);
@@ -950,11 +969,35 @@ fn studio_legacy_migration_keeps_original_connected() {
         a.in_room() && !a.ticket.is_empty() && a.media.board.owner().is_some()
     });
     let first = a.tab_id;
+    // A temporary room has no saved entry, but its privacy overrides still apply.
+    a.local.notices.previews = Some(true);
+    a.open_tab(Tab::Notifications);
+    for _ in 0..3 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    let rows = a.preferences.nav.notices.as_deref().unwrap();
+    assert!(
+        rows.iter()
+            .any(|(title, n)| title == "Večery" && n.previews == Some(true))
+    );
+    a.close_tabs();
+    a.local.notices = Default::default();
     a.media.board = Default::default();
     a.find.live_only = true;
     a.open_tab(Tab::Room);
     a.preferences.editor.section = personal::Section::Shared;
     for _ in 0..4 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    a.find.rooms.nickname = "Rozpracovaná změna".into();
+    for _ in 0..3 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    click_label(&ctx, &mut a, "Připravit novou spravovanou místnost…");
+    assert_eq!(a.preferences.tab, Some(Tab::Room));
+    assert_eq!(a.find.rooms.nickname, "Rozpracovaná změna");
+    a.find.rooms.nickname = a.name.clone();
+    for _ in 0..3 {
         paint(&ctx, &mut a, vec![]);
     }
     click_label(&ctx, &mut a, "Připravit novou spravovanou místnost…");
@@ -994,7 +1037,8 @@ fn fluent_voice_panel_and_compact_bar_alternate_without_losing_the_draft() {
     let out = render(&ctx, &mut a, vec![]);
     assert!(!has_label(&out, "Hlasový chat"));
     assert!(has_label(&out, "Můj profil"));
-    click(&ctx, &mut a, 30., 232.);
+    let toggle = room_layout::Header::fluent(a.room_layout(screen).main, false, false).toggle;
+    click_control(&ctx, &mut a, toggle);
     assert!(a.hub.members_shown && !a.hub.members_hidden);
     let out = render(&ctx, &mut a, vec![]);
     assert!(has_label(&out, "Hlasový chat"));
@@ -1040,7 +1084,14 @@ fn fluent_voice_panel_ends_a_parked_muted_call() {
     assert_ne!(first, second);
     assert!(a.hub.owner_has_call());
     assert!(!a.active_mic());
+    // Expanded navigation must not intercept the first click in the docked
+    // roster. The parked call can be ended without switching rooms.
+    a.hub.sidebar.sections_expanded = true;
+    paint(&ctx, &mut a, vec![]);
+    let out = render(&ctx, &mut a, vec![]);
+    assert!(has_label(&out, "Navigace"));
     click(&ctx, &mut a, 996., 636.);
+    assert!(!a.hub.sidebar.sections_expanded);
     assert!(!a.remote_media());
     assert_eq!(a.tab_id, second);
     assert!(a.in_room());
@@ -1104,6 +1155,20 @@ fn aurora_wave_joins_the_caption_and_list_and_skips_hidden_surfaces() {
     assert_eq!(drawer.len(), 1);
     assert_eq!(drawer[0].0, rect(60., 36., 204., 54.));
     a.hub.sidebar.drawer = false;
+    a.open_friends(true);
+    for (width, edge) in [(860., 338.), (1040., 395.), (1280., 408.)] {
+        let people = draw(&mut a, width);
+        assert_eq!(people.len(), 2);
+        assert_eq!(people[0].0, rect(60., 0., edge - 60., 36.));
+        assert_eq!(people[1].0, rect(60., 36., edge - 60., 58.));
+        assert!(std::sync::Arc::ptr_eq(&people[0].1, &people[1].1));
+    }
+    a.preferences.appearance.custom_title = false;
+    let people = draw(&mut a, 860.);
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0].0, rect(60., 0., 278., 58.));
+    a.preferences.appearance.custom_title = true;
+    a.leave_people();
     a.me = None;
     let home = draw(&mut a, 860.);
     assert_eq!(home.len(), 2);
@@ -1163,7 +1228,8 @@ fn fluent_logo_opens_sections_without_dragging_or_removing_the_draft() {
     assert!(a.hub.sidebar.sections_expanded && !a.room_shortcuts_enabled(&ctx));
     let _ = frame(&mut a, vec![]);
     let out = frame(&mut a, vec![]);
-    assert!(has_label(&out, "Soukromé zprávy"));
+    assert!(has_label(&out, "Přátelé a zprávy"));
+    assert!(!has_label(&out, "Soukromé zprávy"));
     let _ = frame(
         &mut a,
         vec![E::Key {
@@ -1188,7 +1254,7 @@ fn fluent_controls_stay_in_their_column_at_window_breakpoints() {
         let area = rect(0., 36., w as f32, 590.);
         for collapsed in [false, true] {
             for hidden in [false, true] {
-                let l = room_layout::RoomLayout::fluent(area, hidden, collapsed);
+                let l = room_layout::RoomLayout::fluent(area, hidden, collapsed, false);
                 assert_eq!(l.members.is_some(), w >= 1000 && !hidden);
                 assert_eq!(
                     l.rail.width(),
@@ -1226,7 +1292,7 @@ fn fluent_controls_stay_in_their_column_at_window_breakpoints() {
 }
 
 #[test]
-fn dialogs_block_room_keys_during_remote_video() {
+fn other_pages_and_dialogs_block_room_keys_during_remote_video() {
     let ctx = Context::default();
     let mut app = BitWave {
         me: Some(1),
@@ -1259,7 +1325,7 @@ fn dialogs_block_room_keys_during_remote_video() {
                 },
                 |ctx| {
                     CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
-                        app.room_ui(ui, ui.max_rect(), 1);
+                        desktop(ui, &mut app);
                     });
                 },
             );
@@ -1376,6 +1442,17 @@ fn viewer_fullscreen_and_share_end() {
     app.state(next);
     assert!(!app.view.fullscreen && app.texture.is_none());
 }
+fn click_fader(ctx: &Context, app: &mut BitWave, title: &str, x: f32) {
+    let y = render(ctx, app, vec![])
+        .shapes
+        .into_iter()
+        .find_map(|s| match s.shape {
+            Shape::Text(t) if t.galley.text() == title => Some(t.pos.y + t.galley.size().y * 0.5),
+            _ => None,
+        })
+        .expect("visible audio fader");
+    click(ctx, app, x, y);
+}
 #[test]
 fn sound_dialog_changes_filters_without_opening_a_mic() {
     use crate::audio::{Noise, Settings};
@@ -1387,17 +1464,18 @@ fn sound_dialog_changes_filters_without_opening_a_mic() {
     app.room.join(1, "Eva".into()).unwrap();
     paint(&ctx, &mut app, vec![]);
     click(&ctx, &mut app, 188., 654.);
-    assert_eq!(app.preferences.tab, Some(Tab::Voice));
+    assert_eq!(app.preferences.tab, Some(Tab::General));
     for _ in 0..4 {
         paint(&ctx, &mut app, vec![]);
     }
+    click_label(&ctx, &mut app, "Zvuk");
     click_label(&ctx, &mut app, "AI · RNNoise");
     assert_eq!(app.voice_settings.get().noise, Noise::Neural);
     click_label(&ctx, &mut app, "Silné");
     click_label(&ctx, &mut app, "Potlačit ozvěnu");
     click_label(&ctx, &mut app, "Omezit hlasité špičky a lupnutí");
-    click(&ctx, &mut app, 490., 186.);
-    click(&ctx, &mut app, 767., 186.);
+    click_fader(&ctx, &mut app, "Citlivost", 490.);
+    click_fader(&ctx, &mut app, "Hlasitost", 767.);
     assert!(
         app.voice_settings
             .microphone
@@ -1458,33 +1536,51 @@ fn switch_tabs_and_restart() -> anyhow::Result<()> {
     app.room.join(1, "Eva".into()).unwrap();
     paint(&ctx, &mut app, vec![]);
     click(&ctx, &mut app, 188., 654.);
-    assert_eq!(app.preferences.tab, Some(Tab::Voice));
+    assert_eq!(app.preferences.tab, Some(Tab::General));
     for _ in 0..4 {
         paint(&ctx, &mut app, vec![]);
     }
-    click(&ctx, &mut app, 767., 186.);
+    click_label(&ctx, &mut app, "Zvuk");
+    click_fader(&ctx, &mut app, "Hlasitost", 767.);
     paint(&ctx, &mut app, vec![]);
     let volume = app.voice_settings.output_gain();
     assert!(volume < 0.6);
-    click(&ctx, &mut app, 116., 175.);
+    click_label(&ctx, &mut app, "Sdílení obrazovky");
     assert_eq!(app.preferences.tab, Some(Tab::Sharing));
     paint(&ctx, &mut app, vec![]);
-    click(&ctx, &mut app, 519., 189.);
+    click_label(&ctx, &mut app, "24");
+    assert_eq!(app.quality.fps, 24);
+    click_label(&ctx, &mut app, "Profil a GPU");
+    click_label(&ctx, &mut app, "Hry");
+    assert_eq!(app.quality.fps, 60);
+    click_label(&ctx, &mut app, "Auto");
     assert_eq!(app.quality.fps, 24);
     for (label, tab) in [
         ("Chat a zprávy", Tab::Chat),
-        ("Oznámení a pohyb", Tab::Notifications),
+        ("Oznámení", Tab::Notifications),
         ("Klávesové zkratky", Tab::Shortcuts),
         ("Identita", Tab::Identity),
-        ("Síť uzlů", Tab::Network),
+        ("Obecné", Tab::General),
+        ("Síť a připojení", Tab::Network),
         ("Úložiště", Tab::Storage),
         ("Zabezpečení", Tab::Security),
         ("Aktualizace", Tab::Updates),
         ("Vzhled", Tab::Look),
+        ("Logování", Tab::Logging),
         ("Výkon videa", Tab::Performance),
     ] {
         click_label(&ctx, &mut app, label);
         assert_eq!(app.preferences.tab, Some(tab));
+        if tab == Tab::Logging {
+            click_label(&ctx, &mut app, "Spuštění");
+            paint(&ctx, &mut app, vec![]);
+            click_label(&ctx, &mut app, "Chat a soubory");
+            assert!(has_label(&render(&ctx, &mut app, vec![]), "Chat a soubory"));
+            click_label(&ctx, &mut app, "Chat a soubory");
+            paint(&ctx, &mut app, vec![]);
+            click_label(&ctx, &mut app, "Spuštění");
+            assert!(has_label(&render(&ctx, &mut app, vec![]), "Spuštění"));
+        }
         paint(&ctx, &mut app, vec![]);
     }
     assert!(has_label(&render(&ctx, &mut app, vec![]), "Fronta GPU"));
@@ -1555,7 +1651,7 @@ fn room_settings_have_their_own_window_and_actions() {
     assert_eq!(app.find.rooms.nickname, "Eva");
     click_label(&ctx, &mut app, "Zveřejnit");
     assert_eq!(app.preferences.tab, Some(Tab::Room));
-    click_label(&ctx, &mut app, "Můj seznam");
+    click_label(&ctx, &mut app, "Seznam a připojení");
     click_label(&ctx, &mut app, "Uložit");
     assert_eq!(app.preferences.tab, Some(Tab::Room));
     app.request_room_action(room_settings::Action::Close);
@@ -1635,6 +1731,88 @@ fn settings_lobby_has_no_room_and_closes_from_header() {
     assert_eq!(app.preferences.tab, Some(Tab::Storage));
     click(&ctx, &mut app, 968., 56.);
     assert!(app.preferences.tab.is_none());
+}
+
+#[test]
+fn home_saved_room_context_and_more_share_actions_without_joining() {
+    use crate::net::history::{History, Saved};
+
+    activate(Appearance {
+        scheme: Scheme::Fluent,
+        ..Default::default()
+    });
+    let ctx = Context::default();
+    let mut app = BitWave::default();
+    app.find.history = Some(History::default());
+    app.find.saved().entries.push(Saved {
+        title: "Klub".into(),
+        code: crate::net::test_home_room(),
+        ..Default::default()
+    });
+    let split = rooms::lobby_width(1040.);
+    paint(&ctx, &mut app, vec![]);
+    let point = render(&ctx, &mut app, vec![])
+        .shapes
+        .into_iter()
+        .find_map(|s| match s.shape {
+            Shape::Text(t) if t.galley.text() == "Klub" && t.pos.x < split => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .expect("saved room in the Home sidebar");
+    let check_menu = |app: &mut BitWave| {
+        paint(&ctx, app, vec![E::PointerGone]);
+        let out = render(&ctx, app, vec![]);
+        for label in [
+            "Nastavení místnosti",
+            "Přidat k oblíbeným",
+            "Spravovat složky…",
+            "Zálohovat místnost",
+        ] {
+            assert!(has_label(&out, label), "missing {label}");
+        }
+        assert!(app.session.is_none() && app.preferences.tab.is_none());
+    };
+    paint(&ctx, &mut app, vec![E::PointerMoved(point)]);
+    for pressed in [true, false] {
+        paint(
+            &ctx,
+            &mut app,
+            vec![E::PointerButton {
+                pos: point,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+    }
+    check_menu(&mut app);
+    paint(
+        &ctx,
+        &mut app,
+        vec![E::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    let home = render(&ctx, &mut app, vec![]);
+    assert!(!has_label(&home, "Zálohovat místnost"));
+    assert!(has_label(&home, "Pokračovat") && app.session.is_none());
+    // Fluent row ends 14pt inside the panel, plus a 7pt scrollbar gutter.
+    click(&ctx, &mut app, split - 14. - 7. - 17., point.y);
+    check_menu(&mut app);
+    click_label(&ctx, &mut app, "Nastavení místnosti");
+    assert_eq!(app.preferences.tab, Some(Tab::Room));
+    assert_eq!(app.preferences.editor.detached.as_ref().unwrap().1, "Klub");
+    assert!(app.session.is_none() && !app.find.saved().entries[0].pinned);
+    activate(Appearance {
+        scheme: Scheme::Emerald,
+        ..Default::default()
+    });
 }
 
 #[test]
@@ -1735,7 +1913,7 @@ fn lobby_privacy_options_and_settings() {
         ) && app.session.is_none()
     );
     click(&ctx, &mut app, 188., 636.);
-    assert_eq!(app.preferences.tab, Some(Tab::Voice));
+    assert_eq!(app.preferences.tab, Some(Tab::General));
     app.close_tabs();
     assert!(app.find.public && app.find.live_only && app.find.ephemeral);
 }
@@ -1799,7 +1977,7 @@ fn compact_lobby_and_chat_keep_controls_accessible() {
     activate(&mut app, pos2(832., 36.));
     assert!(!app.members_drawer && !app.hub.members_hidden);
     activate(&mut app, pos2(188., 564.));
-    assert_eq!(app.preferences.tab, Some(Tab::Voice));
+    assert_eq!(app.preferences.tab, Some(Tab::General));
     app.close_tabs();
 }
 
@@ -1896,21 +2074,92 @@ fn password_room_create_and_unlock_using_dialog() {
 fn preview_does_not_enable_drift_or_survive_leaving_its_tab() {
     let ctx = Context::default();
     let mut app = BitWave::default();
-    app.open_tab(Tab::Notifications);
+    app.open_tab(Tab::Voice);
+    app.preferences.nav.section = 1;
     for _ in 0..6 {
         paint(&ctx, &mut app, vec![]);
     }
-    click(&ctx, &mut app, 866., 388.);
+    let previewing = app.effects.preview;
+    click_label(
+        &ctx,
+        &mut app,
+        if previewing {
+            "Zastavit"
+        } else {
+            "Poslechnout"
+        },
+    );
     assert!(app.effects.preview && !app.alerts.prefs.drift);
-    click(&ctx, &mut app, 866., 388.);
+    let previewing = app.effects.preview;
+    click_label(
+        &ctx,
+        &mut app,
+        if previewing {
+            "Zastavit"
+        } else {
+            "Poslechnout"
+        },
+    );
     assert!(!app.effects.preview);
-    click(&ctx, &mut app, 866., 388.);
+    let previewing = app.effects.preview;
+    click_label(
+        &ctx,
+        &mut app,
+        if previewing {
+            "Zastavit"
+        } else {
+            "Poslechnout"
+        },
+    );
     assert!(app.effects.preview);
     app.open_tab(Tab::Shortcuts);
     assert!(!app.effects.preview && !app.alerts.prefs.drift);
     app.alerts.prefs.drift = true;
     app.sync_drift(&ctx);
     assert!(!app.drift_audible());
+}
+
+#[test]
+fn shared_ambient_track_survives_room_volume_edit() {
+    use crate::{
+        audio::Soundscape,
+        net::{
+            custom::{Style, Value, fixture},
+            history::ambience::Mode,
+        },
+    };
+    let ctx = Context::default();
+    let mut a = BitWave {
+        name: "Eva".into(),
+        session: Some(Session::start("Eva".into(), None)),
+        ..Default::default()
+    };
+    until(&ctx, &mut a, |a| {
+        a.in_room() && !a.ticket.is_empty() && a.media.board.owner().is_some()
+    });
+    a.media.board = std::sync::Arc::new(fixture(vec![Value::Style(Style {
+        ambience: Some(Soundscape::Rainfall as u8),
+        ..Default::default()
+    })]));
+    a.alerts.prefs.drift = true;
+    a.alerts.prefs.soundscape = Soundscape::Drift;
+    a.effects.choice.mode = Mode::Inherit;
+    a.open_tab(Tab::Voice);
+    a.preferences.nav.section = 1;
+    for _ in 0..5 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    assert_eq!(a.playing_choice().track, Soundscape::Rainfall);
+    let at = pos2(650., 432.);
+    paint(&ctx, &mut a, vec![E::PointerMoved(at)]);
+    click(&ctx, &mut a, at.x, at.y);
+    assert_eq!(a.effects.choice.mode, Mode::Custom);
+    assert!(a.playing_choice().volume > 50);
+    assert_eq!(a.playing_choice().track, Soundscape::Rainfall);
+    assert_eq!(a.global_choice().track, Soundscape::Drift);
+    a.effects.choice.mode = Mode::Inherit;
+    a.local.ignore_style = true;
+    assert_eq!(a.playing_choice(), a.global_choice());
 }
 
 #[test]
@@ -1924,7 +2173,8 @@ fn ambient_picker_modes_volume_and_room_switch() {
     };
     until(&ctx, &mut app, |a| a.in_room() && !a.ticket.is_empty());
     let saved = app.ticket.clone();
-    app.open_tab(Tab::Notifications);
+    app.open_tab(Tab::Voice);
+    app.preferences.nav.section = 1;
     for _ in 0..5 {
         paint(&ctx, &mut app, vec![]);
     }
@@ -1932,8 +2182,8 @@ fn ambient_picker_modes_volume_and_room_switch() {
     click_label(&ctx, &mut app, "Rainfall");
     assert_eq!(app.effects.choice.track, Soundscape::Rainfall);
     assert_eq!(app.effects.choice.mode, Mode::Custom);
-    paint(&ctx, &mut app, vec![E::PointerMoved(pos2(650., 390.))]);
-    click(&ctx, &mut app, 650., 390.);
+    paint(&ctx, &mut app, vec![E::PointerMoved(pos2(650., 432.))]);
+    click(&ctx, &mut app, 650., 432.);
     let chosen = app.playing_choice();
     assert!(chosen.volume > 50);
     assert_eq!(app.alerts.prefs.drift_volume, 28);
@@ -1974,7 +2224,7 @@ fn personal_editor_menu_and_each_section_fit_and_reset() {
     }
     for (tab, label) in [
         ("Hovor", "Hlas a poslech"),
-        ("Video", "Sdílení obrazovky · AV1"),
+        ("Video", "Sdílení obrazovky"),
         ("Zvukové pozadí", "Zvukové pozadí"),
         ("Oznámení", "Ztišit oznámení"),
         ("Můj vzhled", "Motiv chatu"),
@@ -1983,13 +2233,13 @@ fn personal_editor_menu_and_each_section_fit_and_reset() {
         let output = render(&ctx, &mut a, vec![]);
         assert!(has_label(&output, label), "{label}");
     }
-    click_label(&ctx, &mut a, "Výchozí");
+    click_label(&ctx, &mut a, "Změnit");
     click_label(&ctx, &mut a, "Oceán");
     assert_eq!(a.preferences.editor.draft.theme, Some(Theme::Ocean));
     assert_eq!(a.local.theme, None);
     click_label(&ctx, &mut a, "Obnovit výchozí na této kartě");
     assert_eq!(a.preferences.editor.draft.theme, None);
-    click_label(&ctx, &mut a, "Výchozí");
+    click_label(&ctx, &mut a, "Změnit");
     click_label(&ctx, &mut a, "Grafit");
     click_label(&ctx, &mut a, "Uložit");
     assert_eq!(a.local.theme, Some(Theme::Graphite));
@@ -2076,10 +2326,9 @@ fn roster_breakpoints_and_video_focus_restore_the_user_choice() {
 }
 
 #[test]
-fn quick_links_open_the_right_dialog_without_reading_the_room_behind_it() {
+fn quick_links_open_the_right_view_without_reading_the_room_behind_it() {
     for (label, expected) in [
-        ("Přátelé", "Moji přátelé"),
-        ("Soukromé zprávy", "Zprávy"),
+        ("Přátelé a zprávy", "Zprávy"),
         ("Stahování", "Fronta je prázdná"),
     ] {
         let ctx = Context::default();
@@ -2311,7 +2560,7 @@ fn theme_and_font_can_change_with_a_live_caption_at_minimum_size() {
         assert!(swatch().fluent);
         for width in [860., 1040., 1200., 1440.] {
             let area = rect(0., 36., width, 590.);
-            let expected = room_layout::RoomLayout::fluent(area, width < 1200., false);
+            let expected = room_layout::RoomLayout::fluent(area, width < 1200., false, false);
             let actual = a.room_layout(area);
             assert_eq!(actual.rail, expected.rail, "{scheme:?}");
             assert_eq!(actual.main, expected.main, "{scheme:?}");
@@ -2337,4 +2586,78 @@ fn favorites_are_optional_and_keep_the_center_clear() {
             assert_eq!(l.rail.top(), 36.);
         }
     }
+}
+
+#[test]
+fn settings_search_routes_and_security_guard_keep_or_discard_draft() {
+    use settings_nav::Destination::*;
+    let ctx = Context::default();
+    let mut a = BitWave::default();
+    a.open_tab(Tab::Security);
+    for _ in 0..4 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    a.preferences.protection.pending.absence_minutes = 15;
+    click_label(&ctx, &mut a, "Identita");
+    for _ in 0..3 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    assert!(a.preferences.nav.pending.is_some());
+    click_label(&ctx, &mut a, "Zůstat");
+    assert!(a.preferences.protection.changed());
+    assert_eq!(a.preferences.tab, Some(Tab::Security));
+    a.guard_settings(Page(Tab::Identity, 2, ""));
+    for _ in 0..3 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    click_label(&ctx, &mut a, "Zahodit");
+    assert_eq!(a.preferences.tab, Some(Tab::Identity));
+    assert!(has_label(
+        &render(&ctx, &mut a, vec![]),
+        "Připoj se k místnosti pro zobrazení jejích údajů."
+    ));
+    a.preferences.nav.query = "DIakritika".into();
+    for _ in 0..3 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    click_label(&ctx, &mut a, "Chat a zprávy   ›   Pravopis a našeptávač");
+    assert_eq!(a.preferences.tab, Some(Tab::Chat));
+    assert_eq!(a.preferences.nav.section, 2);
+    assert!(a.preferences.nav.query.is_empty());
+    a.open_tab(Tab::Security);
+    assert!(!a.preferences.protection.changed());
+}
+#[test]
+fn settings_quality_draft_survives_loss_of_stream_without_applying() {
+    let ctx = Context::default();
+    let mut a = BitWave::default();
+    a.open_tab(Tab::Sharing);
+    a.preferences.nav.confirm_quality = true;
+    let baseline = a.quality;
+    a.draft_quality.fps = 24;
+    for _ in 0..4 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    assert_eq!(a.quality, baseline);
+    a.guard_settings(settings_nav::Destination::Close);
+    assert!(a.preferences.nav.pending.is_some());
+    assert_eq!(a.preferences.tab, Some(Tab::Sharing));
+    assert_eq!(a.quality, baseline);
+}
+#[test]
+fn room_settings_save_before_switch_never_publishes() {
+    let ctx = Context::default();
+    let mut a = studio_fixture(crate::net::custom::Slot::Style);
+    use room_settings::Action::Page;
+    a.request_room_action(Page(personal::Section::Video));
+    a.preferences.editor.draft.fps = Some(24);
+    a.request_room_action(Page(personal::Section::Access));
+    for _ in 0..5 {
+        paint(&ctx, &mut a, vec![]);
+    }
+    click_label(&ctx, &mut a, "Uložit a pokračovat");
+    assert_eq!(a.preferences.tab, Some(Tab::Room));
+    assert_eq!(a.preferences.editor.section, personal::Section::Access);
+    assert_eq!(a.local.fps, Some(24));
+    assert_eq!(a.name, "Tomáš");
 }

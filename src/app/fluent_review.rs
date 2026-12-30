@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 #[derive(Default)]
 struct Scene {
+    pause: Option<(bool, bool)>,
+    pause_answer: Option<bool>,
     app: BitWave,
     ctx: Context,
     tex: HashMap<TextureId, ColorImage>,
@@ -74,13 +76,32 @@ impl Scene {
             },
             |ctx| {
                 self.app.apply_appearance(ctx);
+                if self.app.preferences.tab.is_some() || self.app.social.open {
+                    self.app.test_caption(ctx);
+                }
+                if self.app.preferences.tab.is_some() {
+                    self.app.settings_window(ctx);
+                }
                 CentralPanel::default()
                     .frame(Frame::NONE.fill(swatch().bg))
                     .show(ctx, |ui| {
-                        self.app.room_ui(ui, ui.max_rect(), 1);
+                        if self.app.social.open {
+                            self.app.people_page(ui);
+                        } else {
+                            self.app.room_ui(ui, ui.max_rect(), 1);
+                        }
                     });
-                if self.app.social.open {
-                    self.app.social_ui(ctx);
+                if self.app.find.rooms.adding {
+                    self.app.add_room_dialog(ctx);
+                }
+                if self.app.confirm && self.app.preferences.tab.is_none() {
+                    self.app.picker(ctx);
+                }
+                if let Some((recording, mic)) = self.pause {
+                    self.pause_answer = BitWave::pause_dialog(ctx, recording, mic);
+                    if self.pause_answer.is_some() {
+                        self.pause = None;
+                    }
                 }
             },
         );
@@ -195,6 +216,193 @@ impl Scene {
 }
 
 const SAMPLE: &str = "## What is Lorem Ipsum?\n\n**Lorem Ipsum** is simply dummy text of the printing and typesetting industry. Lorem Ipsum has been the industry's standard dummy text ever since 1966, when designers at Letraset and James Mosley, the British librarian at the St Bride Library in London, took a 1914 Cicero translation and scrambled it to make a type specimen book. It has survived not only five centuries, but also the leap into electronic typesetting, remaining essentially unchanged. It was popularised in the 1960s with the release of Letraset sheets containing Lorem Ipsum passages, and more recently with desktop publishing software like Aldus PageMaker including versions of Lorem Ipsum.\n\n## Why do we use it?\n\nIt is a long established fact that a reader will be distracted by the readable content of a page when looking at its layout. The point of using Lorem Ipsum is that it has a more-or-less normal distribution of letters, as opposed to using 'Content here, content here', making it look like readable English. Many desktop publishing packages and web page editors now use Lorem Ipsum as their default model text, and a search for 'lorem ipsum' will uncover many web sites still in their infancy. Various versions have evolved over the years, sometimes by accident, sometimes on purpose.\n\n## Where does it come from?\n\nContrary to popular belief, Lorem Ipsum is not simply random text. It has roots in a piece of classical Latin literature from 45 BC, making it over 2000 years old. Richard McClintock, a Latin professor at Hampden-Sydney College in Virginia, looked up one of the more obscure Latin words, consectetur, from a Lorem Ipsum passage, and going through the cites of the word in classical literature, discovered the undoubtable source. Lorem Ipsum comes from sections 1.10.32 and 1.10.33 of de Finibus Bonorum et Malorum by Cicero, written in 45 BC. This book is a treatise on the theory of ethics, very popular during the Renaissance. The first line of Lorem Ipsum, Lorem ipsum dolor sit amet, comes from a line in section 1.10.32.\n\nThe standard chunk of Lorem Ipsum used since the 1500s is reproduced below for those interested. Sections 1.10.32 and 1.10.33 are also reproduced in their exact original form, accompanied by English versions from the 1914 translation by H. Rackham.";
+
+#[test]
+fn square_gif_hugs_each_room_bubble_before_and_after_decode() {
+    let mut scene = Scene::new(1490., 890.);
+    scene.app.chat.truncate(2);
+    for line in &mut scene.app.chat {
+        line.body.clear();
+        let meta = line.meta.as_mut().unwrap();
+        meta.image = Some(std::sync::Arc::new(crate::picture::square_gif()));
+    }
+    let mut before = Vec::new();
+    let end = Instant::now() + Duration::from_secs(5);
+    for frame in 0.. {
+        scene.frame(vec![]);
+        let s = swatch();
+        let rects: Vec<_> = scene
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Rect(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        let mut tiles = Vec::new();
+        for tint in [
+            s.bg.lerp_to_gamma(s.accent, 0.092),
+            s.bg.lerp_to_gamma(s.text, 0.046),
+        ] {
+            let tile = rects
+                .iter()
+                .find(|r| r.fill == tint && r.rect.height() > 130.)
+                .expect("message tile")
+                .rect;
+            let image = rects
+                .iter()
+                .find(|r| r.fill == s.bg && tile.contains_rect(r.rect) && r.rect.height() > 120.)
+                .expect("photo area")
+                .rect;
+            assert!((image.width() - image.height()).abs() < 1.);
+            assert!(
+                (tile.width() - image.width() - 18.).abs() < 1.,
+                "{tile:?} {image:?}"
+            );
+            tiles.push(tile);
+        }
+        assert!(tiles[0].left() > tiles[1].left());
+        if frame == 0 {
+            before = tiles;
+        } else {
+            assert_eq!(before, tiles);
+        }
+        let loaded = scene
+            .shapes
+            .iter()
+            .filter(|s| {
+                let Shape::Mesh(m) = &s.shape else {
+                    return false;
+                };
+                let r = m.calc_bounds();
+                r.height() > 120. && (r.width() - r.height()).abs() < 1.
+            })
+            .count();
+        if loaded >= 2 {
+            break;
+        }
+        assert!(Instant::now() < end, "thumbnail decoding timed out");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    scene.save("square-gif-bubbles");
+    activate(Default::default());
+}
+
+#[test]
+fn idle_text_geometry_simulation() {
+    for (width, h, dpi) in [
+        (1040., 710., 1.),
+        (1490., 760., 1.),
+        (1344., 810., 1.25),
+        (1690., 900., 1.5),
+        (1920., 1080., 1.),
+        (980., 620., 1.75),
+    ] {
+        for (n, moving, rich) in [(3, false, false), (48, true, false), (72, true, true)] {
+            let mut s = Scene::new(width, h);
+            s.app.chat.clear();
+            s.app.room.join(2, "Pavel".into()).unwrap();
+            let stamp = crate::net::archive::now() - 1200000;
+            s.app.effects.moving = moving;
+            s.app.media.moving = moving;
+            s.app.media.history.older = n > 3;
+            for k in 0..n {
+                let mine = k % 4 < 2;
+                let id = if mine { 1 } else { 2 };
+                let mut body = format!("Zpráva {k} na zkoušku");
+                if k % 4 == 0 {
+                    body.push_str(" Takto se testuje delší text, který se může na menším displeji zalomit do více řádků a na větším displeji je kratší.");
+                }
+                if rich {
+                    body = format!("**{body}**\n\n{body} [Odkaz](https://example.org)");
+                }
+                s.app.chat.push_back(Line::from(Post {
+                    details: Details {
+                        id: [k + 1; 32],
+                        sender: Some(id),
+                        markdown: rich,
+                        editable: mine,
+                        ..Default::default()
+                    },
+                    key: [id as u8; 32],
+                    name: if mine {
+                        "Tomáš".into()
+                    } else {
+                        "Pavel".into()
+                    },
+                    stamp: stamp + u64::from(k) * 5000,
+                    body,
+                    image: None,
+                    mine,
+                    historical: true,
+                }));
+            }
+
+            let (mut hidden, mut changed) = (0, 0);
+            let mut cost = vec![];
+            let mut last_text = None;
+            for i in 0..170 {
+                let mut raw = RawInput {
+                    screen_rect: Some(rect(0., 0., width, h)),
+                    time: Some(2. + i as f64 / 10.),
+                    focused: true,
+                    ..Default::default()
+                };
+                raw.viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(dpi);
+                let before = Instant::now();
+                let out = s.ctx.run(raw, |ctx| {
+                    s.app.apply_appearance(ctx);
+                    s.app.update_aurora(ctx, s.app.room_appearance(), false);
+                    set_aurora_phase(ctx, s.app.effects.aurora_phase);
+                    CentralPanel::default()
+                        .frame(Frame::NONE.fill(swatch().bg))
+                        .show(ctx, |ui| {
+                            s.app.room_ui(ui, ui.max_rect(), 1);
+                        });
+                });
+                let elapsed = before.elapsed().as_micros();
+
+                if i < 10 {
+                    continue;
+                }
+                cost.push(elapsed);
+                let texts: Vec<_> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| {
+                        if let Shape::Text(t) = &s.shape {
+                            t.galley.text().contains("Zpráva ").then_some((
+                                t.pos,
+                                t.galley.size(),
+                                t.override_text_color,
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if texts.is_empty() {
+                    hidden += 1;
+                }
+                if last_text.as_ref().is_some_and(|last| last != &texts) {
+                    changed += 1;
+                }
+                last_text = Some(texts);
+            }
+            cost.sort_unstable();
+            let (hits, _, shifts, corrections) = chat_render::sample(&s.ctx);
+            assert!(hits >= n as u64 * 150, "cache hits={hits} rows={n}");
+            assert_eq!((hidden, changed, shifts, corrections), (0, 0, 0, 0));
+            eprintln!(
+                "STABLE width={width} scale={dpi} rows={n} cache_hits={hits} textchanges={changed} blank={hidden} shifts={shifts} corrections={corrections} median_us={} p99_us={}",
+                cost[80], cost[158]
+            );
+        }
+    }
+}
 
 #[test]
 fn three_styles_and_adaptive_panels() {
@@ -387,6 +595,255 @@ fn archive_time_for_review() -> u64 {
         .timestamp_millis() as u64
 }
 #[test]
+fn navigation_picker_waits_for_a_choice_and_keeps_draft_on_cancel() {
+    let mut scene = Scene::new(1040., 716.);
+    scene.app.draft = "Ahoj".into();
+    scene.click(
+        scene.label("Přidat místnost").unwrap().center(),
+        PointerButton::Primary,
+    );
+    for title in [
+        "Mám pozvánku",
+        "Vytvořit místnost",
+        "Najít veřejnou místnost",
+    ] {
+        assert!(scene.label(title).is_some(), "{title}");
+    }
+    scene.save("navigation-add-room");
+    scene.click(
+        scene.label("Zrušit").unwrap().center(),
+        PointerButton::Primary,
+    );
+    assert!(!scene.app.find.rooms.adding);
+    assert_eq!(scene.app.draft, "Ahoj");
+    assert!(scene.app.find.browser.is_none());
+}
+
+#[test]
+#[ignore = "Uses a silent Windows output device, no microphone"]
+fn room_phone_joins_muted_and_reveals_controls_at_minimum_width() {
+    let mut scene = Scene::new(860., 590.);
+    scene.app.voice_settings.set_silent(true);
+    scene.app.alerts.prefs.volume = 0;
+    scene.app.session = Some(Session::start("Hovor".into(), None));
+    scene.settle();
+    let area = scene.app.room_layout(Rect::from_min_size(Pos2::ZERO, scene.size));
+    assert!(area.members.is_none());
+    let phone = room_layout::Header::fluent(area.main, false, false).phone;
+    scene.save("room-phone");
+    scene.click(phone.center(), PointerButton::Primary);
+    assert!(scene.app.call.is_some(), "{}", scene.app.error);
+    assert!(!scene.app.active_mic());
+    assert!(scene.app.members_drawer);
+    scene.save("room-phone-controls");
+    scene.app.end_call();
+}
+
+#[test]
+fn room_header_menu_aligns_actions_and_dismisses_without_leaving() {
+    for width in [860., 1200.] {
+        let mut scene = Scene::new(width, 760.);
+        scene.app.draft = "Rozepsaná zpráva".into();
+        let layout = scene
+            .app
+            .room_layout(Rect::from_min_size(Pos2::ZERO, scene.size));
+        let header = room_layout::Header::fluent(layout.main, false, layout.members.is_some());
+        scene.click(header.chevron.center(), PointerButton::Primary);
+        let first = scene.label("Nastavení místnosti").unwrap();
+        let last = scene.label("Opustit místnost").unwrap();
+        assert!((first.left() - last.left()).abs() < 1.);
+        assert!(first.bottom() < last.top() && last.right() <= width);
+        scene.save(&format!("header-menu-{width}"));
+        scene.click(pos2(70., 480.), PointerButton::Primary);
+        assert!(scene.label("Opustit místnost").is_none());
+        assert_eq!(scene.app.me, Some(1));
+        assert_eq!(scene.app.draft, "Rozepsaná zpráva");
+    }
+}
+
+#[test]
+fn room_context_menu_moves_a_saved_room_from_dock_and_drawer() {
+    for width in [860., 1040.] {
+        let mut scene = Scene::new(width, 716.);
+        scene.app.draft = "Rozepsaný text".into();
+        scene.app.find.ephemeral = false;
+        scene.app.find.history = Some(Default::default());
+        let code = crate::net::test_home_room();
+        let h = scene.app.find.saved();
+        h.entries.push(crate::net::history::Saved {
+            code: code.clone(),
+            title: "Výpravy".into(),
+            ..Default::default()
+        });
+        for folder in ["Hry", "Kamarádi", "Pracovní skupina a tým"] {
+            h.folders.save_name(None, folder).unwrap();
+        }
+        h.assign_folder(&code, Some("Kamarádi")).unwrap();
+        scene.settle();
+        if width < 1000. {
+            scene.click(pos2(30., 128.), PointerButton::Primary);
+        }
+        let target = scene.label("Výpravy").unwrap();
+        scene.click(target.center(), PointerButton::Secondary);
+        assert!(scene.label("Nastavení místnosti").is_some());
+        assert!(scene.label("Přidat k oblíbeným").is_some());
+        assert!(scene.label("Zálohovat místnost").is_none());
+        assert!(scene.label("Posunout nahoru").is_none());
+        let move_to = scene.label("Přesunout do složky").expect("folder submenu");
+        assert!(move_to.left() > target.right());
+        scene.save(&format!("room-context-{width}"));
+        scene.point(move_to.center());
+        scene.save(&format!("room-folders-{width}"));
+        let games = scene.label("Hry").expect("folder choice");
+        assert!(scene.label("Bez složky").is_some());
+        scene.click(games.center(), PointerButton::Primary);
+        assert_eq!(scene.app.find.saved().folders.for_code(&code), Some("Hry"));
+        assert!(!Popup::is_any_open(&scene.ctx));
+        assert!(scene.app.find.rooms.next.is_none());
+        assert!(scene.app.preferences.tab.is_none());
+        assert_eq!(scene.app.draft, "Rozepsaný text");
+    }
+}
+
+#[test]
+fn room_context_menu_toggles_favorite_for_the_connected_room_without_switching() {
+    let mut scene = Scene::new(1040., 716.);
+    scene.app.find.ephemeral = false;
+    scene.app.find.history = Some(Default::default());
+    let room = crate::net::history::Saved {
+        code: crate::net::test_home_room(),
+        title: scene.app.find.title.clone(),
+        ..Default::default()
+    };
+    scene.app.ticket_tag = room.tag();
+    scene.app.find.saved().entries.push(room);
+    scene.settle();
+    let current = scene.app.tab_id;
+    for (name, pinned) in [
+        ("Přidat k oblíbeným", true),
+        ("Odebrat z oblíbených", false),
+    ] {
+        // The row moves above the connected group once it is a favorite.
+        let target = scene
+            .label("1 / 10 členů")
+            .expect("connected room row")
+            .center();
+        scene.click(target, PointerButton::Secondary);
+        assert!(scene.label("Spravovat složky…").is_some());
+        assert!(scene.label("Přesunout do složky").is_none());
+        let hit = scene.label(name).unwrap();
+        scene.point(hit.center());
+        if pinned {
+            scene.save("room-context-connected");
+        }
+        scene.click(hit.center(), PointerButton::Primary);
+        assert_eq!(scene.app.find.saved().entries[0].pinned, pinned);
+        assert_eq!(scene.app.tab_id, current);
+        assert!(scene.app.find.rooms.next.is_none());
+        assert!(!Popup::is_any_open(&scene.ctx));
+    }
+}
+
+#[test]
+fn room_context_menu_limits_temporary_rooms_to_settings() {
+    let mut scene = Scene::new(1040., 716.);
+    let row = scene.label("PŘIPOJENÉ").unwrap();
+    scene.click(row.center() + vec2(0., 40.), PointerButton::Secondary);
+    assert!(scene.label("Nastavení místnosti").is_some());
+    assert!(scene.label("Přidat k oblíbeným").is_none());
+    assert!(scene.label("Spravovat složky").is_none());
+    scene.click(pos2(630., 530.), PointerButton::Primary);
+    assert!(!Popup::is_any_open(&scene.ctx));
+    assert!(scene.app.preferences.tab.is_none());
+}
+
+#[test]
+fn favorites_are_a_room_filter_in_the_drawer_and_docked_list() {
+    for width in [860., 1040.] {
+        let mut scene = Scene::new(width, 716.);
+        scene.app.find.ephemeral = false;
+        scene.app.find.history = Some(Default::default());
+        scene
+            .app
+            .find
+            .saved()
+            .entries
+            .push(crate::net::history::Saved {
+                code: crate::net::test_home_room(),
+                title: "Výpravy".into(),
+                pinned: true,
+                ..Default::default()
+            });
+        scene.app.hub.sidebar.collapsed = true;
+        scene.settle();
+        // The native title bar keeps the menu above Home, Rooms and People.
+        scene.click(pos2(30., 128.), PointerButton::Primary);
+        assert!(scene.label("PŘIPOJENÉ").is_some());
+        assert!(scene.label("Výpravy").is_some());
+        assert!(scene.label("OBLÍBENÉ").is_none());
+        scene.save(&format!("rooms-all-{width}"));
+        let tab = scene.label("Oblíbené").unwrap();
+        scene.click(tab.center(), PointerButton::Primary);
+        assert!(scene.label("Výpravy").is_some());
+        assert!(scene.label("PŘIPOJENÉ").is_none());
+        assert!(scene.label("OBLÍBENÉ").is_none());
+        assert_eq!(scene.label("Oblíbené"), Some(tab));
+        scene.save(&format!("rooms-favorites-{width}"));
+        scene.click(scene.label("Vše").unwrap().center(), PointerButton::Primary);
+        assert!(scene.label("PŘIPOJENÉ").is_some());
+    }
+}
+
+#[test]
+fn people_header_keeps_the_title_and_status_in_their_columns() {
+    let mut scene = Scene::new(1040., 716.);
+    scene.app.open_friends(true);
+    for w in [860., 1040., 1280.] {
+        scene.size.x = w;
+        scene.settle();
+        let split = rooms::lobby_width(w);
+        let title = scene.label("Přátelé a zprávy").unwrap();
+        let status = scene.label("Online").unwrap();
+        assert!(title.right() < split && status.left() > split);
+        assert!(scene.label("Soukromé zprávy").unwrap().left() > split);
+        assert!(scene.label("Uložit").unwrap().right() < w);
+        scene.save(&format!("people-header-{w}"));
+    }
+}
+
+#[test]
+fn inline_people_page_switches_from_profile_to_conversation() {
+    for (width, height) in [(860., 590.), (1280., 850.)] {
+        let mut scene = Scene::new(width, height);
+        scene.app = BitWave::people_fixture();
+        scene.app.preferences.appearance.scheme = Scheme::Fluent;
+        scene.app.alerts.private = false;
+        scene.app.alerts.prefs.previews = true;
+        scene.app.alerts.focused = true;
+        scene.settle();
+        scene.save(&format!("people-contacts-{width}"));
+        assert!(scene.label("Ahoj, pošleš").is_none());
+        assert!(scene.label("Tereza").is_some());
+        assert!(scene.label("Připojím se").is_none());
+        assert!(scene.ctx.memory(|m| m.top_modal_layer().is_none()));
+        scene.click(
+            scene.label("Napsat").unwrap().center(),
+            PointerButton::Primary,
+        );
+        scene.save(&format!("people-messages-{width}"));
+        assert!(scene.app.social.conversations);
+        assert_eq!(
+            (scene.app.friend_requests(), scene.app.private_unread()),
+            (1, 1)
+        );
+        assert!(scene.label("Připojím se").is_some());
+        assert!(scene.label("Tereza").is_none());
+        assert!(scene.label("Soukromá zpráva…").is_some());
+        assert!(scene.label("Ahoj, pošleš").is_some());
+    }
+}
+
+#[test]
 fn receipts_private_inline() {
     let mut scene = Scene::new(1140., 812.);
     scene.app = BitWave::direct_fixture();
@@ -474,6 +931,242 @@ fn panel_drag_and_double_click_reset() {
         scene.settle();
         assert_eq!(edge(&scene), from.x);
     }
+}
+
+#[test]
+fn quick_profiles_fit_small_picker_and_cancel_without_changing_defaults() {
+    let mut scene = Scene::new(860., 626.);
+    let before = scene.app.quality;
+    let presets = scene.app.preferences.presets.clone();
+    scene.app.gallery = Some(gallery::Gallery::new(vec![screen::Source {
+        title: "Testovací obrazovka".into(),
+        ..Default::default()
+    }]));
+    scene.app.confirm = true;
+    scene.settle();
+    scene.save("call-tools-picker");
+    let play = scene.label("Hry").unwrap();
+    for label in ["Auto", "Práce", "Filmy", "Úsporný", "Spustit sdílení"] {
+        let r = scene.label(label).unwrap();
+        assert!(r.right() <= scene.size.x && r.bottom() <= scene.size.y);
+    }
+    let work = scene.label("Práce").unwrap();
+    scene.click(work.center(), PointerButton::Primary);
+    assert_eq!(scene.app.gallery.as_ref().unwrap().profile, Some(crate::metrics::Profile::Desktop));
+    scene.click(play.center(), PointerButton::Primary);
+    assert_eq!(scene.app.gallery.as_ref().unwrap().profile, Some(crate::metrics::Profile::Gaming));
+    let cancel = scene.label("Zrušit").unwrap();
+    scene.click(cancel.center(), PointerButton::Primary);
+    assert!(scene.app.gallery.is_none());
+    assert_eq!(scene.app.quality, before);
+    assert_eq!(scene.app.preferences.presets, presets);
+    assert_eq!(scene.app.preferences.profile, crate::metrics::Profile::Auto);
+    assert!(scene.app.sharing.is_none() && !scene.app.requesting);
+}
+
+#[test]
+fn pause_warning_explains_recording_and_mic_before_confirming() {
+    let mut scene = Scene::new(860., 590.);
+    for (recording, mic, answer) in [(true, true, false), (false, false, true)] {
+        scene.pause = Some((recording, mic));
+        scene.settle();
+        assert_eq!(scene.label("Nahrávání se ukončí").is_some(), recording);
+        assert_eq!(scene.label("Mikrofon zůstane zapnutý").is_some(), mic);
+        assert!(scene.pause_answer.is_none());
+        if recording {
+            scene.save("pause-recording");
+        }
+        let label = if answer { "Pozastavit sdílení" } else { "Zrušit" };
+        let button = scene.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).unwrap();
+        scene.click(button, PointerButton::Primary);
+        assert_eq!(scene.pause_answer, Some(answer));
+    }
+}
+
+#[test]
+fn logging_event_columns_and_filter_panel_align_in_all_themes() {
+    for (index, scheme) in Scheme::ALL.into_iter().enumerate() {
+        let mut scene = Scene::new(860., 590.);
+        scene.app.preferences.appearance.scheme = scheme;
+        scene.app.apply_appearance(&scene.ctx);
+        scene.app.preferences.tab = Some(Tab::Logging);
+        let row = "2026-12-30 14:05:58.836 +01:00\tINFO\tSpuštění\tv0.96.5\tpid=11632\tNačteno nastavení\n";
+        scene.app.preferences.logs.fixture(row.repeat(30));
+        scene.settle();
+        let x = |scene: &Scene, name: &str| {
+            scene.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == name => Some(t.pos.x),
+                _ => None,
+            }).unwrap_or_else(|| panic!("Chybí {name}"))
+        };
+        assert!((x(&scene,"Čas") - x(&scene,"14:05:58.836")).abs() < 1.);
+        let level = x(&scene, "Úroveň");
+        assert!(scene.shapes.iter().any(|s| matches!(&s.shape,
+            Shape::Text(t) if t.galley.text() == "Info" && (t.pos.x - level).abs() < 1.
+        )));
+        assert!((x(&scene,"Událost") - x(&scene,"Načteno nastavení")).abs() < 1.);
+        assert!(scene.label("Strana 1 z 2").unwrap().top() > scene.label("Událost").unwrap().bottom());
+        let button = scene.label("Filtry").unwrap().center();
+        scene.click(button, PointerButton::Primary);
+        scene.settle();
+        assert!(scene.label("Všechna spuštění").is_some());
+        assert!((x(&scene,"Dnes") - x(&scene,"Spuštění")).abs() < 1.);
+        scene.save(&format!("logging-filters-{index}"));
+        scene.click(button, PointerButton::Primary);
+        scene.settle();
+        assert!(scene.label("Všechna spuštění").is_none());
+    }
+}
+
+#[test]
+fn logging_settings_and_storage_at_both_widths(){
+    for (mode,w,h) in [("small",860.,590.),("desktop",1020.,716.)]{
+        let mut scene=Scene::new(w,h);
+        scene.app.preferences.tab=Some(Tab::Logging);
+        scene.app.preferences.nav.section=1;
+        scene.settle();
+        scene.save(&format!("logging-settings-{mode}"));
+        assert!(scene.label("Zapnout logování").is_some());
+        assert!(scene.label("Počet uložených souborů").is_some());
+        assert!(scene.label("Maximální počet souborů").is_some());
+        let left = scene.label("Zapnout logování").unwrap().left();
+        for name in ["Úroveň logování", "Počet uložených souborů", "Maximální počet souborů"] {
+            assert!((scene.label(name).unwrap().left() - left).abs() <= 1., "{name}");
+        }
+        scene.app.preferences.nav.section=2;
+        scene.app.preferences.logs.mock_storage();
+        scene.settle();
+        scene.save(&format!("logging-storage-{mode}"));
+        assert!(scene.label("Otevřít složku").is_some());
+        for name in ["Využité místo", "Počet souborů", "Období protokolů"] {
+            assert!((scene.label(name).unwrap().left() - left).abs() <= 1., "{name}");
+        }
+        let pos = scene.label("Počet souborů").unwrap().center();
+        scene.frame(vec![E::PointerMoved(pos), E::MouseWheel {
+            unit: MouseWheelUnit::Point, delta: vec2(0., -600.), modifiers: Modifiers::NONE,
+        }]);
+        scene.settle();
+        scene.settle();
+        scene.frame(vec![E::PointerGone]);
+        scene.save(&format!("logging-files-{mode}"));
+        // Right-aligned text extends to the left of the galley origin.
+        let edge = |name: &str| scene.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == name => Some(t.pos.x + t.galley.rect.right()),
+            _ => None,
+        }).unwrap();
+        let (a, b) = (edge("13,0 KiB"), edge("4,0 KiB"));
+        assert!((a - b).abs() <= 1., "{mode}: {a} vs {b}");
+    }
+}
+
+#[test]
+fn log_list_keeps_search_and_actions_visible_at_minimum_size() {
+    for (mode, w, h) in [("small", 860., 590.), ("desktop", 1020., 716.), ("wide", 1280., 850.)] {
+        let mut scene = Scene::new(w, h);
+        scene.app.find.title = "Herní večery".into();
+        scene.app.preferences.tab = Some(Tab::Logging);
+        if mode == "desktop" {
+            let data = [
+                ("58.615", "Spouštím BitWave"),
+                ("58.722", "Načteno nastavení"),
+                ("58.809", "Připraveno hlavní okno"),
+                ("58.836", "První snímek okna (+257 ms)"),
+            ].into_iter().map(|(time, message)| {
+                format!("2026-12-30 14:05:{time} +01:00\tINFO\tSpuštění\tv0.96.5\tpid=11632\t{message}\n")
+            }).collect();
+            scene.app.preferences.logs.fixture(data);
+            scene.settle();
+            assert!(scene.label("Spouštím BitWave").is_some());
+            assert!(scene.label("Starší").is_none());
+            scene.save("logging-startup");
+        }
+        let events = [
+            ("INFO", "Spouštím BitWave"),
+            ("INFO", "Načteno nastavení"),
+            ("WARN", "Spuštění trvalo déle než obvykle"),
+            ("INFO", "Připraveno hlavní okno"),
+            ("ERROR", "Nepodařilo se obnovit poslední otevřenou místnost po spuštění aplikace"),
+            ("INFO", "První snímek okna (+257 ms)"),
+        ];
+        let data = (0..30).map(|i| {
+            let (level, message) = events[i % events.len()];
+            format!("2026-12-30 14:05:{i:02}.836 +01:00\t{level}\tSpuštění\tv0.96.5\tpid=11632\t{message}\n")
+        }).collect();
+        scene.app.preferences.logs.fixture(data);
+        scene.settle();
+        scene.save(&format!("logging-{mode}"));
+        assert!(scene.label("Vše  30").is_some());
+        assert!(scene.label("Chyby  5").is_some());
+        let click = |scene: &mut Scene, name| {
+            let pos = scene.label(name).unwrap_or_else(|| panic!("{mode}: {name}")).center();
+            scene.click(pos, PointerButton::Primary);
+        };
+        assert!(scene.label("Načteno nastavení").is_some());
+        click(&mut scene, "Starší");
+        assert!(scene.label("Strana 2 z 2").is_some());
+        click(&mut scene, "Chyby");
+        assert!(scene.label("Strana 2 z 2").is_none());
+        assert!(scene.label("První snímek").is_none());
+        click(&mut scene, "Nepodařilo se");
+        assert!(scene.label("pid=11632").is_some());
+        scene.save(&format!("logging-detail-{mode}"));
+        click(&mut scene, "Nepodařilo se");
+        assert!(scene.label("pid=11632").is_none());
+        click(&mut scene, "Hledat v událostech");
+        scene.frame(vec![E::Text("nikde".into())]);
+        scene.settle();
+        assert!(scene.label("Nic nenalezeno").is_some());
+        scene.save(&format!("logging-empty-{mode}"));
+    }
+}
+
+#[test]
+fn basic_and_advanced_sharing_keep_one_quality_setting() {
+    let mut scene = Scene::new(860., 590.);
+    scene.app.open_tab(Tab::Sharing);
+    scene.settle();
+    assert!(scene.label("Kodek").is_none());
+    let work = scene.label("Práce").unwrap();
+    scene.click(work.center(), PointerButton::Primary);
+    assert_eq!(scene.app.quality.fps, 30);
+    let advanced = scene.label("Pokročilé").unwrap();
+    scene.click(advanced.center(), PointerButton::Primary);
+    assert!(scene.label("Kodek").is_some());
+    let basic = scene.label("Základní").unwrap();
+    scene.click(basic.center(), PointerButton::Primary);
+    assert_eq!(scene.app.quality.fps, 30);
+    assert_eq!(scene.app.quality, scene.app.draft_quality);
+}
+
+#[test]
+fn mixer_and_quality_popups_work_over_the_video_at_minimum_width() {
+    let mut scene = Scene::new(860., 626.);
+    scene.app.session = Some(Session::start("Náhled".into(), None));
+    scene.app.room.join(2, "Pavel".into()).unwrap();
+    scene.app.room.sharing = Some(2);
+    scene.app.room.sound = true;
+    scene.app.texture = Some(crate::av1::Texture::stub());
+    scene.settle();
+    let metric = scene.label("Výkon videa").unwrap();
+    scene.click(metric.center(), PointerButton::Primary);
+    assert!(scene.label("Na vyhodnocení").is_some());
+    scene.save("call-tools-signal");
+    scene.click(pos2(32., 200.), PointerButton::Primary);
+    scene.click(pos2(860.-296.-8.-30., 30.), PointerButton::Primary);
+    scene.save("call-tools-mixer");
+    assert!(scene.label("Automaticky ztišeno").is_some());
+    assert!(scene.label("Poslech přenosu je vypnutý").is_some());
+    for name in ["Můj poslech", "Hovor", "Přenos", "Pozadí"] {
+        assert!(scene.label(name).is_some(), "{name}");
+    }
+    let sound = scene.label("Poslech").unwrap();
+    scene.click(sound.center(), PointerButton::Primary);
+    assert!(scene.app.voice_settings.silent());
+    assert!(scene.label("Poslech je vypnutý").is_some());
+    assert!(scene.label("Můj poslech").is_some());
 }
 
 #[test]
@@ -923,6 +1616,62 @@ fn compose_scene(width: f32) -> Scene {
     scene
 }
 #[test]
+fn fluent_composer_does_not_grow_on_empty_enter_and_hints_only_while_writing() {
+    for sharing in [false, true] {
+        let mut scene = compose_scene(1180.);
+        if sharing {
+            scene.app.room.join(2, "Pavel".into()).unwrap();
+            scene.app.room.sharing = Some(2);
+            scene.app.texture = Some(crate::av1::Texture::stub());
+            scene.app.media.focus = true;
+            scene.settle();
+        }
+        let hint = "Ctrl + Enter";
+        let before = scene.label("Napiš zprávu…").unwrap();
+        assert!(scene.label(hint).is_none());
+        scene.frame(vec![suggest_key(Key::Enter, Modifiers::NONE)]);
+        scene.settle();
+        assert!(scene.app.draft.is_empty());
+        assert_eq!(scene.label("Napiš zprávu…"), Some(before));
+        if !sharing {
+            scene.save("composer-empty");
+        }
+        scene.frame(vec![E::Text("První odstavec.\n\nDruhý odstavec.".into())]);
+        scene.settle();
+        assert!(scene.label(hint).is_some());
+        assert!(scene.label("První odstavec.").unwrap().top() < before.top());
+        let (clip, text) = scene
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == scene.app.draft => Some((s.clip_rect, t)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            text.galley.rows.len(),
+            3,
+            "short paragraphs should fit even during sharing"
+        );
+        assert!(
+            text.pos.y >= clip.top() - 1.
+                && text.pos.y + text.galley.size().y <= clip.bottom() + 1.
+        );
+        scene.save(if sharing {
+            "composer-sharing"
+        } else {
+            "composer-paragraphs"
+        });
+        scene.ctx.memory_mut(|m| m.stop_text_input());
+        scene.settle();
+        assert!(scene.label(hint).is_none());
+        scene.app.draft.clear();
+        scene.settle();
+        assert_eq!(scene.label("Napiš zprávu…"), Some(before));
+    }
+}
+
+#[test]
 fn suggestions_alt_number_accepts_only_visible_choices() {
     for (key, expected) in [
         (Key::Num1, "pozvánku"),
@@ -1298,4 +2047,679 @@ fn selection_copies_only_chosen_fragment_and_preserves_emphasis() {
         .data_mut(|d| d.remove_temp::<(String, String, String)>(key))
         .expect("menu copy");
     assert_eq!(again, plain);
+}
+
+#[test]
+fn settings_search_alignment() {
+    use crate::net::custom::Slot;
+    use settings_nav::Destination::Page;
+
+    for (mode, w, h) in [("small", 860_f32, 626.), ("wide", 1280., 850.)] {
+        for (page, heading, width, inset) in [
+            ("app", "Vzhled", (w - 40.).min(980.), 65.),
+            ("room", "Nastavení místnosti", (w - 28.).min(1100.), 62.),
+        ] {
+            let mut s = Scene::new(w, h);
+            if page == "room" {
+                s.app = super::interaction::studio_fixture(Slot::Style);
+                s.app.preferences.appearance.scheme = Scheme::Fluent;
+            } else {
+                s.app.guard_settings(Page(Tab::Look, 0, ""));
+            }
+            s.settle();
+            let name = format!("{mode}-{page}-search");
+            // The navigation also contains “Vzhled” in a smaller font.
+            let label = |s: &Scene, text: &str| {
+                s.shapes
+                    .iter()
+                    .filter_map(|e| match &e.shape {
+                        Shape::Text(t) if t.galley.text() == text => {
+                            Some(Rect::from_min_size(t.pos, t.galley.size()).intersect(e.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .filter(|r| r.is_positive())
+                    .max_by(|a, b| a.height().total_cmp(&b.height()))
+                    .unwrap_or_else(|| panic!("{name}: missing {text}"))
+            };
+            let title = label(&s, heading);
+            let hint = label(&s, "Hledat v nastavení");
+            let shortcut = label(&s, "Ctrl + F");
+            let y = title.center().y;
+            let right = (w + width) * 0.5 - inset;
+            let left = right - 230.;
+            let lens = pos2(left + 15., y - 2.);
+            assert!(
+                s.shapes.iter().any(|e| matches!(&e.shape, Shape::Circle(c)
+                if c.radius == 6. && c.center.distance(lens) <= 1.5)),
+                "{name}: missing lens"
+            );
+            assert!(
+                hint.left() > left + 24.
+                    && hint.right() < shortcut.left()
+                    && shortcut.right() < right,
+                "{name}: {hint:?} {shortcut:?}"
+            );
+            for r in [hint, shortcut] {
+                assert!(
+                    (r.center().y - y).abs() <= 1.5,
+                    "{name}: {r:?} vs {title:?}"
+                );
+            }
+            s.save(&name);
+
+            s.click(hint.center(), PointerButton::Primary);
+            s.frame(vec![E::Text("zvuk".into())]);
+            s.settle();
+            assert_eq!(s.app.preferences.nav.query, "zvuk", "{name}");
+            let typed = label(&s, "zvuk");
+            assert!(
+                (typed.center().y - y).abs() <= 1.5
+                    && typed.left_center().distance(hint.left_center()) <= 1.5,
+                "{name}: {typed:?} vs {hint:?}"
+            );
+            s.save(&format!("{name}-typed"));
+
+            s.click(pos2(right - 17., y), PointerButton::Primary);
+            assert!(s.app.preferences.nav.query.is_empty(), "{name}");
+            s.frame(vec![E::Text("z".into())]);
+            assert_eq!(
+                s.app.preferences.nav.query, "z",
+                "{name}: clear restores focus"
+            );
+            s.settle();
+            s.click(pos2(right - 17., y), PointerButton::Primary);
+            s.click(title.center(), PointerButton::Primary);
+            assert_eq!(label(&s, "Hledat v nastavení"), hint, "{name}");
+            assert_eq!(label(&s, "Ctrl + F"), shortcut, "{name}");
+            s.frame(vec![suggest_key(
+                Key::F,
+                Modifiers::CTRL | Modifiers::COMMAND,
+            )]);
+            s.frame(vec![E::Text("zvuk".into())]);
+            assert_eq!(s.app.preferences.nav.query, "zvuk", "{name}: Ctrl + F");
+            if page == "app" {
+                s.settle();
+                s.frame(vec![suggest_key(Key::Tab, Modifiers::NONE)]);
+                s.settle();
+                s.frame(vec![suggest_key(Key::Enter, Modifiers::NONE)]);
+                s.settle();
+                assert!(
+                    s.app.preferences.nav.query.is_empty(),
+                    "{name}: Tab and Enter clear"
+                );
+                assert_eq!(s.app.preferences.tab, Some(Tab::Look));
+                s.frame(vec![E::Text("zvuk".into())]);
+                s.settle();
+                s.frame(vec![suggest_key(Key::Enter, Modifiers::NONE)]);
+                s.settle();
+                assert_eq!(s.app.preferences.tab, Some(Tab::Voice));
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_textbox_alignment() {
+    use crate::net::custom::Slot;
+    use settings_nav::Destination::Page;
+
+    for (mode, w, h) in [("small", 860., 626.), ("wide", 1280., 850.)] {
+        let check = |s: &Scene, point: Pos2, expected: &str, focused: bool| {
+            let c = swatch();
+            let field = s
+                .shapes
+                .iter()
+                .find_map(|e| match &e.shape {
+                    Shape::Rect(r) if r.fill == c.input && r.rect.contains(point) => Some(r),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{mode}: missing field at {point:?}"));
+            let bounds = field.rect;
+            assert_eq!(bounds.height(), 34., "{mode}: {bounds:?}");
+            if focused {
+                assert_eq!(field.stroke.color, c.accent, "{mode}: {bounds:?}");
+            }
+            // The same title is also displayed in the room header and preview.
+            let text = s
+                .shapes
+                .iter()
+                .find_map(|e| match &e.shape {
+                    Shape::Text(t) if t.galley.text() == expected && bounds.contains(t.pos) => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()).intersect(e.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{mode}: missing {expected} in {bounds:?}"));
+            assert!(
+                text.is_positive()
+                    && text
+                        .left_center()
+                        .distance(bounds.left_center() + vec2(10., 0.))
+                        <= 1.5,
+                "{mode}: {text:?} in {bounds:?}"
+            );
+            bounds
+        };
+
+        let mut s = Scene::new(w, h);
+        s.app = super::interaction::studio_fixture(Slot::Style);
+        s.app.preferences.appearance.scheme = Scheme::Fluent;
+        s.settle();
+        let title = s.label("Název v záhlaví").unwrap().left_bottom() + vec2(20., 24.);
+        let field = check(&s, title, "Herní večery", false);
+        s.click(field.right_center() - vec2(16., 0.), PointerButton::Primary);
+        s.frame(vec![E::Text(" 2".into())]);
+        s.settle();
+        check(&s, title, "Herní večery 2", true);
+        assert_eq!(s.app.media.board.style().unwrap().title, "Herní večery");
+        s.save(&format!("{mode}-room-textbox"));
+
+        let mut s = Scene::new(w, h);
+        s.app.guard_settings(Page(Tab::Identity, 4, ""));
+        s.settle();
+        let create = s.label("Vytvořit zálohu").unwrap();
+        s.click(create.center(), PointerButton::Primary);
+        let hint = "Alespoň 12 znaků";
+        let repeat = "Zopakuj heslo";
+        let password = s.label(hint).unwrap().center();
+        let confirm = s.label(repeat).unwrap().center();
+        check(&s, password, hint, false);
+        check(&s, confirm, repeat, false);
+        let sample = "Testovací1234";
+        let masked = "•".repeat(sample.chars().count());
+        for point in [password, confirm] {
+            s.click(point, PointerButton::Primary);
+            s.frame(vec![E::Text(sample.into())]);
+            s.settle();
+            assert!(s.label(sample).is_none(), "{mode}: unmasked password");
+            check(&s, point, &masked, true);
+        }
+        assert!(!s.app.identity.updating());
+        assert!(s.label("Heslo zálohy").is_some() && s.label("Potvrzení hesla").is_some());
+        s.save(&format!("{mode}-identity-textbox"));
+    }
+}
+
+#[test]
+fn settings_controls_094() {
+    use crate::net::custom::Slot;
+
+    for (mode, w, h) in [("small", 860., 626.), ("wide", 1280., 850.)] {
+        let mut s = Scene::new(w, h);
+        s.app = super::interaction::studio_fixture(Slot::Style);
+        s.app.preferences.appearance.scheme = Scheme::Fluent;
+        s.settle();
+        let label = |scene: &Scene, text: &str| {
+            scene
+                .label(text)
+                .unwrap_or_else(|| panic!("{mode}: missing {text}"))
+        };
+        let icon = label(&s, "Ikona místnosti…");
+        assert!(
+            s.shapes.iter().any(|e| matches!(&e.shape, Shape::Rect(r)
+                if r.rect.contains(icon.center()) && r.rect.width() >= icon.width()
+                && (r.rect.height() - 34.).abs() <= 1.)),
+            "{mode}: unexpected button size around {icon:?}"
+        );
+        // Scroll the editor, not the live preview or the navigation pane.
+        s.frame(vec![
+            E::PointerMoved(icon.center()),
+            E::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -240.),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        s.settle();
+        s.settle();
+        s.frame(vec![E::PointerGone]);
+        let tint = "Vlastní barva motivu";
+        assert!(!s.app.room_dirty());
+        s.click(label(&s, tint).center(), PointerButton::Primary);
+        assert!(
+            s.app.room_dirty() && s.label("Nezveřejněné změny").is_some(),
+            "{mode}: enable"
+        );
+        assert!(s.app.media.board.style().unwrap().tint.is_none());
+        s.save(&format!("{mode}-controls-switch"));
+        s.click(label(&s, tint).center(), PointerButton::Primary);
+        assert!(!s.app.room_dirty(), "{mode}: disable");
+
+        // The first “Osobní” is the room theme. Opening it must not change the draft.
+        s.click(label(&s, "Osobní").center(), PointerButton::Primary);
+        let emerald = label(&s, "Emerald");
+        assert!(
+            s.label("Midnight").is_some() && !s.app.room_dirty(),
+            "{mode}: open"
+        );
+        s.save(&format!("{mode}-controls-combo"));
+        s.click(emerald.center(), PointerButton::Primary);
+        assert!(
+            s.label("Emerald").is_some() && s.label("Midnight").is_none(),
+            "{mode}: select"
+        );
+        assert!(s.app.room_dirty(), "{mode}: theme draft");
+        assert!(s.app.media.board.style().unwrap().scheme.is_none());
+    }
+}
+
+#[test]
+fn settings_hover_changes_only_the_button_under_the_pointer() {
+    fn hotspot(s: &Scene, bounds: Rect) -> Option<Pos2> {
+        s.shapes.iter().find_map(|e| {
+            let Shape::Mesh(mesh) = &e.shape else {
+                return None;
+            };
+            if mesh.texture_id != TextureId::default()
+                || !mesh.vertices.iter().all(|v| bounds.contains(v.pos))
+            {
+                return None;
+            }
+            mesh.vertices
+                .iter()
+                .max_by_key(|v| v.color.a())
+                .map(|v| v.pos)
+        })
+    }
+
+    fn frame(s: &Scene, text: &str, height: f32) -> (Rect, Color32, Stroke) {
+        let label = s
+            .shapes
+            .iter()
+            .find_map(|e| match &e.shape {
+                Shape::Text(t) if t.galley.text() == text => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing {text}"));
+        s.shapes
+            .iter()
+            .find_map(|e| match &e.shape {
+                Shape::Rect(r)
+                    if r.rect.contains(label.center())
+                        && (r.rect.height() - height).abs() <= 1.
+                        && r.fill != Color32::TRANSPARENT =>
+                {
+                    Some((r.rect, r.fill, r.stroke))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no frame for {text} at {label:?}"))
+    }
+
+    let mut scene = Scene::new(860., 626.);
+    scene
+        .app
+        .guard_settings(settings_nav::Destination::Page(Tab::Voice, 1, ""));
+    scene.settle();
+    // Secondary action, selected and unselected painted tiles, primary action.
+    let items = [
+        ("Poslechnout", TEXT_BOX_HEIGHT),
+        ("Drift", 91.),
+        ("Rainfall", 91.),
+        ("Hotovo", TEXT_BOX_HEIGHT),
+    ];
+    let frames = |s: &Scene| items.map(|(label, h)| frame(s, label, h));
+    let idle = frames(&scene);
+    let mut native = None;
+    for (i, (name, _)) in items.into_iter().enumerate() {
+        scene.frame(vec![E::PointerMoved(idle[i].0.center())]);
+        let hot = frames(&scene);
+        for j in 0..items.len() {
+            if j != i {
+                assert_eq!(hot[j], idle[j], "{name} affected {}", items[j].0);
+            }
+        }
+        assert_eq!(hot[i].0, idle[i].0, "{name} moved");
+        assert_ne!(hot[i].1, idle[i].1, "{name} has no hover");
+        assert_eq!(hot[i].2, idle[i].2, "{name} changed its outline");
+        let pos = idle[i].0.center();
+        assert!(
+            hotspot(&scene, idle[i].0).is_some_and(|pt| pt.distance(pos) < 8.),
+            "{name} missing reveal"
+        );
+        if i == 0 {
+            assert_ne!(hot[i].2.color, swatch().accent);
+            native = Some(hot[i].1);
+        }
+        scene.save(&format!("hover-{i}"));
+        if i == 0 {
+            for (dx, side) in [(-35., "left"), (35., "right")] {
+                let at = pos + vec2(dx, 0.);
+                scene.frame(vec![E::PointerMoved(at)]);
+                assert_eq!(frames(&scene), hot);
+                assert!(hotspot(&scene, idle[i].0).is_some_and(|pt| pt.distance(at) < 6.));
+                scene.save(&format!("light-{side}"));
+            }
+        }
+        // Move into the header. PointerGone retains the interaction position
+        // for the rest of the frame to support dragging out of the window.
+        scene.frame(vec![E::PointerMoved(pos2(500., 90.))]);
+        assert_eq!(frames(&scene), idle, "{name} stayed highlighted");
+        assert!(hotspot(&scene, idle[i].0).is_none());
+    }
+    // A real monitor survey may add a resolution row between the idle and hover frames.
+    scene.app.preferences.detector.fixed =
+        Some(display_survey::Profile::basic(Some((1920, 1080)), false));
+    scene
+        .app
+        .guard_settings(settings_nav::Destination::Page(Tab::Sharing, 2, ""));
+    scene.settle();
+    for (name, snapshot) in [("Vyvážený", "hover-choice"), ("Kvalita", "hover-selected")] {
+        let idle = frame(&scene, name, TEXT_BOX_HEIGHT);
+        scene.frame(vec![E::PointerMoved(idle.0.center())]);
+        let hot = frame(&scene, name, TEXT_BOX_HEIGHT);
+        assert_eq!(hot.0, idle.0);
+        assert_ne!(hot.1, idle.1);
+        assert_eq!(hot.2, idle.2);
+        assert!(hotspot(&scene, hot.0).is_some());
+        if name == "Vyvážený" {
+            assert_eq!(Some(hot.1), native);
+        }
+        scene.save(snapshot);
+        scene.frame(vec![E::PointerGone]);
+        scene.frame(vec![]);
+        assert_eq!(frame(&scene, name, TEXT_BOX_HEIGHT), idle);
+    }
+
+    let primary = |s: &Scene| frame(s, "Hotovo", TEXT_BOX_HEIGHT);
+    let idle = primary(&scene);
+    let pos = idle.0.center();
+    scene.frame(vec![E::PointerMoved(pos)]);
+    let hovered = primary(&scene);
+    scene.frame(vec![E::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    let pressed = primary(&scene);
+    assert!(hotspot(&scene, pressed.0).is_none());
+    assert_eq!(pressed.0, hovered.0);
+    assert_ne!(pressed.1, hovered.1);
+    assert_ne!(pressed.1, idle.1);
+}
+
+#[test]
+fn settings_audio_controls_follow_the_right_edge_of_the_row_above() {
+    use settings_nav::Destination::Page;
+    use std::sync::atomic::Ordering;
+
+    fn control(s: &Scene, text: &str, height: f32) -> Rect {
+        let label = s.label(text).unwrap_or_else(|| panic!("missing {text}"));
+        s.shapes
+            .iter()
+            .find_map(|e| match &e.shape {
+                Shape::Rect(r)
+                    if r.rect.contains(label.center())
+                        && (r.rect.height() - height).abs() <= 1. =>
+                {
+                    Some(r.rect)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing frame around {text} at {label:?}"))
+    }
+
+    for (mode, w, h) in [("wide", 1280., 850.), ("small", 860., 626.)] {
+        let mut s = Scene::new(w, h);
+        s.app.guard_settings(Page(Tab::Voice, 0, ""));
+        for (mic, volume) in [(103, 100), (200, 7)] {
+            s.app
+                .voice_settings
+                .microphone
+                .store(mic, Ordering::Relaxed);
+            s.app.voice_settings.volume.store(volume, Ordering::Relaxed);
+            s.settle();
+            for level in [mic, volume] {
+                let field = control(&s, &format!("{level} %"), TEXT_BOX_HEIGHT);
+                let combo = s
+                    .shapes
+                    .iter()
+                    .find_map(|e| match &e.shape {
+                        Shape::Rect(r)
+                            if r.rect.width() > 200.
+                                && (r.rect.height() - TEXT_BOX_HEIGHT).abs() <= 1.
+                                && (field.top() - r.rect.bottom() - 8.).abs() <= 1.
+                                && r.rect.x_range().contains(field.center().x) =>
+                        {
+                            Some(r.rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{mode}: no device above {field:?}"));
+                assert!(
+                    (field.right() - combo.right()).abs() <= 1.,
+                    "{mode}: {field:?} {combo:?}"
+                );
+            }
+            if mic == 103 {
+                s.save(&format!("{mode}-audio-aligned"));
+            }
+        }
+        s.app.guard_settings(Page(Tab::Voice, 1, ""));
+        for (preview, action) in [(false, "Poslechnout"), (true, "Zastavit")] {
+            s.app.effects.preview = preview;
+            s.settle();
+            let tile = control(&s, "Neon", 91.);
+            let button = control(&s, action, TEXT_BOX_HEIGHT);
+            assert!(
+                (button.right() - tile.right()).abs() <= 1.,
+                "{mode}: {button:?} {tile:?}"
+            );
+            if !preview {
+                s.save(&format!("{mode}-ambient-aligned"));
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_room_hints_follow_pending_changes_without_saving() {
+    use crate::net::custom::Slot;
+    use personal::Section;
+    for (mode, w, h) in [("wide", 1280., 850.), ("small", 860., 626.)] {
+        let mut scene = Scene::new(w, h);
+        scene.app = super::interaction::studio_fixture(Slot::Style);
+        scene.app.preferences.appearance.scheme = Scheme::Fluent;
+        scene.app.preferences.editor.section = Section::Alerts;
+        scene.settle();
+        let mute_hint = "Nepřečtené zprávy se počítají";
+        assert!(scene.label(mute_hint).is_none());
+        let button = scene.label("Trvale").unwrap();
+        scene.click(button.center(), PointerButton::Primary);
+        assert!(scene.label(mute_hint).is_some());
+        let privacy = scene.label("Při sdílení monitoru zůstává").unwrap();
+        let details = scene.label("Jak budou oznámení fungovat").unwrap();
+        assert!(privacy.bottom() <= details.top());
+        scene.save(&format!("{mode}-room-muted"));
+        let button = scene.label("Neztišovat").unwrap();
+        scene.click(button.center(), PointerButton::Primary);
+        assert!(scene.label(mute_hint).is_none());
+
+        scene.app.preferences.editor.section = Section::Audio;
+        scene.settle();
+        let listen_hint = "Platí jen pro otevřený chat";
+        assert!(scene.label(listen_hint).is_none());
+        scene.app.preferences.editor.draft.auto_listen = Some(true);
+        scene.settle();
+        assert!(scene.label(listen_hint).is_some());
+        scene.save(&format!("{mode}-room-listening"));
+
+        scene.app.preferences.editor.section = Section::Video;
+        scene.settle();
+        assert!(scene.label("Pro tuto místnost ·").is_none());
+        scene.app.preferences.editor.draft.kbps = Some(8_500);
+        scene.settle();
+        assert!(scene.label("Pro tuto místnost ·").is_some());
+        assert!(scene.label("8,5 Mb/s").is_some());
+        scene.save(&format!("{mode}-room-mixed"));
+        assert!(scene.app.local.kbps.is_none() && scene.app.local.auto_listen.is_none());
+        assert!(!scene.app.local.notices.muted());
+    }
+}
+
+// Optional, repeatable capture of the real settings window with synthetic room data.
+#[test]
+fn settings_review_094() {
+    if std::env::var_os("BITWAVE_FLUENT_REVIEW").is_none() {
+        return;
+    }
+    use crate::net::custom::Slot;
+    use settings_nav::Destination::Page;
+    for (mode, w, h) in [("wide", 1280., 850.), ("small", 860., 626.)] {
+        let mut scene = Scene::new(w, h);
+        let render = |s: &mut Scene, name: &str| {
+            s.settle();
+            s.save(&format!("{mode}-{name}"));
+        };
+        let click = |s: &mut Scene, label: &str| {
+            let rect = s.label(label).unwrap_or_else(|| panic!("{mode}: {label}"));
+            s.click(rect.center(), PointerButton::Primary);
+        };
+        for (page, section, name) in [
+            (Tab::Sharing, 0, "sharing"),
+            (Tab::Sharing, 1, "sharing-gpu"),
+            (Tab::Sharing, 2, "sharing-advanced"),
+            (Tab::Voice, 0, "voice"),
+            (Tab::Voice, 1, "voice-ambient"),
+            (Tab::Chat, 0, "chat"),
+            (Tab::Chat, 1, "chat-receipts"),
+            (Tab::Chat, 2, "chat-spell"),
+            (Tab::Chat, 3, "chat-format"),
+            (Tab::Chat, 4, "chat-diagnostics"),
+            (Tab::Shortcuts, 0, "shortcuts"),
+            (Tab::General, 0, "general"),
+            (Tab::Performance, 0, "performance"),
+            (Tab::Network, 0, "network"),
+            (Tab::Notifications, 0, "notifications"),
+            (Tab::Notifications, 1, "notifications-sound"),
+            (Tab::Identity, 0, "identity"),
+            (Tab::Identity, 1, "identity-proof"),
+            (Tab::Identity, 2, "identity-contacts"),
+            (Tab::Identity, 3, "identity-history"),
+            (Tab::Identity, 4, "identity-backup"),
+            (Tab::Security, 0, "security"),
+            (Tab::Storage, 0, "storage"),
+            (Tab::Updates, 0, "updates"),
+            (Tab::Look, 0, "look"),
+            (Tab::Look, 1, "look-nav"),
+            (Tab::Look, 2, "look-chat"),
+        ] {
+            scene.app.guard_settings(Page(page, section, ""));
+            render(&mut scene, name);
+        }
+        scene.app.preferences.nav.query = "zvuk".into();
+        render(&mut scene, "search");
+        scene
+            .app
+            .guard_settings(Page(Tab::Storage, 0, "Autorské podpisy"));
+        render(&mut scene, "storage-end");
+        let compression = "Nastavit trvalou kompresi…";
+        click(&mut scene, compression);
+        assert!(scene.app.preferences.nav.confirm_storage);
+        assert!(scene.label(compression).is_some());
+        render(&mut scene, "storage-confirm");
+        click(&mut scene, "Zrušit");
+        assert!(!scene.app.preferences.nav.confirm_storage);
+        assert!(scene.label(compression).is_some());
+        assert!(scene.label("Zastavit další kompresi").is_none());
+        scene.app.guard_settings(Page(Tab::Security, 0, ""));
+        scene.settle();
+        let saved = scene.app.endpoint.policy();
+        click(&mut scene, "Po 15 min");
+        assert!(scene.app.preferences.protection.changed());
+        scene.frame(vec![
+            E::PointerMoved(pos2(w * 0.6, h * 0.6)),
+            E::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -3200.),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        scene.settle();
+        scene.settle();
+        scene.frame(vec![E::PointerGone]);
+        click(&mut scene, "Spravovat zařízení");
+        let target = Some(Page(Tab::Identity, 2, ""));
+        assert_eq!(scene.app.preferences.nav.pending, target);
+        render(&mut scene, "security-confirm");
+        click(&mut scene, "Zůstat");
+        assert!(scene.app.preferences.nav.pending.is_none());
+        assert_eq!(scene.app.preferences.tab, Some(Tab::Security));
+        assert_eq!(scene.app.preferences.protection.pending.absence_minutes, 15);
+        click(&mut scene, "Spravovat zařízení");
+        assert_eq!(scene.app.preferences.nav.pending, target);
+        click(&mut scene, "Zahodit");
+        assert!(scene.app.preferences.nav.pending.is_none());
+        assert_eq!(scene.app.endpoint.policy(), saved);
+        assert_eq!(scene.app.preferences.tab, Some(Tab::Identity));
+        assert_eq!(scene.app.preferences.nav.section, 2);
+        assert!(scene.label("Zpět na zabezpečení").is_some());
+        render(&mut scene, "device-target");
+        scene.app = super::interaction::studio_fixture(Slot::Style);
+        scene.app.preferences.appearance.scheme = Scheme::Fluent;
+        let me = scene.app.my_room_key().unwrap();
+        for (card, name) in [
+            (Slot::Style, "shared-style"),
+            (Slot::Welcome, "shared-welcome"),
+            (Slot::Policy, "shared-roles"),
+            (Slot::Wall, "shared-wall"),
+            (Slot::Pack, "shared-pack"),
+            (Slot::Profile(me), "shared-profile"),
+        ] {
+            scene
+                .app
+                .preferences
+                .editor
+                .studio
+                .select(&scene.app.media.board, card);
+            render(&mut scene, name);
+            if mode == "small" {
+                scene.app.preferences.editor.studio.preview_only = true;
+                render(&mut scene, &format!("{name}-preview"));
+            }
+        }
+        use personal::Section::*;
+        for (part, name) in [
+            (General, "room-general"),
+            (Access, "room-access"),
+            (Look, "room-look"),
+            (Alerts, "room-alerts"),
+            (Audio, "room-audio"),
+            (Ambient, "room-ambient"),
+            (Video, "room-video"),
+        ] {
+            scene.app.preferences.editor.section = part;
+            render(&mut scene, name);
+        }
+        scene.app.preferences.editor.draft.fps = Some(30);
+        scene
+            .app
+            .request_room_action(room_settings::Action::Page(Access));
+        render(&mut scene, "room-confirm");
+    }
+}
+
+#[test]
+fn logging_limit_confirmation_cancels_in_every_theme() {
+    for (i,scheme) in Scheme::ALL.into_iter().enumerate(){
+        let mut scene=Scene::new(860.,590.);
+        scene.app.preferences.appearance.scheme=scheme;
+        scene.app.apply_appearance(&scene.ctx);
+        scene.app.preferences.tab=Some(Tab::Logging);
+        scene.app.preferences.nav.section=1;
+        scene.app.preferences.logs.mock_confirmation();
+        scene.settle();
+        scene.save(&format!("logging-confirm-{i}"));
+        assert!(scene.label("Potvrdit změnu").is_some());
+        let cancel=scene.label("Zrušit").unwrap().center();
+        scene.click(cancel,PointerButton::Primary);
+        scene.settle();
+        assert!(!scene.app.preferences.logs.pending_confirmation());
+        assert_eq!(scene.app.preferences.tab,Some(Tab::Logging));
+        assert!(scene.label("Maximální počet souborů").is_some());
+    }
 }

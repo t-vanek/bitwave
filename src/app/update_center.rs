@@ -16,6 +16,8 @@ pub(super) struct Center {
     check_time: String,
     notes: Option<String>,
     history: String,
+    history_job: Option<mpsc::Receiver<std::io::Result<String>>>,
+    history_dirty: bool,
     initialized: bool,
     installing: bool,
     pending: bool,
@@ -93,18 +95,11 @@ impl BitWave {
         self.ready = local.as_ref().is_some_and(updates::newer);
         self.center.notes = local.as_ref().and_then(|_| updates::notes());
         self.center.pending = updates::queued();
-        self.center.history = updates::engine_root()
-            .and_then(|p| {
-                let path = p.join("engine-history.log");
-                (path.metadata().ok()?.len() <= 65536)
-                    .then(|| std::fs::read_to_string(path).ok())?
-            })
-            .unwrap_or_default();
+        self.center.history_dirty = true;
         if self.center.job.is_none() {
-            self.update_status = local.map_or_else(
-                || "Připraveno ke kontrole aktualizací.".into(),
-                |v| format!("Ověřený balíček · {v}"),
-            );
+            self.update_status = local
+                .map(|v| format!("Ověřený balíček · {v}"))
+                .unwrap_or_default();
         }
     }
     fn start_check(&mut self, manual: bool) {
@@ -212,6 +207,12 @@ impl BitWave {
                         INTERVAL
                     },
             );
+            match &result {
+                Ok(Outcome::Current) => Category::Updates.record("Kontrola dokončena bez nové verze"),
+                Ok(Outcome::Stored(_)) => Category::Updates.record("Aktualizace ověřena a uložena"),
+                Ok(Outcome::Offered(_)) => Category::Updates.record("Dostupná nabídka nové verze"),
+                Err(_) => Category::Updates.error("Kontrola aktualizací selhala"),
+            }
             self.refresh_updates();
             self.update_status = match result {
                 Ok(Outcome::Current) => "Připojení členové nenabízejí novější verzi.".into(),
@@ -268,7 +269,9 @@ impl BitWave {
                     format!("BitWave {}  ·  MSIX", updates::CURRENT),
                 );
                 ui.label("Vydání z Microsoft Storu aktualizuješ v jeho knihovně. U zkušební edice použij nový balíček MSIX.");
-                if ui.button("Otevřít aktualizace v Microsoft Storu").clicked()
+                if ui
+                    .action_button("Otevřít aktualizace v Microsoft Storu")
+                    .clicked()
                     && !crate::store::open_settings(false)
                 {
                     self.update_status = "Microsoft Store se nepodařilo otevřít.".into();
@@ -298,7 +301,9 @@ impl BitWave {
                     format!("{}  ·  Stabilní", updates::CURRENT),
                 );
             });
-            ui.label(RichText::new(&self.update_status).color(swatch().text));
+            if !self.update_status.is_empty() {
+                ui.label(RichText::new(&self.update_status).color(swatch().text));
+            }
             if let Some(job) = &self.center.job {
                 let p = &job.progress;
                 let n = p.bytes.load(Ordering::Acquire);
@@ -339,7 +344,7 @@ impl BitWave {
                 if ui
                     .add_enabled(
                         !verifying,
-                        Button::new(if paused { "Pokračovat" } else { "Pozastavit" }),
+                        controls::secondary(if paused { "Pokračovat" } else { "Pozastavit" }),
                     )
                     .clicked()
                 {
@@ -353,11 +358,13 @@ impl BitWave {
                     if ui
                         .add_enabled(
                             !self.center.pending,
-                            Button::new(if self.center.last_offer.is_some() && !self.ready {
-                                "Stáhnout a ověřit"
-                            } else {
-                                "Vyhledat aktualizaci"
-                            }),
+                            controls::secondary(
+                                if self.center.last_offer.is_some() && !self.ready {
+                                    "Stáhnout a ověřit"
+                                } else {
+                                    "Vyhledat aktualizaci"
+                                },
+                            ),
                         )
                         .clicked()
                     {
@@ -367,10 +374,7 @@ impl BitWave {
                         && ui
                             .add_enabled(
                                 can_restart,
-                                Button::new(
-                                    RichText::new("Nainstalovat a restartovat").color(swatch().ink),
-                                )
-                                .fill(swatch().accent),
+                                settings_ui::primary("Nainstalovat a restartovat"),
                             )
                             .clicked()
                         && let Err(e) = updates::install(false)
@@ -378,7 +382,7 @@ impl BitWave {
                         self.update_status = format!("{e:#}");
                     }
                     if self.center.pending {
-                        if ui.button("Zrušit odloženou instalaci").clicked() {
+                        if ui.action_button("Zrušit odloženou instalaci").clicked() {
                             match updates::cancel_queue() {
                                 Ok(()) => {
                                     self.center.pending = false;
@@ -391,7 +395,7 @@ impl BitWave {
                     } else if self.ready
                         && modern
                         && ui
-                            .add_enabled(can_restart, Button::new("Při příštím spuštění"))
+                            .add_enabled(can_restart, controls::secondary("Při příštím spuštění"))
                             .clicked()
                     {
                         self.schedule_install();
@@ -406,6 +410,8 @@ impl BitWave {
             }
             if !modern {
                 ui.weak("Pro opravu a odložené instalace spusť nový instalátor BitWave.");
+            } else if managed && updates::legacy_layout() {
+                ui.weak("Pro stálou cestu k aplikaci spusť jednou nový instalátor BitWave ve stejné složce.");
             }
             if let Some(notes) = &self.center.notes {
                 ui.collapsing("Novinky v ověřeném vydání", |ui| {
@@ -417,7 +423,7 @@ impl BitWave {
         settings_ui::card(ui, |ui| {
             settings_ui::heading(ui, "Automatické aktualizace");
             let s = &mut self.center.prefs;
-            ComboBox::from_id_salt("update-mode")
+            settings_ui::combo("update-mode")
                 .selected_text(mode_text(s.mode))
                 .width(ui.available_width().min(360.))
                 .show_ui(ui, |ui| {
@@ -427,17 +433,32 @@ impl BitWave {
                 });
             settings_ui::hint(
                 ui,
-                "Kontrola po připojení a pak každých 6 hodin. Aktualizaci můžeš také přetáhnout do okna jako soubor .bwupdate.",
+                if s.mode == Mode::Manual {
+                    "Soubor .bwupdate můžeš přetáhnout do okna."
+                } else {
+                    "Kontrola po připojení a pak každých 6 hodin. Aktualizaci můžeš také přetáhnout do okna jako soubor .bwupdate."
+                },
             );
+            if s.mode != Mode::Manual
+                && let Some(next) = self.center.next
+            {
+                let minutes = next
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .div_ceil(60);
+                settings_ui::hint(
+                    ui,
+                    &format!("Plán další kontroly · přibližně za {minutes} min při připojení."),
+                );
+            }
             settings_ui::switch(ui, &mut s.pause, "Pozastavit přenos při hovoru a sdílení");
             settings_ui::switch(ui, &mut s.share, "Nabízet ověřený balíček ostatním členům");
             ui.collapsing("Limity přenosu", |ui| {
                 ui.label("MiB/s na přenos · 0 znamená bez omezení");
-                ui.add(Slider::new(&mut s.download, 0..=64).text("Stahování"));
-                ui.add_enabled(
-                    s.share,
-                    Slider::new(&mut s.upload, 0..=64).text("Odesílání"),
-                );
+                settings_ui::slider_row(ui, "Stahování", Slider::new(&mut s.download, 0..=64));
+                ui.add_enabled_ui(s.share, |ui| {
+                    settings_ui::slider_row(ui, "Odesílání", Slider::new(&mut s.upload, 0..=64));
+                });
             });
         });
         if self.center.prefs != old {
@@ -469,6 +490,21 @@ impl BitWave {
             ));
             settings_ui::hint(ui, "Podepsanou změnu klíčů (.bwkeys) přetáhni do okna.");
             ui.collapsing("Historie aktualizací", |ui| {
+                if std::mem::take(&mut self.center.history_dirty) {
+                    self.center.history_job = Some(crate::event_log::snapshot());
+                }
+                if let Some(rx) = &self.center.history_job {
+                    match rx.try_recv() {
+                        Ok(Ok(data)) => self.center.history = logging::update_history(&data),
+                        Err(mpsc::TryRecvError::Empty) => {
+                            ui.ctx().request_repaint_after(Duration::from_millis(80));
+                            ui.weak("Načítám historii…");
+                            return;
+                        }
+                        _ => self.center.history = "Historii nelze načíst.".into(),
+                    }
+                    self.center.history_job = None;
+                }
                 if self.center.history.is_empty() {
                     ui.weak("Zatím bez záznamů.");
                 } else {
@@ -479,20 +515,20 @@ impl BitWave {
                 ui.label("Oprava nahradí soubory programu z ověřeného balíčku a restartuje BitWave. Profil zůstane zachovaný.");
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(can_restart, Button::new("Opravit a restartovat"))
+                        .add_enabled(can_restart, controls::secondary("Opravit a restartovat"))
                         .clicked()
                         && let Err(e) = updates::repair()
                     {
                         self.update_status = format!("{e:#}");
                     }
-                    if ui.button("Zrušit").clicked() {
+                    if ui.action_button("Zrušit").clicked() {
                         self.center.repair = false;
                     }
                 });
             } else if ui
                 .add_enabled(
                     modern && !self.center.pending,
-                    Button::new("Opravit instalaci"),
+                    controls::secondary("Opravit instalaci"),
                 )
                 .clicked()
             {

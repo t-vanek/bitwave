@@ -47,9 +47,12 @@ enum Target {
     Saved(Tag),
     Peer(Peer, Profile),
     Message(Profile),
+    PrivateMessage(Profile, Cursor),
     Seek(Cursor),
     Archive,
-    Contacts(bool),
+    People,
+    Friends,
+    Conversations,
     AddRoom,
     Downloads,
     Notices,
@@ -72,6 +75,8 @@ pub(super) struct Palette {
     pub(super) open: bool,
     recent: VecDeque<Tag>,
     tab: u64,
+    people: bool,
+    recipient: Option<Profile>,
     query: String,
     scope: Scope,
     focus: bool,
@@ -95,6 +100,9 @@ impl Palette {
 
     fn rows(&mut self, app: &BitWave, active: bool) -> Vec<Row> {
         let q = fold(self.query.trim());
+        // A room may stay connected under the People page. Only explicit
+        // room destinations may leave a private chat, never a local action.
+        let room_chat = active && !app.social.open;
         let mut rows = Vec::new();
         let show = |s| self.scope == Scope::All || self.scope == s;
         let mut push = |rank, title: &str, note: &str, glyph, target, aliases: &str| {
@@ -129,7 +137,11 @@ impl Palette {
                 push(
                     RECENT + 1,
                     &app.find.title,
-                    "Aktivní místnost",
+                    if room_chat {
+                        "Aktivní místnost"
+                    } else {
+                        "Přejít do místnosti"
+                    },
                     Icon::Chat,
                     Target::Room(app.tab_id),
                     "",
@@ -194,33 +206,52 @@ impl Palette {
                     continue;
                 };
                 let info = app.roster_info(member);
-                if !info.profile {
+                if !info.profile || !profiles.insert(profile) {
                     continue;
                 }
-                let target = if info.friend {
-                    Target::Message(profile)
-                } else {
-                    Target::Peer(member.id, profile)
-                };
-                let note = if info.friend {
-                    "Přítel · Napsat zprávu"
-                } else {
-                    "Člen místnosti · Zobrazit profil"
-                };
-                push(RECENT + 6, &member.name, note, Icon::Members, target, "");
-                profiles.insert((profile, fold(&member.name)));
-            }
-            for (key, name) in app.quick_friends() {
-                if profiles.insert((key, fold(name))) {
+                if info.friend {
+                    // A room nickname and a saved name address the same
+                    // verified recipient. Keep both searchable as one row.
+                    let Some(name) = app.quick_friend_name(profile) else {
+                        continue;
+                    };
+                    let alias = fold(name);
+                    let note = if alias == fold(&member.name) {
+                        "Přítel · Napsat zprávu".to_owned()
+                    } else {
+                        format!("Napsat zprávu · V kontaktech {name}")
+                    };
                     push(
                         RECENT + 6,
-                        name,
-                        "Přítel · Napsat zprávu",
+                        &member.name,
+                        &note,
                         Icon::Members,
-                        Target::Message(key),
+                        Target::Message(profile),
+                        &alias,
+                    );
+                } else {
+                    push(
+                        RECENT + 6,
+                        &member.name,
+                        &format!("Zobrazit profil · {}", app.find.title),
+                        Icon::Members,
+                        Target::Peer(member.id, profile),
                         "",
                     );
                 }
+            }
+            for (key, name) in app.quick_friends() {
+                if profiles.contains(&key) {
+                    continue;
+                }
+                push(
+                    RECENT + 6,
+                    name,
+                    "Přítel · Napsat zprávu",
+                    Icon::Members,
+                    Target::Message(key),
+                    "",
+                );
             }
             // Outside the selected room, only offer a switch. Never resolve a
             // profile by its display name or by a peer number from another room.
@@ -239,26 +270,25 @@ impl Palette {
         }
         if show(Scope::Tools) {
             let rank = RECENT + 3;
+            let (people, hint) = if q.is_empty() || q == "pratele a zpravy" {
+                (Target::People, "Konverzace, kontakty a žádosti")
+            } else if "soukrome zpravy konverzace dm".contains(&q) {
+                (Target::Conversations, "Otevřít záložku Zprávy")
+            } else {
+                (Target::Friends, "Otevřít záložku Přátelé")
+            };
             push(
                 rank,
-                "Přátelé",
-                "Kontakty a žádosti",
+                "Přátelé a zprávy",
+                hint,
                 Icon::Members,
-                Target::Contacts(false),
-                "kontakty",
-            );
-            push(
-                rank,
-                "Soukromé zprávy",
-                "Konverzace s přáteli",
-                Icon::Chat,
-                Target::Contacts(true),
-                "dm",
+                people,
+                "kontakty zadosti soukrome zpravy konverzace dm",
             );
             push(
                 rank,
                 "Stahování",
-                "Fronty ze všech místností",
+                "Ze všech místností a soukromých zpráv",
                 Icon::Download,
                 Target::Downloads,
                 "prenosy soubory",
@@ -275,23 +305,23 @@ impl Palette {
                 rank,
                 app.pin_label(),
                 "Hlavní okno BitWave",
-                Icon::Pin,
+                Icon::WindowTop,
                 Target::PinWindow,
                 "pripnout odepnout vzdy navrchu",
             );
-            if active {
-                push(
-                    rank,
-                    "Přidat místnost",
-                    "Otevřít úvodní obrazovku",
-                    Icon::Plus,
-                    Target::AddRoom,
-                    "pripojit",
-                );
+            push(
+                rank,
+                "Přidat místnost",
+                "Vytvořit místnost, zadat pozvánku nebo najít veřejnou místnost",
+                Icon::Plus,
+                Target::AddRoom,
+                "pripojit vytvorit pozvanka verejna",
+            );
+            if room_chat {
                 push(
                     rank,
                     "Nastavení místnosti",
-                    "Upravit aktuální místnost",
+                    &app.find.title,
                     Icon::Settings,
                     Target::Settings(Tab::Room),
                     "prezdivka obrazek",
@@ -299,7 +329,7 @@ impl Palette {
                 push(
                     rank,
                     "Sdílené soubory",
-                    "Soubory v tomto chatu",
+                    &app.find.title,
                     Icon::Folder,
                     Target::Files,
                     "",
@@ -307,7 +337,7 @@ impl Palette {
                 push(
                     rank,
                     "Připnuté zprávy",
-                    "Připnuté v tomto chatu",
+                    &app.find.title,
                     Icon::Pin,
                     Target::Pins,
                     "",
@@ -334,7 +364,7 @@ impl Palette {
                 ),
                 (
                     Tab::Notifications,
-                    "Oznámení a pohyb",
+                    "Oznámení",
                     Icon::Bell,
                     "notifikace animace",
                 ),
@@ -347,10 +377,17 @@ impl Palette {
                 (Tab::Shortcuts, "Klávesové zkratky", Icon::Keyboard, ""),
                 (Tab::Identity, "Identita", Icon::Shield, ""),
                 (Tab::Security, "Zabezpečení", Icon::Shield, ""),
-                (Tab::Network, "Síť uzlů", Icon::Network, ""),
+                (
+                    Tab::General,
+                    "Obecné",
+                    Icon::AppSettings,
+                    "Spuštění po přihlášení",
+                ),
+                (Tab::Network, "Síť a připojení", Icon::Network, ""),
                 (Tab::Storage, "Úložiště", Icon::Storage, ""),
                 (Tab::Updates, "Aktualizace", Icon::Update, ""),
                 (Tab::Performance, "Výkon videa", Icon::Performance, ""),
+                (Tab::Logging, "Logování", Icon::History, "protokoly diagnostika BitWave.log události"),
             ] {
                 push(
                     RECENT + 5,
@@ -362,7 +399,7 @@ impl Palette {
                 );
             }
         }
-        if active && show(Scope::Messages) {
+        if room_chat && show(Scope::Messages) {
             if !q.is_empty() {
                 // Instant matches in the already verified chat. The archive
                 // action below always remains available for older messages.
@@ -386,7 +423,7 @@ impl Palette {
                     rows.push(Row {
                         rank: (3, 0),
                         title,
-                        note: format!("Aktuální chat · {author} · {}", line.time),
+                        note: format!("{} · {author} · {}", app.find.title, line.time),
                         glyph: Icon::Chat,
                         target: Target::Seek(cursor),
                     });
@@ -399,10 +436,50 @@ impl Palette {
                     (4, 0)
                 },
                 title: "Prohledat všechny zprávy".into(),
-                note: "Celá dostupná historie této místnosti".into(),
+                note: format!("Celá dostupná historie · {}", app.find.title),
                 glyph: Icon::Search,
                 target: Target::Archive,
             });
+        } else if show(Scope::Messages)
+            && !q.is_empty()
+            && let Some(social::SearchConversation {
+                peer,
+                name,
+                messages,
+            }) = app.quick_conversation()
+        {
+            for post in messages
+                .iter()
+                .rev()
+                .filter(|post| {
+                    !post.details.deleted
+                        && (fold(&post.body).contains(&q)
+                            || post
+                                .details
+                                .file
+                                .as_ref()
+                                .is_some_and(|file| fold(&file.name).contains(&q)))
+                })
+                .take(4)
+            {
+                let title = if app.sharing_display() || !app.alerts.prefs.previews {
+                    "Soukromá zpráva".to_owned()
+                } else if post.body.contains("||") {
+                    "Skrytý obsah".to_owned()
+                } else if let Some(file) = &post.details.file {
+                    file.name.clone()
+                } else {
+                    search::preview(&post.body, &self.query)
+                };
+                let (_, at) = bubbles::local_time(post.stamp);
+                rows.push(Row {
+                    rank: (3, 0),
+                    title,
+                    note: format!("Načtené zprávy · {name} · {at}"),
+                    glyph: Icon::Chat,
+                    target: Target::PrivateMessage(peer, (post.stamp, post.details.id)),
+                });
+            }
         }
         rows.sort_by_key(|r| r.rank);
         rows
@@ -450,17 +527,19 @@ impl Palette {
                 return;
             }
 
-            // Consume navigation before the text edit, including on the very
-            // first arrow after typing. Escape is handled by the modal.
+            // Only the editor drives the highlighted result. Tab can move to
+            // the clear button, filters or a different result with its own Enter.
+            let editor = ui.make_persistent_id(INPUT_HINT);
+            let navigating = self.focus || ui.memory(|m| m.has_focus(editor));
             let (up, down, enter) = ui.input_mut(|i| {
                 (
-                    i.consume_key(Modifiers::NONE, Key::ArrowUp),
-                    i.consume_key(Modifiers::NONE, Key::ArrowDown),
-                    i.consume_key(Modifiers::NONE, Key::Enter),
+                    navigating && i.consume_key(Modifiers::NONE, Key::ArrowUp),
+                    navigating && i.consume_key(Modifiers::NONE, Key::ArrowDown),
+                    navigating && i.consume_key(Modifiers::NONE, Key::Enter),
                 )
             });
             let (input, _) = ui.allocate_exact_size(vec2(width, 44.), Sense::hover());
-            let response = field(ui, input, &mut self.query, INPUT_HINT, 128, false);
+            let response = search_field(ui, input, &mut self.query, INPUT_HINT, 128, None);
             let fresh = std::mem::take(&mut self.focus);
             if fresh {
                 response.request_focus();
@@ -478,7 +557,9 @@ impl Palette {
                     (Scope::Messages, "Zprávy"),
                     (Scope::Tools, "Funkce"),
                 ] {
-                    if s == Scope::Messages && !active {
+                    if s == Scope::Messages
+                        && !(active && !app.social.open || app.quick_conversation().is_some())
+                    {
                         continue;
                     }
                     if ui.selectable_label(self.scope == s, label).clicked() {
@@ -517,7 +598,15 @@ impl Palette {
                         ui.add_space(18.);
                         ui.colored_label(
                             swatch().sub,
-                            "Nic nenalezeno. Zkus jiné slovo nebo změň filtr.",
+                            if self.scope == Scope::Messages && app.social.open {
+                                if self.query.trim().is_empty() {
+                                    "Hledej v načtených zprávách této soukromé konverzace."
+                                } else {
+                                    "V načtených zprávách této konverzace nebyla nalezena shoda."
+                                }
+                            } else {
+                                "Nic nenalezeno. Zkus jiné slovo nebo změň filtr."
+                            },
                         );
                     }
                     ui.spacing_mut().item_spacing.y = 4.;
@@ -546,17 +635,14 @@ impl Palette {
                             pick = Some(row.target);
                         }
                         let p = ui.painter();
-                        if selected || hit.has_focus() || hit.hovered() {
-                            p.rect_filled(
-                                r,
-                                radius(9),
-                                if selected {
-                                    swatch().selected
-                                } else {
-                                    swatch().field
-                                },
-                            );
-                        }
+                        let base = if selected {
+                            swatch().selected
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let (fill, edge) = controls::interaction(&hit, base, Color32::TRANSPARENT);
+                        panel(p, r, 9, fill, edge);
+                        controls::reveal(p, &hit, r);
                         let color = if selected {
                             swatch().accent
                         } else {
@@ -617,6 +703,16 @@ impl BitWave {
         ids.truncate(RECENT);
     }
 
+    pub(super) fn open_rooms_search(&mut self) {
+        if self.quick.open {
+            return;
+        }
+        self.open_quick();
+        if self.quick.open {
+            self.quick.scope = Scope::Rooms;
+        }
+    }
+
     pub(super) fn open_quick(&mut self) {
         if self.media_locked()
             || self.alerts.private
@@ -631,6 +727,8 @@ impl BitWave {
             open: true,
             focus: true,
             tab: self.tab_id,
+            people: self.social.open,
+            recipient: self.quick_conversation().map(|c| c.peer),
             ..self.quick.after_leave()
         };
     }
@@ -645,6 +743,8 @@ impl BitWave {
             || self.endpoint.updating()
             || self.room_dialog_open()
             || self.tab_id != palette.tab
+            || self.social.open != palette.people
+            || self.quick_conversation().map(|c| c.peer) != palette.recipient
             || self.find.offline.is_some()
         {
             self.quick = palette.after_leave();
@@ -666,6 +766,21 @@ impl BitWave {
     }
 
     fn run_quick(&mut self, target: Target, query: String) {
+        if self.social.open
+            && matches!(
+                target,
+                Target::Seek(_)
+                    | Target::Archive
+                    | Target::Files
+                    | Target::Pins
+                    | Target::Settings(Tab::Room)
+            )
+        {
+            return;
+        }
+        if matches!(target, Target::Room(_) | Target::Saved(_)) {
+            self.leave_people();
+        }
         match target {
             Target::Room(id) if id == self.tab_id => {
                 self.expanded = false;
@@ -693,6 +808,7 @@ impl BitWave {
                 }
             }
             Target::Message(key) => self.quick_message(key),
+            Target::PrivateMessage(key, cursor) => self.seek_private_message(key, cursor),
             Target::Seek(cursor) => {
                 if self.chat.iter().any(|line| {
                     history::cursor(line) == Some(cursor)
@@ -706,8 +822,10 @@ impl BitWave {
                 self.expanded = false;
                 self.media.search.start_query(query);
             }
-            Target::Contacts(messages) => self.open_friends(messages),
-            Target::AddRoom => self.add_room(),
+            Target::People => self.open_people(),
+            Target::Friends => self.open_friends(false),
+            Target::Conversations => self.open_friends(true),
+            Target::AddRoom => self.show_add_room_menu(),
             Target::Downloads => self.open_downloads(),
             Target::Notices => self.alerts.center_open = true,
             Target::PinWindow => self.toggle_pin(),
@@ -752,6 +870,142 @@ mod tests {
             })
             .collect()
     }
+    #[test]
+    fn home_rooms_search_opens_a_clean_rooms_filter() {
+        let mut a = BitWave::default();
+        a.quick.query = "Původní hledání".into();
+        a.open_rooms_search();
+        assert!(a.quick.open && a.quick.scope == Scope::Rooms && a.quick.query.is_empty());
+        assert!(a.quick.rows(&BitWave::default(), false).is_empty());
+    }
+
+    #[test]
+    fn private_palette_never_targets_hidden_room_actions_or_old_recipients() {
+        let mut a = BitWave::direct_fixture();
+        a.alerts.private = false;
+        a.find.title = "Šikulové".into();
+        let mut palette = Palette::default();
+        let rows = palette.rows(&a, true);
+        assert!(rows.iter().any(|r| r.target == Target::Room(a.tab_id)
+            && r.title == "Šikulové"
+            && r.note == "Přejít do místnosti"));
+        for action in [
+            Target::Files,
+            Target::Pins,
+            Target::Archive,
+            Target::Settings(Tab::Room),
+        ] {
+            assert!(!rows.iter().any(|r| r.target == action));
+            a.run_quick(action, String::new());
+            assert!(
+                a.social.open
+                    && !a.media.files.open
+                    && !a.media.search.open
+                    && a.preferences.tab.is_none()
+            );
+        }
+        palette.scope = Scope::Messages;
+        palette.query = "pozvanku".into();
+        a.alerts.prefs.previews = false;
+        let hits = palette.rows(&a, true);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Soukromá zpráva");
+        assert!(hits[0].note.contains("Bob"));
+        assert!(matches!(hits[0].target, Target::PrivateMessage(peer, _) if peer == [2; 32]));
+        a.alerts.prefs.previews = true;
+        assert!(palette.rows(&a, true)[0].title.contains("pozvánku"));
+        a.open_quick();
+        assert!(a.quick.open);
+        a.open_friends(false);
+        frame(&mut a, &Context::default(), key(Key::Enter));
+        assert!(!a.quick.open);
+        a.run_quick(hits[0].target, String::new());
+        assert!(a.social.open && !a.social.conversations);
+        assert!(palette.rows(&a, true).is_empty());
+        a.leave_people();
+        assert!(
+            palette
+                .rows(&a, true)
+                .iter()
+                .any(|row| row.target == Target::Archive && row.note.contains("Šikulové"))
+        );
+    }
+
+    #[test]
+    fn friend_has_one_message_target_searchable_by_room_and_saved_names() {
+        let mut a = BitWave::direct_fixture();
+        a.alerts.private = false;
+        a.room.members.get_mut(&2).unwrap().name = "Šimon".into();
+        let mut palette = Palette {
+            scope: Scope::People,
+            ..Default::default()
+        };
+        for query in ["", "simon", "Bob"] {
+            palette.query = query.into();
+            let rows = palette.rows(&a, true);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].target, Target::Message([2; 32]));
+            assert!(rows[0].note.contains("Bob"));
+        }
+    }
+
+    #[test]
+    fn one_people_destination_preserves_search_shortcuts_and_room_drafts() {
+        let mut a = BitWave {
+            draft: "Rozepsáno".into(),
+            ..Default::default()
+        };
+        let mut palette = Palette {
+            scope: Scope::Tools,
+            ..Default::default()
+        };
+        for (q, target) in [
+            ("", Target::People),
+            ("dm", Target::Conversations),
+            ("soukromé zprávy", Target::Conversations),
+            ("zadosti", Target::Friends),
+            ("Přátelé", Target::Friends),
+        ] {
+            palette.query = q.into();
+            let hits: Vec<_> = palette
+                .rows(&a, false)
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        row.target,
+                        Target::People | Target::Friends | Target::Conversations
+                    )
+                })
+                .collect();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].target, target);
+            a.run_quick(target, q.into());
+            assert!(a.social.open);
+            assert_eq!(a.social.conversations, target == Target::Conversations);
+        }
+        a.run_quick(Target::Room(a.tab_id), String::new());
+        assert!(!a.social.open);
+        assert_eq!(a.draft, "Rozepsáno");
+    }
+
+    #[test]
+    fn enter_on_clear_does_not_open_the_first_result() {
+        let c = Context::default();
+        let mut a = BitWave::default();
+        a.open_quick();
+        for _ in 0..3 {
+            frame(&mut a, &c, vec![]);
+        }
+        frame(&mut a, &c, vec![E::Text("stahovani".into())]);
+        frame(&mut a, &c, vec![]);
+        frame(&mut a, &c, key(Key::Tab));
+        frame(&mut a, &c, vec![]);
+        frame(&mut a, &c, key(Key::Enter));
+        assert!(a.quick.open && a.quick.query.is_empty() && !a.downloads_open);
+        frame(&mut a, &c, vec![E::Text("zvuk".into())]);
+        assert_eq!(a.quick.query, "zvuk");
+    }
+
     #[test]
     fn keyboard_navigation_and_dismissal_leave_the_chat_alone() {
         let c = Context::default();

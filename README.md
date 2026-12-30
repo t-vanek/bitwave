@@ -1,15 +1,192 @@
-# BitWave 0.89.0
+# BitWave 0.96.5
 
 Aplikace pro Windows 11 24H2 (sestavení 26100) nebo novější, x64, v Rustu a egui. V každé místnosti může až 10 účastníků psát do společného chatu, mluvit a sledovat jeden sdílený zdroj obrazu. Novou instalaci spustíš souborem BitWave-win-Setup.exe.
 
+### Rychlé ovládání hovoru a sdílení
+
+- Telefon v záhlaví místnosti tě připojí k hovoru s vypnutým mikrofonem. Pokud už voláš jinde, vrátí tě k probíhajícímu hovoru.
+- Ikona zvukové vlny v záhlaví otevře **Můj poslech**. Uprav hlasitost hovoru, přijímaného přenosu a pozadí zvlášť. U neaktivního posuvníku uvidíš důvod ztišení. Nastavená hlasitost zůstane zachovaná. Hlasitost jednotlivých lidí se řídí jejich profilem, v dočasné místnosti platí jen do odchodu.
+- **Plovoucí lištu** zapni ve směšovači nebo minimalizuj BitWave při hovoru či vlastním sdílení. Lištu přesuneš za vlnu vlevo. Křížek zavře jen lištu. Při sdílení celého monitoru mohou lištu na něm vidět i ostatní.
+- Kliknutím na sloupce u rozlišení otevřeš stav přenosu s doporučením a podrobnými údaji. Šedé sloupce znamenají, že pro hodnocení chybí údaje.
+- Profil **Auto, Práce, Hry, Filmy nebo Úsporný** vyber v náhledu zdroje. Uloží se při spuštění sdílení. Tlačítko **Zrušit** zachová původní profil. Během sdílení se volba profilu přes **Kvalita videa** použije a uloží ihned. Vlastní nastavení místnosti má přednost.
+- V **Nastavení → Sdílení obrazovky → Základní** najdeš profil, rozlišení, snímkovou frekvenci, zvuk a nahrávání. Kodek, enkodér, datový tok a barvy najdeš na kartě **Pokročilé**. Pro jednotlivou místnost otevři **Video → Pokročilé nastavení obrazu**.
+- **Skrýt náhled** schová obraz jen tobě. **Pozastavit** otevře potvrzení. Po potvrzení BitWave ukončí snímání obrazu i zvuku aplikace, dokončí případný záznam a umožní sdílet někomu jinému. Stav mikrofonu se nezmění. Přes **Obnovit…** zkontroluj zdroj a potvrď nové sdílení. Nahrávání spusť znovu ručně.
+
+### Živé sdílení a místní záznam
+
+V Nastavení → Sdílení vyber filtr obrazu, hlasitost aplikace (0–200 %) a případně mono. Během přenosu změny potvrď tlačítkem Použít změny. Sdílení zvuku zapni při výběru okna. Zvuk mikrofonu ani ostatních účastníků se do záznamu nepřidává.
+
+Při vlastním sdílení spusť Nahrávat MKV nebo Nahrávat MP4. Záznam začne prvním klíčovým snímkem. Vyžaduje aktivní přenos obrazu. Soubory najdeš v `%USERPROFILE%\Videos\BitWave`. Zastav nahrávání před ukončením aplikace a vyčkej na dokončení souboru.
+
+Video se ukládá bez dalšího kódování ve formátu přenosu. Kvůli zarovnání snímků může soubor obsahovat několik řádků nebo sloupců navíc, například 1920 × 1088 při sdílení 1920 × 1080. MKV podporuje AV1, H.264, HEVC, VP8 a VP9. Při volbě MP4 se části s VP8 uloží do MKV. Změna kodeku, rozměrů nebo barevného režimu otevře další číslovanou část. Zvuk aplikace se ukládá jako AAC 48 kHz ve dvou kanálech. Při přetížení zápisu se nahrávání zastaví a sdílení pokračuje.
+
 <!-- release -->
+BitWave 0.96.5 · Obnova sdílení a měření videa
+
+- Při opakovaném selhání H.264 nebo H.265 klient znovu dohodne AV1 s účastníky. Předvolba zůstane uložená. Po změně spojení nebo formátu se staré snímky H.264 a H.265 zahodí.
+- Automatická fronta při 4K60 udržuje dva až tři rozpracované snímky. Při nedostatku paměti zůstává limit jeden snímek. Ručně zvolené profily fronty se nemění.
+- Diagnostika uvádí použitý kodek u každého rozlišení. H.264 a H.265 ověřuje pro každou frekvenci zvlášť. Místní test 4K umožňuje zvolit kodek a minutu měření na režim.
+- Test stability uvádí počet vynechaných snímků podle příčiny a rozestupy mezi dekódovanými snímky. H.264 měří SDR, AV1 a H.265 měří SDR i HDR. Úspěšné dokončení testu samo o sobě nezaručuje plynulých 60 FPS.
+<!-- /release -->
+
+BitWave 0.96.4 · Volba kodeku pro sdílení obrazovky
+
+- V nastavení videa lze vybrat AV1, H.264 (AVC) nebo H.265 (HEVC). Vlastní volba pro místnost má přednost před globální. Výchozí zůstává AV1.
+- H.264 používá SDR 8 bitů. H.265 podporuje také SDR 10 bitů a HDR 10 bitů. Oba nové kodeky potřebují hardwarové kódování u odesílatele a hardwarové dekódování u příjemců přes DirectX 12.
+- Účastníci ověří společné rozlišení, barvy a frekvenci. Pokud nový kodek někdo nepotvrdí, BitWave vybere společný režim AV1, včetně dostupné zálohy na CPU. Uloženou předvolbu tím nezmění.
+- V diagnostice lze zkontrolovat možnosti zdroje pro každý kodek. Test GPU posílá místní umělé snímky přímo z enkodéru do dekodéru.
+
+BitWave 0.96.3 · Kompatibilita AV1 přes DirectX 12
+
+- Enkodér respektuje povinnou automatickou segmentaci a volí podporovanou transformaci zvlášť pro každý typ snímku. Oprava vychází z hlášení RTX 5070 Ti s ovladačem 621.47.
+- Pokud chybí hardwarové kódování nebo dekódování AV1, BitWave nabídne pro příslušný směr libaom na CPU. Sdílení se přizpůsobí společným možnostem účastníků bez přepsání uložených předvoleb. Grafická karta s DirectX 12 je dál potřeba pro zpracování a zobrazení obrazu.
+- Záložní režim používá SDR 8 bitů, nejvýše 1080 řádků, šířku do 4096 bodů a 15, 24 nebo 30 FPS. Skutečná plynulost závisí na výkonu procesoru. Pro 4K, 60 FPS a HDR je potřeba odpovídající hardwarová podpora.
+- Když se enkodér nespustí ani v jednom testovaném režimu, nastavení ukáže problém s AV1 místo chyby rozlišení monitoru.
+- Samostatná diagnostika přidává Test GPU. Na každé kartě vyzkouší 60 kombinací a na podporovaných režimech prověří i přenos umělého obrazu přes enkodér a dekodér. Podpora závisí na konkrétní GPU a ovladači.
+
+BitWave 0.96.2 · Sjednocené kontextové nabídky
+
+- Nabídky zpráv, příloh, místností a členů mají stejné ikony, rozestupy a zvýraznění. U podnabídek šipka ukazuje, na které straně se otevřely.
+- V editoru najdeš ve stejném stylu také opravy pravopisu, zmínky, možnosti vložení a akce pro dlouhé zprávy.
+- Nabídka ikony vedle hodin přebírá barvy aplikace. Při vysokém kontrastu zůstává systémový vzhled Windows.
+
+BitWave 0.96.1 · Nabídky místností a Fluent Navigation
+
+- Pravým tlačítkem na místnosti otevřeš nabídku ve stylu chatu. Na Domů ji najdeš také pod třemi tečkami. Uloženou místnost můžeš přidat k oblíbeným nebo přesunout do složky. Fajfka ukazuje aktuální umístění.
+- Přátelé a soukromé zprávy jsou společně v hlavním okně. Tužkou vybereš příjemce a můžeš rovnou psát. Ctrl + K hledá v otevřeném chatu.
+- Při návratu k místnostem zůstane filtr i pozice v seznamu. Plus nabídne pozvánku, vytvoření místnosti nebo veřejné hledání.
+- Mikrofon a poslech ovládáš u hovoru i při rozbalené navigaci. Nastavení si pamatuje poslední otevřenou kartu aplikace.
+
+BitWave 0.96.0 · Fluent Navigation
+
+- Na levé liště mají Domů, Místnosti a Přátelé a zprávy stálá místa. Plus otevře volbu mezi pozvánkou, založením místnosti a hledáním veřejné místnosti. Při návratu zůstane filtr i pozice v seznamu.
+- Ctrl + K hledá v chatu, který vidíš. Přátele najdeš pod oběma jmény. Tužkou vybereš příjemce a můžeš rovnou psát.
+- Mikrofon a poslech ovládáš u hovoru nebo na kompaktní liště. Ke sdílení v jiné místnosti se vrátíš přes název hovoru. Akce Kopírovat pozvánku přesně říká, co udělá.
+- Nastavení si pamatuje poslední kartu aplikace. V obou nastaveních Enter otevře první výsledek a Esc zruší hledání.
+
+BitWave 0.95.0 · Přátelé a zprávy
+
+- Jedna ikona dvou lidí otevře přímo v hlavním okně záložky Zprávy a Přátelé. Šipkou se vrátíš do místnosti nebo na domovskou obrazovku. Hovor a sdílení pokračují.
+- Zprávy řadí konverzace podle poslední zprávy. Náhledy respektují nastavení soukromí a při sdílení monitoru se skryjí. Kliknutím na upozornění otevřeš příslušný chat.
+- V Přátelích najdeš žádosti, stav kontaktů i lidi z právě otevřené místnosti. Z profilu můžeš napsat nebo zavolat. Pouhé prohlížení profilů ponechá zprávy nepřečtené.
+- BitWave si po restartu pamatuje zvolenou záložku. Při přepínání se rozepsané zprávy řídí volbou ukládání konceptů.
+
+BitWave 0.94.0 · Přehlednější nastavení
+
+- V nastavení aplikace stiskni Ctrl + F. Hledání funguje i bez diakritiky a otevře příslušnou skupinu voleb. Spouštění najdeš v obecných volbách, animace u vzhledu a zvukové pozadí u hlasu.
+- Při odchodu z rozpracovaného nastavení zabezpečení nebo kvality sdílení můžeš změny potvrdit, zahodit nebo se vrátit. Ani náhlé ukončení přenosu nepotvrdí návrh kvality automaticky.
+- Patička ukazuje průběh ukládání a nabízí opakování při chybě zápisu. Trvalá komprese podpisů vyžaduje samostatné potvrzení.
+- V nastavení místnosti uvidíš převzaté hodnoty i účinek výjimek pro oznámení. Osobní úpravy můžeš uložit a pokračovat. Jméno, avatar, popis a banner mají společný náhled před zveřejněním.
+
+BitWave 0.93.0 · Plynulejší sdílení obrazovky
+
+- Profily Práce, Hry a Filmy si pamatují vlastní rozlišení, FPS, datový tok, režim adaptace, barvy a prioritu GPU. Nastavení konkrétní místnosti má dál přednost.
+- Při sdílení od 1440p a 45 FPS může BitWave při dostatku videopaměti připravit změnu kvality AV1 na pozadí. V nastavení výkonu lze zapnout volbu Šetřit videopaměť při sdílení.
+- Hlas má při zahlcení spojení přednost před dalším snímkem. Zvuk sdílené aplikace se přizpůsobuje časování obrazu odděleně od mikrofonu.
+- V podrobnostech videa uvidíš odhad zpoždění od zachycení po předání rozhraní příjemce a případná omezení starších klientů. Měření celé cesty vyžaduje verzi 0.93.0 nebo novější u všech účastníků.
+### Jak ověřit sdílení ve verzi 0.93.0
+
+1. V nastavení výkonu spusť test **Zátěž GPU**. U SDR a HDR porovnej počet dokončených snímků, mezery nad 25 ms, nejdelší interval a špičku VRAM. Opakuj se zapnutou volbou **Šetřit videopaměť při sdílení**. Test používá generovaný obraz a souběžný převod druhé textury. Nezahrnuje síť, snímání plochy ani zátěž konkrétní hry.
+2. Na dvou počítačích otevři stejnou soukromou místnost. Sdílej okno s videem a zvukem aplikace. Po navázání spojení otevři u příjemce podrobnosti videa. Porovnej čas od převzetí snímku s časem od začátku zachycení. Měření používá relativní hodiny obou aplikací a jako odhad nejistoty polovinu doby obousměrného přenosu. Nezahrnuje skenování displeje ani fyzický výstup reproduktorů.
+3. Ověř opakované zastavení a spuštění, přepnutí rozlišení, výpadek sítě a návrat obrazu. Po příchodu staršího klienta se časové značky z videa vynechají. Při chybějících značkách se synchronizace zvuku řídí místním zpožděním.
+
+BitWave 0.92.0 · Hovory ve 48 kHz
+
+- Hovory v místnostech i mezi přáteli používají Opus s cílovým tokem 64 kb/s. Zvuk sdílené aplikace má samostatnou stereo stopu s cílem 192 kb/s. S každým účastníkem se formát dohodne zvlášť. Starší klienti dál používají PCM.
+- Pro každý příchozí hlas se délka vyrovnávací paměti mění podle kolísání příchodu paketů. Pokud chybí snímek, přehrávač využije opravná data z dalšího paketu, když jsou k dispozici. Jinak krátký výpadek překlene odhadem zvuku.
+- Kliknutím na ukazatel spojení v hlasovém panelu zobrazíš pro jednotlivé účastníky formát přenosu, datový tok a statistiky přehrávání. Údaje zůstávají na zařízení.
+BitWave 0.91.1 · Fluent Composer 2.0
+
+- V místnostech, soukromých zprávách i vedle sdíleného obrazu začíná textové pole na stejné výšce. Enter v prázdném poli ho nezvětší. Po smazání obsahu se pole vrátí na jeden řádek.
+- Při psaní se pole zvětšuje podle zalomení textu. Zachová odstavce i odsazení. Tlačítka se zarovnávají podle textu pod lištou formátování, našeptávačem a náhledem.
+- Odesílání je dostupné po zadání textu nebo přípravě přílohy. Nápověda kláves se zobrazí při psaní a respektuje nastavení odesílání. Ve výchozím režimu Ctrl + Enter vloží nový řádek a Enter odešle zprávu.
+- Součástí vydání je i přechod na FFmpeg AV1 z verze 0.91.0. Pro sdílení obrazovky doporučujeme aktualizovat všechny účastníky.
+
+BitWave 0.91.0 · FFmpeg AV1
+
+- Sdílení obrazovky používá pro kódování, čtení i dekódování AV1 knihovny FFmpeg přes DirectX 12. Podporuje SDR i desetibitové HDR. Komponenty jsou součástí aplikace.
+- V nastavení výkonu vidíš verzi libavcodec a aktuální index kvantizace. Datový tok je cílová hodnota a při prudké změně obsahu může kolísat.
+- Pro sdílení aktualizuj obě strany. Starší verze nemusejí rozpoznat strukturu snímků vytvořených FFmpeg.
+
+BitWave 0.90.1 · Sdílení obrazu při rozdílné rychlosti připojení
+
+- Pokud se zpomalí všechny cesty, automatická regulace využije i dobu odesílání snímků. Při silném zahlcení může dříve přejít na nižší rozlišení. Ručně zvolený datový tok zůstává pod kontrolou uživatele.
+- Při přímém spojení s různě rychlými diváky může BitWave posílat pomalejšímu divákovi úspornou variantu obrazu. Vyžaduje kompatibilní klienty a dostatečnou rezervu GPU. Při nedostatku výkonu se vrátí ke společnému obrazu.
+- Při změně rozlišení může dekodér krátce ponechat prostředky předchozího formátu v paměti GPU. Po návratu ke stejnému formátu je znovu využije.
+- V nastavení výkonu videa lze spustit půlhodinové měření plynulosti a zkopírovat výsledky jako CSV. Záznam neobsahuje obraz ani obsah chatu.
+
+Postup pro [opakovatelný test na dvou počítačích](docs/Video-Trial.md).
+
+BitWave 0.90.0 · Obnova kvality sdíleného obrazu
+
+- Automatické režimy si krátce pamatují předchozí stabilní nastavení. Po uvolnění front mohou zrychlit návrat k původnímu cíli, pokud odtok videa a čerstvá hlášení všech diváků potvrdí, že je přenos stabilní. Při dalším přetížení rychlou obnovu pozastaví.
+- Při rychlém vyprazdňování front BitWave krátce odloží další snížení rozlišení. Omezení kvůli zatížení GPU platí dál.
+- V přehledu výkonu najdeš podíl vynechaných snímků a počet diváků, od kterých máš měření. Počítají se mezery v ověřeném pořadí obrazu před dekódováním včetně snímků přeskočených při opravě. Údaje o ztrátách paketů celého spojení QUIC zůstávají pro síťovou diagnostiku a výběr cesty.
+- Starší klienti dál přijímají video. Bez úplné zpětné vazby se cílový tok obnovuje opatrněji. V manuálním režimu síť nastavený cíl nemění.
+
+BitWave 0.89.9 · Adaptivní přenos při přetížení
+
+- Pokud se zaplní všechny odesílací fronty, automatické režimy počkají s dalším kódováním na volné místo. V přehledu výkonu najdeš také příjem videa hlášený diváky a průběžný rozpočet relay.
+- Při krátkém snížení rozlišení může zůstat připravený jeden předchozí enkodér. Při tlaku na paměť GPU se uvolní.
+- Test **Změny kvality** měří mezery při přechodu mezi 4K a 1080p i odchylku jasu před převodem HDR do SDR. Pro porovnání můžeš zvolit vlastní PNG nebo JPEG.
+
+BitWave 0.89.8 · Stabilnější sdílení obrazu
+
+- Při přetížení pomocníka dostanou přednost dostupné cesty. Odesílání souborů nezvyšuje měřený tok videa pomocníka.
+- Síť a GPU mají samostatná omezení. Návrat na 60 FPS zohledňuje společný formát včetně přechodu z HDR na SDR.
+- Graf porovnává video s cílem platným během měření. Další cíl uvidíš při najetí na vzorek.
+- Test změn kvality ověřuje i zachování tenkých tahů písma v pěti fázích přenosu. Vyžaduje odpovídající verzi BitWave.Media.dll.
+
+BitWave 0.89.7 · Obnova kvality sdíleného obrazu
+
+- Při ztrátách bez plných front se tok mění plynule. Občasné vynechání snímku na GPU už samo nezablokuje návrat k 60 FPS. Kvalita nejdřív obnovuje rozlišení, Plynulost snímkovou frekvenci.
+- Změna automatického režimu zachová odhad přenosu. Klient sníží podíl problémového pomocníka a průběžně ověřuje, zda už lze zvýšit tok.
+- Ve výkonu videa najdeš graf cíle, skutečného toku a odhadu kapacity pro video. Místní předání snímků a jednotlivé fronty příjemců mají oddělené počty vynechání.
+- Po testu GPU uvidíš i odchylku dekódovaného obrazu od syntetické předlohy. Během hovoru ani sdílení se tento test neprovádí.
+
+BitWave 0.89.6 · Adaptivní datový tok
+
+- V nastavení sdílení a v osobních volbách místnosti najdeš režimy Kvalita, Vyvážený, Plynulost a Manuální. Dosavadní limit zůstane zachovaný. Doporučený tok podle rozlišení, FPS a barev použiješ jedním kliknutím.
+- Vyšší odezva nebo vynechaný snímek na GPU samy o sobě nesníží cíl datového toku. Po odeznění přetížení se kvalita vrací po krocích.
+- V přehledu výkonu videa porovnáš nastavený limit, cíl, skutečný tok a poslední změnu. Zvlášť uvidíš zátěž GPU a ztráty ve frontách sítě.
+
+BitWave 0.89.5 · Automatická detekce monitoru a AV1
+
+- Při výběru zdroje uvidíš aktuální frekvenci a stav HDR. V nastavení sdílení najedeš myší na údaje monitoru a zobrazíš jeho režimy ve Windows.
+- Posuvník nabízí výšky odpovídající monitoru. Výstup zachovává poměr stran snímané plochy. U oken se dál přizpůsobuje jejich velikosti.
+- BitWave ověří AV1 na GPU pro konkrétní rozlišení, barvy a frekvence až do 60 FPS. Omezení monitoru platí jen pro přenos. Při přesunu okna mezi monitory zůstane uložená volba zachovaná.
+
+BitWave 0.89.4 · Volba rozlišení sdíleného obrazu
+
+- V aplikaci i v místnosti posouváš rozlišení po stupních 1080p, 1440p, 2160p, 2880p a 4320p až do velikosti zdroje. Pokud má zdroj jinou nativní výšku, najdeš ji na konci posuvníku.
+- Při najetí na posuvník uvidíš přesné rozměry. Menší okno dál sleduje živé změny velikosti a zachová poměr stran.
+
+BitWave 0.89.3 · Stabilnější chat a úspornější animace
+
+- Bubliny obrázků a GIFů využijí správný poměr stran už před načtením náhledu. V místnostech i soukromých zprávách se šířka přizpůsobí také popisku a reakcím.
+- Chat znovu využívá rozložení nezměněných zpráv. Při čtení starší historie drží pozici i po úpravě zprávy výše nebo změně výšky záhlaví.
+- Polární záře má vlastní časování. Skryté animace se pozastaví. GIF, který zmizel z obrazovky, po návratu spustíš tlačítkem ▶.
+- V Nastavení → Chat a zprávy → Diagnostika chatu a problikávání uvidíš využití mezipaměti, čas vykreslování a korekce polohy. Měření zůstává v paměti bez obsahu zpráv.
+
+BitWave 0.89.2 · Animované GIFy z panelu Windows
+
+- Při vložení přes Win + tečka dá BitWave rozpoznanému GIFu z GIPHY přednost před statickým náhledem. Pokud se animaci nepodaří získat, zobrazí se upozornění.
+- V místnostech i soukromých zprávách se GIF přehraje už v náhledu před odesláním. Zmenšení náhledu nemění odesílanou animaci.
+- Při opakovaném vložení se použije pouze ověřená animace z místní mezipaměti. Příjemce GIF dostane přímo ve zprávě.
+
+BitWave 0.89.1 · GIFy a obrázky v obou chatech
+
+- Smajlík v místnosti i soukromé konverzaci otevře systémový panel Windows. Nové GIFy se přehrávají přímo ve zprávě. Když GIF zmizí z obrazovky, zastaví se. Po návratu ho spustíš tlačítkem ▶.
+- Obrázky ze schránky, z Průzkumníku a z přetažených souborů uvidíš před odesláním jako náhledy. Podporované obrázky se posílají přímo v chatu.
+- Při vložení samostatného odkazu z GIPHY BitWave použije šifrovanou místní kopii nebo GIF stáhne. Mezipaměť lze vymazat v Nastavení → Úložiště.
+- KLIPY bylo odstraněno. Staré zprávy si zachovávají popisek, označení média a původní podpis.
+
 BitWave 0.89.0 · Přesnější český našeptávač
 
 - Chytrý režim kombinuje opravy překlepů, slova a pokračování vět. Zohlední až čtyři předchozí slova, časté záměny písmen i sousední klávesy. V nastavení vyber QWERTZ nebo QWERTY.
 - Přibyly oblíbené fráze, vlastní slovník pro každou místnost a možnost zapomenout konkrétní předvolbu. Volitelné návrhy podle dění v místnosti reagují na hovor, mikrofon, sdílení a stahování jen v otevřené místnosti.
 - Alt + 1 až 3 přijme viditelný návrh. Skrytou volbu nejprve zobrazí. Tab použije vybraný návrh, Ctrl + → přidá jedno slovo pokračování. Esc nabídku skryje a Ctrl + Z obnoví původní text.
 - Vše funguje bez lokální i cloudové AI, bez odesílání rozepsaného textu a bez čtení historie zpráv. Automatické opravy a kontext hovoru jsou ve výchozím nastavení vypnuté.
-<!-- /release -->
 
 BitWave 0.88.0 · České doplňování slov a vět
 
@@ -94,8 +271,8 @@ BitWave 0.85.18 · Formátování ve všech chatech
 
 BitWave 0.85.17 · Psaní odstavců v chatu
 
-- V místnostech i soukromých zprávách přidá Enter nový řádek. Pro nový odstavec stiskni Enter dvakrát. Zprávu nebo přílohy odešleš přes **Ctrl + Enter** nebo tlačítkem pro odeslání.
-- V **Nastavení → Chat a zprávy** si můžeš zvolit klasické odesílání Enterem. **Shift + Enter** vždy vloží nový řádek. Při výběru zmínky nebo emoji Enter potvrdí výběr. Vložení víceřádkového textu ani podržení klávesy nezpůsobí další odeslání.
+- V místnostech i soukromých zprávách přidá **Ctrl + Enter** nový řádek. Zprávu nebo přílohy odešleš přes **Enter** nebo tlačítkem pro odeslání.
+- V **Nastavení → Chat a zprávy** si můžeš zvolit odesílání přes **Ctrl + Enter** a nový řádek přes Enter. **Shift + Enter** vždy vloží nový řádek. Při výběru zmínky nebo emoji Enter potvrdí výběr. Vložení víceřádkového textu ani podržení klávesy nezpůsobí další odeslání.
 - Pole roste podle počtu řádků a zalomení textu. Výchozí maximum je osm řádků, při sdílení obrazovky čtyři. Delší text můžeš posouvat. V nastavení můžeš automatický růst vypnout, vybrat maximum od 2 do 12 řádků nebo skrýt nápovědu kláves.
 - Při přepínání otevřených chatů se zachová rozepsaný text i připravené přílohy. Tuto volbu můžeš vypnout. Po restartu se načtou předvolby editoru. Od verze 0.85.20 se text uložených místností může obnovit z místního šifrovaného konceptu.
 
@@ -103,7 +280,7 @@ Více příloh v chatu
 
 - Přilož až 16 obrázků, videí a souborů najednou. Vyber je v dialogu přes **+** nebo **Soubor**, přetáhni do chatu nebo zkopíruj v Průzkumníku a vlož přes **Ctrl + V**. K výběru můžeš přidávat další položky.
 - Nad zprávou má každá příloha vlastní náhled a křížek. Odebrání jedné přílohy zachová ostatní, rozepsaný text i odpověď. Pokud se všechny nevejdou, projdi je pomocí šipek. U souborů můžeš jednotlivě upravit platnost.
-- Odeslání potvrď přes **Ctrl + Enter**, šipkou v místnosti nebo tlačítkem **Odeslat vše** v soukromé konverzaci. Přílohy se odesílají postupně jako samostatné zprávy. Popisek a případná odpověď patří k první příloze. Při chybě se fronta zastaví a už odeslané zprávy se neopakují.
+- Odeslání potvrď přes **Enter**, šipkou v místnosti nebo tlačítkem **Odeslat vše** v soukromé konverzaci. Přílohy se odesílají postupně jako samostatné zprávy. Popisek a případná odpověď patří k první příloze. Při chybě se fronta zastaví a už odeslané zprávy se neopakují.
 - V místnosti můžeš kliknutím zvětšit náhled vloženého obrázku. U videa se zobrazí snímek se symbolem přehrávání, u dokumentu ikona souboru. Když Windows miniaturu neposkytne, uvidíš ikonu podle typu.
 
 Sledování obrazovky s chatem vpravo
@@ -239,24 +416,27 @@ Dekorativní animace se vypínají při omezení pohybu, na pozadí a během sd�
 
 ### Rychlé hledání
 
-Na obrazovce Domů i v místnosti stiskni **Ctrl + K** nebo klikni na ikonu hodin v levém pruhu. Můžeš vyhledat místnosti, lidi a funkce. V otevřené místnosti můžeš hledat také v jejích zprávách. Hledání názvů funguje i bez české diakritiky. K výběru slouží šipky, Enter a myš. Esc dialog zavře. BitWave si v paměti drží identifikátory až osmi nedávno otevřených běžných místností, dokud aplikaci nezamkneš nebo neukončíš. Dotazy neukládá na disk.
+Stiskni **Ctrl + K** nebo klikni na lupu **Rychlé hledání** v levém pruhu. Můžeš vyhledat místnosti, lidi a funkce. Hledání zpráv vychází z viditelného chatu. V soukromé konverzaci nabídne až čtyři shody z načtených zpráv tohoto kontaktu. Hledání názvů funguje i bez české diakritiky. K výběru slouží šipky, Enter a myš. Esc dialog zavře. BitWave si v paměti drží identifikátory až osmi nedávno otevřených běžných místností, dokud aplikaci nezamkneš nebo neukončíš. Dotazy neukládá na disk.
 
 V místnosti se nejdřív zobrazí shody v naposledy načtené části chatu. Přes **Prohledat všechny zprávy** přejdeš s dotazem do dostupné lokální historie této místnosti. Při vypnutých náhledech oznámení a při sdílení celé obrazovky rychlé hledání skryje text nalezených zpráv. Stávající **Ctrl + F** otevře přímo hledání v chatu.
 
 ### Oblíbené místnosti
 
+V místnosti otevři **Místnosti → Oblíbené**. Sbalený seznam rozbalíš ikonou bubliny nebo klávesou **/**. Na domovské obrazovce vyber **★ Oblíbené** ve filtru uložených místností.
+
 Hvězdičkou v seznamu připni uloženou místnost. Pořadí změníš přetažením řádků na kartě **Oblíbené**. Stejné možnosti najdeš po kliknutí pravým tlačítkem na oblíbenou místnost. Přetažení řádku do složky funguje samostatně. Pořadí se ukládá lokálně s ochranou profilu a nemění historii návštěv. Najeď na řádek místnosti pro náhled stavu hovoru, sdílení, nepřečtených zpráv a dostupných členů.
 
 ## Rozložení místnosti
 
-- **Vlevo** otevřeš **Přátele**, **Soukromé zprávy** a **Přenosy**. Čísla ukazují čekající žádosti, nepřečtené zprávy a nedokončené přenosy. V přenosech vidíš původní fronty podle místností a přímých chatů. Změny v nich platí hned, i když máš otevřenou jinou místnost.
-- **Místnosti** ukazují připojené i uložené místnosti bez duplicit. V řádku najdeš nepřečtené zprávy, hovor i sdílení. Najeď na řádek a hvězdičkou změň oblíbené. Uloženou místnost přetáhni na složku nebo ji přiřaď z nabídky pravého tlačítka.
-- **Vpravo** se členové automaticky zobrazí od šířky 1 200 bodů. Volba **Zobrazovat** je ponechá i od šířky 1 000 bodů. Panel otevřeš přes ikonu telefonu vlevo. Pod 1 000 bodů se otevře přes chat a zavře se také přes Esc nebo kliknutím mimo panel. Přes profil člena můžeš otevřít kontakt, napsat příteli nebo mu zavolat.
-- **Hledat místnost** funguje i bez české diakritiky. Když zrovna nepíšeš, stiskni **/** a zadej název. Enter otevře první výsledek. Když nic nenajdeš, můžeš překlep rovnou opravit. Esc zruší hledání. Pokud byl seznam před stisknutím **/** sbalený, po zrušení hledání nebo výběru místnosti se znovu sbalí. Filtry **Oblíbené** a **Složky** zúží výběr.
-- Seznam sbalíš přes bublinu na levé liště. V úzkém okně se seznam vysune přes chat. Zavřeš ho výběrem místnosti, kliknutím mimo seznam nebo klávesou Esc. Dokud je seznam vysunutý nebo spravuješ složky, zprávy v zakrytém chatu zůstávají nepřečtené. Ovládání hovoru ve spodní liště zůstává dostupné.
+- **Vlevo nahoře** najdeš **Domů**, **Místnosti** a **Přátele a zprávy**. Po otevření Přátel uvidíš počty zpráv a žádostí na záložkách. **Vlevo dole** otevřeš **Stahování** ze všech místností a soukromých zpráv, **Rychlé hledání** a **Nastavení aplikace**.
+- **Přidat místnost** nabídne **Mám pozvánku**, **Vytvořit místnost** a **Najít veřejnou místnost**. Domů otevře přehled a ponechá připojení na pozadí. Obnovu ze zálohy najdeš v nabídce **Správa místností**. Před obnovou opusť všechny připojené místnosti.
+- **Místnosti** ukazují připojené i uložené místnosti bez duplicit. V řádku najdeš nepřečtené zprávy, hovor i sdílení. Najeď na řádek a hvězdičkou změň oblíbené. Pravým tlačítkem na řádku otevřeš nastavení a u uložených místností také oblíbené a správu složek. Pokud už máš vytvořenou složku, vyber **Přesunout do složky**. Fajfka ukazuje aktuální umístění. Místnost můžeš také přetáhnout na složku. Na Domů stejnou nabídku otevřeš i třemi tečkami a po odpojení můžeš místnost zálohovat.
+- **Vpravo** se členové automaticky zobrazí od šířky 1 200 bodů. Volba **Zobrazovat** je ponechá i od šířky 1 000 bodů. Panel otevřeš přes **Členové a hovor** v záhlaví místnosti. Pod 1 000 bodů se otevře přes chat a zavře se také přes Esc nebo kliknutím mimo panel. Přes profil člena můžeš otevřít kontakt, napsat příteli nebo mu zavolat.
+- **Hledat místnost** funguje i bez české diakritiky. Když zrovna nepíšeš, stiskni **/** a zadej název. Enter otevře první výsledek. Když nic nenajdeš, můžeš překlep rovnou opravit. Esc ukončí psaní a zachová dotaz. Text vymažeš křížkem. Na záložce **Vše** zrušíš filtr. Pokud byl seznam před stisknutím **/** sbalený, po zrušení hledání nebo výběru místnosti se znovu sbalí. Filtry **Oblíbené** a **Složky** zúží výběr.
+- Seznam sbalíš tlačítkem v jeho záhlaví. Bublina na levé liště ho znovu otevře. V úzkém okně se seznam vysune přes chat. Zavřeš ho výběrem místnosti, kliknutím mimo seznam nebo klávesou Esc. Dokud je seznam vysunutý nebo spravuješ složky, zprávy v zakrytém chatu zůstávají nepřečtené. Ovládání hovoru ve spodní liště zůstává dostupné.
 - BitWave si po restartu pamatuje ruční sbalení seznamu místností a tvoji volbu zobrazení členů. Dočasné panely v úzkém okně ani automatické přizpůsobení tyto volby nemění. Výchozí chování obnovíš v **Nastavení → Vzhled → Navigace → Seznam členů → Automaticky**.
-- **Dole** najdeš profil, nastavení aplikace, poslech, mikrofon, sdílení obrazovky a hovor. K hovoru se připojíš se ztlumeným mikrofonem. Pokud voláš nebo sdílíš v jiné místnosti, ovládání zůstává dostupné a kliknutím na její název se vrátíš.
-- **V záhlaví** najdeš hledání, připnuté zprávy a soubory. Pozvánku zkopíruješ přes **Pozvat přátele** pod členy nebo z nabídky místnosti. Heslo předej zvlášť. Kliknutím na počet nepřečtených zpráv přejdeš k první z nich. Nabídku včetně **Opustit místnost** otevřeš třemi tečkami.
+- **Hlasový chat** má vlastní ovládání mikrofonu a poslechu. Při skrytém panelu členů nebo v jiném chatu najdeš ovládání hovoru v kompaktní liště. Připojíš se se ztlumeným mikrofonem. K hovoru v jiné místnosti se vrátíš kliknutím na jeho název.
+- **V záhlaví** najdeš hledání, připnuté zprávy a soubory. Akci **Kopírovat pozvánku** najdeš podle rozložení v prázdném chatu, pod členy nebo v nabídce místnosti. Heslo předej zvlášť. Kliknutím na počet nepřečtených zpráv přejdeš k první z nich. Nabídku včetně **Opustit místnost** otevřeš třemi tečkami.
 - Při sledování cizího sdílení tlačítkem s úhlopříčnými šipkami skryješ panely a chat. Opětovné kliknutí nebo Esc vrátí původní rozložení.
 
 ## Osobní nastavení místností
@@ -276,7 +456,7 @@ Osobní volby se ukládají do chráněného místního souboru `rooms.ambience`
 
 ## Přátelé a soukromé hovory
 
-Seznam přátel otevřeš ikonou dvou lidí v levé navigaci. Na domovské obrazovce můžeš také kliknout na jméno připojeného přítele a otevřít soukromý chat.
+Ikona dvou lidí v levé navigaci otevře **Přátele a zprávy**. Na záložce **Přátelé** vyber profil a stiskni **Napsat**. Na záložce **Zprávy** najdeš rozepsané i dřívější konverzace. Na obou záložkách můžeš hledat jména i bez diakritiky. Na domovské obrazovce můžeš kliknout přímo na jméno připojeného přítele.
 
 1. Oba otevřete stejnou místnost v této verzi BitWave. V části **Přátelé → V této místnosti** vyber člověka a klikni na **Poslat žádost**. Kliknutím na ID zkopíruješ celý veřejný klíč. Přezdívka se může měnit nebo být v každé místnosti jiná.
 2. Druhá strana vybere žádost a klikne na **Přijmout**. Pokud jste se mezitím odpojili, znovu se potkejte ve společné místnosti, aby se potvrzení doručilo. U staršího klienta bez podpory přátel žádost zůstane čekat.
@@ -536,7 +716,7 @@ Zadané uzly vidí IP adresy, dočasné identifikátory spojení, příslušnost
 - U zadaných uzlů se průběžně měří odezva mezi dvojicemi přes jednotlivé uzly. Při výpadcích odpovědí nebo plných frontách dostane přednost spolehlivější cesta. Malé rozdíly nevyvolávají přepínání. Při změně uzlu se zachová vnitřní spojení, pokud je dostupná jiná cesta včas. U přeposílání přes člena se hodnotí oba úseky.
 - Přímá cesta má přednost. Pokud je dlouhodobě výrazně horší než dostupný zadaný uzel, klienti si po několika měřeních mohou potvrdit přechod na TCP. Po přechodu znovu zkoušejí přímou cestu. Přechod mezi přímým spojením a TCP může krátce přerušit přenos.
 - Členové si přes řídicí spojení předávají odhady odesílání a kvality cest. Hlášení jsou informativní, závisí na protistraně a po pěti sekundách se přestanou používat. Vysílající rozděluje snímky podle naměřeného přenosu, odezvy, ztrát a zahlcení u pomocníků.
-- **Přizpůsobit datový tok síti až do nastaveného limitu** zohledňuje i přetížení diváků při přeposílání. Jeden společný enkodér snižuje cíl při zhoršení a při stabilizaci jej zvyšuje. Pro dobrovolný uzel se dělí orientační rozpočet 24 Mb/s počtem spojení přes uzly. Celý uzel sdílí 32 Mb/s mezi relacemi. U 4K proto preferuj přímé spojení.
+- **Automatické režimy datového toku** zohledňují i čerstvé údaje od diváků, kteří přeposílají obraz. Samotné hlášení pomocníka může cíl společného enkodéru snížit jen o jeden malý krok. První odhad pro dobrovolný relay dělí 24 Mb/s mezi připojené tunely. Další měření ho mohou snížit i zvýšit podle odtoku videa a tlaku na fronty. Při dobrém příjmu potvrzeném všemi diváky se vyšší tok zkouší rychleji. Celý uzel sdílí 32 Mb/s mezi relacemi. U 4K proto preferuj přímé spojení.
 
 ### Vlastní síťové služby
 
@@ -689,10 +869,28 @@ V **Nastavení → Úložiště** můžeš upravit dobu uchování a limit přij
 4. Pro skutečný import otevři dialog znovu, zadej heslo, klikni na **Obnovit…** a vyber soubor. Obnova zkontroluje data a podpisy, nepřepíše existující místnost a nezapne automatické připojování. Před prvním podpisem po obnově vznikne nový klíč zařízení. Původní záloha může obsahovat i obsah smazaný později, chraň ji stejně jako živou historii.
 5. Pokud se obnova přeruší při přesunu souborů, uvolni potřebné místo a znovu vyber stejnou zálohu. BitWave ověří její obsah a dokončí přesun. Složky s rozpracovanou historií ručně nemaž.
 
+## Logování
+
+V **Nastavení → Logování** jsou tři záložky.
+
+- **Události** zobrazí jednu oblast nebo všechny oblasti společně. Pod tlačítkem **Filtry** vyber období, konkrétní den nebo spuštění. Pro každou oblast si prohlížeč pamatuje hledání a úroveň závažnosti. Živý výpis průběžně načítá nové záznamy. Kliknutím na řádek otevřeš detail. Mezi stránkami přecházíš ve spodní liště. **Kopírovat** zkopíruje výsledky ze všech stran.
+- **Nastavení** ukazuje počet uložených denních souborů. Můžeš vypnout celé logování nebo jednotlivé oblasti, zvolit základní, standardní či podrobnou úroveň nebo zapnout dočasnou diagnostiku na 15, 30 nebo 60 minut. Po uplynutí času nebo restartu se použije běžná úroveň.
+- **Úložiště** ukáže využití disku a denní soubory. Kliknutím na název otevřeš příslušný den. Odtud lze také otevřít složku, po potvrzení vymazat denní protokoly nebo uložit ZIP pro vybrané období a oblasti. ZIP obsahuje i verzi aplikace, typ instalace, systém a architekturu. Před sdílením zkontroluj obsah včetně časů připojení a bezpečnostních událostí.
+
+Každý místní kalendářní den vznikne při první zaznamenané události jeden společný soubor `%LOCALAPPDATA%\BitWave\Logs\BitWave_RRRR-MM-DD.log`. Edice Microsoft Store používá `LocalState\BitWave\Logs` ve složce balíčku. Záznamy obsahují datum a čas s časovým posunem, závažnost, oblast, verzi, označení spuštění a popis události. Při dalších spuštěních téhož dne se do souboru připisuje.
+
+Výchozí limity jsou **7 souborů, 7 kalendářních dnů včetně dneška a 5 MiB denně** (nejvýše 35 MiB). Nastavit lze 1 až 30 souborů, 1, 3, 7, 14 nebo 30 dnů a 1, 5, 10 nebo 25 MiB denně. Po dosažení denního limitu se uvolní přibližně nejstarší čtvrtina souboru. Při překročení ostatních limitů se odstraňují nejstarší soubory. Vypnutím automatického mazání podle stáří zůstává limit počtu i celkový strop 100 MiB. Kontrola probíhá při spuštění, změně dne, zápisu a změně nastavení. Snížení limitů může ihned odstranit starší záznamy.
+
+Před změnou pravidel, která by odstranila soubory nebo zkrátila jejich obsah, zobrazí BitWave počet dotčených souborů a uvolněné místo. **Zrušit** zachová původní nastavení a historii. Pokud se dopad mezitím změní, aplikace si vyžádá nové potvrzení. Běžné denní čištění podle uložených pravidel probíhá automaticky.
+
+Při 500 MiB volného místa nebo méně se zobrazí upozornění. Pod 100 MiB se pozastaví podrobné záznamy. Pod 25 MiB se pozastaví zápis protokolů a klient si za běhu ponechá až 100 posledních chyb v paměti. Po uvolnění místa zápis obnoví. Ukončením aplikace se neuložené chyby ztratí.
+
+Při poškození konfigurace se použijí dostupné platné hodnoty a záložní nastavení. Na stránce **Logování → Nastavení** je můžeš zkontrolovat a uložit. Prohlížeč i export přeskakují neúplné a neznámé záznamy. Pro export vyber nový název souboru ZIP. Existující soubory se nepřepisují.
+
 ## Spuštění přenosné verze
 
 1. Rozbal celý ZIP do nové složky včetně podsložky `current`. Spusť jednou `BitWave.exe` z hlavní složky. Při běžném startu se po vstupu do aplikace krátce zobrazí „Spouštím aplikaci…“. Další spuštění má obnovit běžící okno i z oznamovací oblasti.
-2. Pokud se nic neukáže, poznamenej si čas kliknutí a po chvíli otevři přes Win + R soubor `%LOCALAPPDATA%\BitWave\start.log`. Obsahuje časy, verzi, číslo procesu a kroky startu. Obsah chatu a pozvánky se do něj nezapisují.
+2. Pokud se nic neukáže, poznamenej si čas kliknutí a po chvíli otevři přes Win + R složku `%LOCALAPPDATA%\BitWave\Logs`. V dnešním souboru vyhledej řádky oblasti Spuštění v daném čase, pokud je logování zapnuté.
 3. Pokud se v danou dobu nezapsal žádný řádek, mohl se zdržet už spouštěč nebo systémová kontrola. Příčinou může být i nemožnost zápisu. Ověř úplnost rozbalení a případná upozornění v historii ochrany Windows. Bezpečnostní ochranu nech zapnutou. Časy v protokolu začínají až vstupem do hlavního programu.
 
 ## Chat, upozornění a běh na pozadí
@@ -712,12 +910,12 @@ Spouštěj **BitWave.exe**. Při aktualizaci se zachovají pozvánky, místnosti
 - **Sdílená historie** platí ve výchozím stavu i pro dosavadní místnosti. Nový člen získá dostupné starší zprávy a obrázky.
 - **Jen zprávy od připojení** vyžaduje stejnou verzi protokolu jako sdílená historie. Aplikace neposílá staré texty ani přílohy. Změny popisků a textů odesílá jen těm, kterým v daném spojení nabídla originál. Po návratu se neobnoví zprávy z doby nepřítomnosti. Vlastní místní archiv zůstává dostupný. Podepsaná metadata grafu se synchronizují i v tomto režimu, včetně veřejných klíčů, typů událostí, otisků, vazeb a informací o smazání. Kdo už obsah získal, může ho předat dál i mimo aplikaci.
 
-- Smajlík u psaní zprávy nabízí 32 rychlých voleb, tlačítko **Emoji Windows** a volitelné online karty KLIPY. Při psaní lze přímo stisknout **Win + tečka**. Chat používá barevné písmo Segoe UI Emoji přes DirectWrite a Direct2D. Dostupné obrázky znaků závisí na verzi Windows.
-- Pro výřez obrazovky stiskni **Win + Shift + S**, vyber oblast a v chatu stiskni **Ctrl + V** nebo **Shift + Insert**. BitWave zobrazí náhled před odesláním. Pokud schránka nabízí obrázek i text, běžné vložení upřednostní text. Pro obrázek klikni pravým tlačítkem na pole zprávy a vyber **Vložit přílohu ze schránky**.
-- Obrázek ze schránky se zpracuje v paměti. Při překročení limitu 3 MiB může BitWave použít JPEG nebo obrázek zmenšit. Průhledné obrázky zůstávají v PNG. Pokud potřebuješ původní soubor, zkopíruj ho v Průzkumníku.
+- **Smajlík** v obou chatech otevře systémový panel **Win + tečka**. Nabídka GIFů a obrázky emoji závisejí na verzi a nastavení Windows.
+- Pro výřez obrazovky stiskni **Win + Shift + S**, vyber oblast a v chatu stiskni **Ctrl + V** nebo **Shift + Insert**. BitWave zobrazí náhled před odesláním. Při vložení běžného textu s formátováním zůstává přednost textu. Pokud je doprovodný text pouze adresou k obrázku, dostane přednost obrázek. Pro obrázek klikni pravým tlačítkem na pole zprávy a vyber **Vložit přílohu ze schránky**.
+- Obrázek ze schránky se zpracuje v paměti. Při překročení limitu 3 MiB může BitWave použít JPEG nebo obrázek zmenšit. Průhledné obrázky zůstávají v PNG. Pro zachování původního souboru bez úprav jej můžeš poslat zabalený v ZIPu.
 - V Průzkumníku zkopíruj **Ctrl + C** až 16 souborů z místního disku a vlož je v chatu. Videa a ostatní soubory do 100 GiB se nabízejí ke stažení přes P2P po potvrzení. Pro síťový disk použij tlačítko **+**. Samotná cesta vložená jako text se jako příloha neotevře.
-- Vyber **+** nebo přetáhni soubor PNG, JPEG či GIF do okna chatu. Nad polem zprávy zkontroluj miniaturu. Kliknutím ji zvětšíš, křížkem přílohu odebereš. Popisek můžeš napsat přímo do zprávy. Stiskni **Ctrl + Enter** nebo klikni na šipku pro odeslání. Odesílá se původní soubor včetně případných metadat, například GPS souřadnic. Název souboru ani cestu BitWave do zprávy nepřidává. Kliknutím na přijatý obrázek ho zvětšíš. Větší obrázky se nabízejí jako soubory ke stažení.
-- Limit vloženého obrázku je 3 MiB, maximálně 4 096 pixelů na stranu a celkem 12 megapixelů. Animace má nejvýše 180 snímků, v součtu 36 megapixelů před zmenšením a 6 megapixelů po zmenšení náhledu. Při více velkých animacích může aplikace snížit počet přehrávaných snímků. Náhledy se dekódují v paměti. Aplikace sama neotvírá odkazy.
+- Přidej PNG, JPEG, GIF, WebP nebo BMP přes **+**, **Soubor** nebo přetažením do chatu. Nad polem zprávy zkontroluj miniaturu a případně ji odeber křížkem. Přidej popisek a potvrď přes **Enter** nebo tlačítkem pro odeslání. Původní PNG, JPEG a GIF v mezích limitů se odesílají včetně případných metadat, například GPS souřadnic. U ostatních podporovaných obrázků do 64 MiB zkusí BitWave převod. Pokud se obrázek z disku nevejde ani po převodu, nabídne se jako soubor ke stažení.
+- Limit vloženého obrázku je 3 MiB, maximálně 4 096 pixelů na stranu a celkem 12 megapixelů. Animace má nejvýše 180 snímků, v součtu 36 megapixelů před zmenšením a 6 megapixelů po zmenšení náhledu. Při více velkých animacích může aplikace snížit počet přehrávaných snímků. Náhledy se dekódují v paměti. Přijaté odkazy se automaticky neotvírají.
 - **Od 0.28.0 uložená historie nemá hranici 128 zpráv ani 12 MiB na místnost.** Starší zprávy načteš posunem nahoru nebo tlačítkem **Starší zprávy**. Dolů lze listovat stejným způsobem nebo přes **K nejnovějším**. Jedna stránka má nejvýše 24 zpráv a 4 MiB podepsaných dat. Při listování se na opačném konci zprávy uvolňují z okna chatu. Toto okno drží nejvýše 72 položek a 12 MiB původních příloh. Dekódované náhledy mají vlastní mezipaměť až 48 MiB. Přenosy, zpracování obrázků, indexy a graf zabírají další paměť.
 - **Listování přes síť je k dispozici od verze 0.28.0.** Ve sdílené místnosti se při připojení vymění otisky poslední stránky. Další obsah se vyžádá při listování od dostupných členů přes QUIC. Offline jsou k dispozici jen místně uložené zprávy. DHT historii neukládá. Když už žádný člen nemá kopii, zprávy zahozené starší verzí nelze obnovit.
 - Při prvním připojení s ukládáním se starý archiv převede. Před aktualizací můžeš při vypnutém BitWave zálohovat celou datovou složku BitWave. Převedený archiv neotevírej ve starší verzi. V podsložce .posts jsou šifrované stránky indexu .list a zprávy s přílohami v souborech .body nebo .ref. Soubory .ref vyžadují odpovídající podepsaný uzel v místním grafu. Potřeba místa na disku roste s historií.
@@ -725,17 +923,15 @@ Spouštěj **BitWave.exe**. Při aktualizaci se zachovají pozvánky, místnosti
 - Historie je uložená samostatně pro každou místnost v `chat` v datové složce BitWave. Chrání ji [Windows DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) pod tvým účtem. Programy spuštěné pod stejným účtem ji mohou číst. V seznamu uložených místností otevřeš místní kopii ikonou hodin i bez připojení k místnosti. Zapomenutí místnosti smaže také její místní historii. Přidání další místnosti starší záznamy nemaže.
 - Vypnutí volby **Zapamatovat místnost na tomto zařízení** vynechá uložení místnosti, přezdívky a místní historie během dané návštěvy. Použije tvoji trvalou identitu a dočasný klíč zařízení. Při prvním použití se samotná identita uloží i v tomto režimu. Během návštěvy se pro obsah zpráv udržuje dočasná mezipaměť do 768 položek a 16 MiB. Další stránky ve sdílené místnosti lze znovu vyžádat od dostupných členů. Upozornění Windows mohou dál zobrazit obsah zprávy podle nastavení. Smazání místní kopie nesmaže kopie ostatních. V místnosti se sdílenou historií mohou při dalším připojení jejich klienti zprávy znovu poslat.
 
-### GIFy, memy a samolepky z KLIPY
+### GIFy z panelu Windows
 
-V místnosti klikni na **smajlík** u psaní zprávy. KLIPY je v distribuované aplikaci dostupné všem bez registrace a bez zadávání vlastního klíče. Přes **Nastavení KLIPY** můžeš online obsah vypnout. BitWave nežádá o reklamy. Pokud služba vrátí reklamní záznam, stránku nezobrazí.
+V panelu **Win + tečka** vyber GIF a zkontroluj náhled. Při vložení animace ze schránky se do zprávy přidají obrazová data. Pokud panel předá jen samostatný odkaz na GIF z GIPHY, BitWave z něj získá identifikátor a při tvém vložení může načíst obrázek přes HTTPS z **media.giphy.com**. GIPHY v tom případě získá adresu IP odesílatele a identifikátor GIFu. Vyhledávání v samotném systémovém panelu zajišťuje Windows. BitWave neposílá GIPHY text chatu ani popisek. Do konverzace se GIF odešle až po tvém potvrzení. Příjemce k přehrání nepotřebuje přístup na GIPHY.
 
-1. Vyber **GIFy**, **Memy** nebo **Samolepky**. Napiš dotaz do **Search KLIPY** a stiskni Enter nebo **Hledat**. Přes **Populární** načteš aktuální výběr. Hledání i stažení obrázku kontaktuje KLIPY přímo z tvého zařízení. Služba tak získá dotaz a síťovou adresu. BitWave neposílá službě popisek, text konverzace ani klíč identity.
-2. Kliknutím na výsledek otevři náhled. Můžeš ho přidat do **Oblíbených**, připsat popisek a potvrdit **Odeslat**. Pro odpověď nejdřív u původní zprávy vyber **Odpovědět**. Esc v náhledu vrátí výběr a zachová rozepsaný text.
-3. V chatu použij **Načíst z KLIPY**. Obrázek se stáhne až po kliknutí a vyžaduje připojení k internetu. V jednu chvíli se v chatu zobrazuje jen jedna otevřená položka. Zavřeš ji přes **Skrýt**. Při omezení pohybu animaci spusť ručně. U příliš dlouhé animace se může zobrazit jen první snímek.
+Při prvním zobrazení se GIF přehraje automaticky. Po odsunutí mimo viditelnou část chatu, přepnutí konverzace nebo minimalizaci se pozastaví. Pro pokračování klikni na **▶ Přehrát GIF**. V místnosti můžeš obrázek zvětšit kliknutím mimo tlačítko.
 
-V historii zůstává podepsaný text s typem, identifikátorem KLIPY a případným popiskem. Starší klienti a místní historie zobrazí text. Dostupnost obrázku se může změnit i po odeslání. Vlastní obrázky přes **+** se dál posílají jako běžné přílohy. Soukromé chaty zůstávají beze změny.
+Mezipaměť vložených GIFů z GIPHY je vázaná na místní profil, šifrovaná a společná pro soukromý i skupinový chat. Uchovává až 16 stažených obrázků po nejvýše 3 MiB. Kopie staré alespoň 7 dní se při dalším použití vyřadí. Přes **Nastavení → Úložiště → Vymazat mezipaměť GIFů** můžeš kopie smazat bez změny historie. Vlastní snímky obrazovky a místní soubory se do této mezipaměti nepřidávají.
 
-Do chráněného souboru `klipy.dpapi` se ukládá volba zapnutí a nejvýše 60 oblíbených identifikátorů. BitWave při přechodu ze starší verze zachová tyto volby, původní osobní klíč ignoruje a při dalším uložení ho odstraní. Dotazy ani média KLIPY se neukládají. V dočasné místnosti nelze měnit nastavení ani používat oblíbené položky.
+Staré zprávy s odkazem KLIPY zobrazují pouze typ média a případný popisek. Původní data v podepsané historii zůstávají beze změny. Aplikace se ke KLIPY nepřipojuje.
 
 ### Odpovědi, reakce a změny zpráv
 
@@ -841,7 +1037,7 @@ Zkratky platí také v jiných aplikacích a při skrytém okně BitWave. Při o
 1. Vyber **Vytvořit**, zadej přezdívku a případně název místnosti. Klikni na **Vytvořit místnost**.
 2. Klikni na **Kopírovat pozvánku** a celý kód pošli soukromě ostatním.
 3. Na druhém počítači zvol **Mám pozvánku**, vyplň jiné jméno a vlož pozvánku. Pro `bw2-` potřebuješ heslo a BitWave 0.54.0 nebo novější. Pro `bw1-` potřebuješ heslo a BitWave 0.53.0 nebo novější. U běžné pozvánky do místnosti s DHT potřebují účastníci BitWave 0.40.0 nebo novější. Každé spojení musí podporovat X25519MLKEM768. Pozvánky do místností s DHT zůstávají stejné. Starší pozvánku bez DHT lze dál otevřít ručně přes původní síť iroh, která může využít veřejný relay. Pro přechod na DHT založ novou místnost a jednou rozešli novou pozvánku.
-4. Zprávu odešleš pomocí **Ctrl + Enter**. **Připojit se k hovoru** zapne poslech. Mikrofon se zapíná samostatně. Zvuk nastavíš přes **Nastavení → Zvuk** i přímo u ovládání hovoru.
+4. Zprávu odešleš pomocí **Enter**. **Připojit se k hovoru** zapne poslech. Mikrofon se zapíná samostatně. Zvuk nastavíš přes **Nastavení → Zvuk** i přímo u ovládání hovoru.
 
 ## Zvuk hovoru
 
@@ -874,9 +1070,11 @@ Při zapnutém mikrofonu nebo testu BitWave vyhodnocuje signál před filtrací.
 
 - **Potlačit ozvěnu** používá jako referenci hlasy přehrávané aplikací BitWave a zvuk sdíleného okna, který posloucháš v aplikaci. Filtr se přizpůsobuje místnosti. Po zapnutí nebo přesunutí reproduktorů mu nech několik sekund. Pokud slyšíš vlastní hlas zpátky, měl by mít tuto volbu zapnutou především účastník, u kterého reproduktory hrají do mikrofonu.
 - **Potlačení ruchu** začíná na středním stupni. Pro čistou řeč se sluchátky vyzkoušej mírné potlačení. Silné potlačení pomáhá u stálého hluku, může však změnit barvu hlasu. Cizí řeč a náhlé údery nemusí zcela odstranit.
-- **AI · RNNoise** v části **Potlačení ruchu** spustí místní filtr přes knihovnu `nnnoiseless`. Filtr zpracuje dvě 10ms části při 48 kHz. Přenos hlasu zůstává na 16 kHz. K filtraci nepotřebuješ internet. Můžeš ji vyzkoušet v testu mikrofonu. Licenci najdeš v balíčku v souboru `media/nnnoiseless-COPYING.txt`.
+- **AI · RNNoise** v části **Potlačení ruchu** spustí místní filtr přes knihovnu `nnnoiseless`. Filtr zpracuje dvě 10ms části při 48 kHz. Mikrofon i potlačení ozvěny pracují přímo při 48 kHz. K filtraci nepotřebuješ internet. Můžeš ji vyzkoušet v testu mikrofonu. Licenci najdeš v balíčku v souboru `media/nnnoiseless-COPYING.txt`.
 - **Omezit hlasité špičky a lupnutí** zmírňuje jednotlivé impulzy a drží špičky mikrofonu přibližně pod −1,4 dBFS. Pokud zvuk zkresluje už při snímání, sniž vstupní citlivost ve Windows. Při souběhu několika hlasů se jejich součet omezuje i na výstupu.
-- Mikrofon používá 20ms pakety mono PCM 16 kHz. Převod vzorkovací frekvence zařízení probíhá přes SpeexDSP. Přehrávač má pro každý hlas vlastní vyrovnávací paměť s počáteční zásobou 40 ms a po výpadcích až 80 ms. Krátkou mezeru překlene útlumem konce předchozího paketu. Delší výpadek může být slyšet. Pro řazení paketů a rozpoznání duplicit aktualizuj obě strany na verzi 0.12.0. Starší odesílatelé používají pořadí příjmu.
+- Hlas i stereo zvuk používají samostatné 20ms snímky Opusu při 48 kHz. Hlas začíná s rezervou 40 ms a při nepravidelném příchodu paketů ji může zvednout až na 100 ms. Po ustálení přenosu se cíl postupně snižuje. Při změnách zásoby přehrávač upraví rychlost hlasu nejvýše o 1 %. U zvuku aplikace se bere v úvahu i místní prodleva videa.
+- FEC počítá chybějící hlasové snímky obnovené z opravné informace v následujícím paketu. PLC počítá náhrady odhadnuté dekodérem. Po dvou takových náhradách za sebou přehrávač při dalším výpadku počká na doplnění zásoby. Delší výpadky mohou být slyšet. Ukazatel přenosové rychlosti vychází z velikosti přijímaných snímků bez síťové režie.
+- Starší klienti přijímají mikrofon přes mono PCM 16 kHz a zvuk okna přes stereo PCM 48 kHz. Tato kompatibilita se týká zvuku. Pro sdílení videa AV1 aktualizuj obě strany alespoň na verzi 0.91.0.
 - Zpracování probíhá místně. Filtr mikrofonu nemění přenášenou stereo stopu sdílené aplikace. Zvuk jiných programů přehrávaných mimo BitWave není součástí reference. Při hlasitých reproduktorech nebo dlouhé prodlevě bezdrátového zařízení mohou pomoci sluchátka.
 
 Zdrojové soubory použité části [SpeexDSP 1.2.1](https://downloads.xiph.org/releases/speex/speexdsp-1.2.1.tar.gz) jsou ve složce vendor/speexdsp. Cargo je překládá pomocí build.rs a staticky připojuje k aplikaci. Licenční podmínky najdeš v souboru media/SpeexDSP-LICENSE.txt v distribučním balíčku a ve vendor/speexdsp/COPYING ve zdrojích. Testy zvuku lze spustit příkazem `cargo test --release --locked audio:: -- --nocapture`. Používají syntetické signály a nepotřebují mikrofon.
@@ -1008,7 +1206,7 @@ Plovoucí okno používá stejný dekódovaný obraz, pro HDR se zobrazí SDR n�
 
 | Volba | Možnosti | Výchozí |
 |---|---|---|
-| Rozlišení | Posuvník od 1080p do nativní výšky po 2 px, u menších oken automaticky | 1080p |
+| Rozlišení | 1080p, 1440p, 2160p, 2880p, 4320p a nativní velikost podle zdroje, u menších oken automaticky | 1080p |
 | Frekvence | 15, 24, 30, 45, 60 FPS | 60 FPS |
 | Datový tok videa | 0,5 až 100 Mb/s po 0,5 Mb/s | 8 Mb/s |
 
@@ -1018,7 +1216,7 @@ Plovoucí okno používá stejný dekódovaný obraz, pro HDR se zobrazí SDR n�
 
 **Rozměry přenosu.** Šířku aplikace spočítá podle poměru stran. Kvůli formátu 4:2:0 zaokrouhluje nativní liché rozměry dolů na sudé. Na širokoúhlém monitoru 3440 × 1440 tedy můžeš přenášet od 2580 × 1080 po 3440 × 1440. Vnitřní zarovnání enkodéru příjemce ořízne. Limit rozměru je 8192 px na každé straně a nejvýše 8192 × 4320 pixelů celkem. Ovladač může mít nižší limit.
 
-Pro 1440p při 60 FPS zkus 22 Mb/s, pro 4K při 60 FPS 45 Mb/s. Posuvníky jsou nezávislé. Uprav je i během vysílání přes **Kvalita videa**. Číslo FPS označuje cíl pro pohyblivý obsah. Skutečná frekvence závisí na zdroji, grafice a síti.
+Doporučený tok se mění se šířkou obrazu, výškou, FPS a barvami. Pro 3440 × 1440 při 60 FPS můžeš začít na 25 Mb/s. Posuvníky jsou nezávislé. Uprav je i během vysílání přes **Kvalita videa**. Číslo FPS označuje cíl pro pohyblivý obsah. Skutečná frekvence závisí na zdroji, grafice a síti.
 
 V části **Barvy** vyber režim pro celou místnost. Můžeš jej změnit také během sdílení.
 
@@ -1032,7 +1230,13 @@ Klientům s AV1 bez nového vyjednávání a při chybějící odpovědi po dvou
 
 HLG, dynamická HDR metadata a přenos metadat masteringového monitoru aplikace nepodporuje.
 
-- **Přizpůsobit datový tok síti** je ve výchozím stavu zapnuté. Při ztrátách paketů, růstu odezvy nebo zahlcení front se datový tok společného přenosu sníží. Po několika stabilních měřeních opět roste. Při přenosu přes dobrovolný uzel je automatický strop 24 Mb/s dělený počtem spojení přes tyto uzly. Ruční režim míří na nastavenou hodnotu. Změna cíle může způsobit krátkou prodlevu při obnovení enkodéru.
+- **Kvalita** je výchozí režim. U starších nastavení se vypnutá adaptace převádí na **Manuální**. Když přenos čtyři sekundy nedosahuje orientační hranice pro daný obraz a limit, režim Kvalita nejdřív snižuje FPS k 30. **Plynulost** snižuje nejdřív rozlišení a **Vyvážený** střídá oba kroky. V režimu **Manuální** síť nemění cíl ani formát. Pravidla pro zátěž GPU, možnosti zdroje a společná podpora AV1 platí samostatně.
+- Pro 60 FPS nabízí **Použít doporučení** orientačně 10 Mb/s pro 1080p, 18 Mb/s pro 2560 × 1440, 25 Mb/s pro 3440 × 1440, 36 Mb/s pro 4K SDR a 45 Mb/s pro 4K HDR. Tyto hodnoty nevyjadřují naměřenou rychlost internetu. Skutečný tok závisí na obsahu. Při přímém odesílání více příjemcům počítej i s počtem kopií obrazu.
+- **Obnova formátu** v režimu Kvalita nejdřív ověřuje vyšší rozlišení a v režimu Plynulost vyšší FPS. Před návratem musí být dostatek toku pro další stupeň. Malý počet vynechaných snímků při jinak zdravé GPU frontě už sám nevrací dobu čekání na začátek.
+- **Odesílání více lidem** zohledňuje dostupné ztrátové vzorky jednotlivých aktivních cest. Ztráty bez zaplněné fronty určí procentní rezervu z limitu. Tím se stejná míra ztrát neodečítá opakovaně od stále menšího cíle. Přetížený pomocník dostane menší část provozu. Při pokračujících hlášeních zkouší BitWave po menších krocích zvýšit tok až k limitu sníženému o rezervu.
+- Síťový regulátor vyhodnocuje každý nový vzorek pouze jednou. Menší potíže musí trvat dvě měření, silné ztráty nebo opakované výpadky odesílání mohou snížit cíl už po jednom. Mezi kroky jsou alespoň dvě sekundy. Růst odezvy sám nestačí. Při poklesu zátěže cíl po dvou stabilních vzorcích roste. Při změně spojení přes dobrovolný uzel se odhad obnoví. Na nehybné ploše přenos nezkouší vyšší rozpočet. V přehledu výkonu najdeš důvod změny a oddělené počty vynechání na GPU a v síťových frontách.
+- Když se všechny odesílací fronty současně plní, automatické režimy dočasně slučují vstupní snímky před kódováním. Manuální režim do tohoto omezení nevstupuje. Při návratu k vyššímu rozlišení může vysílač použít předchozí enkodér se shodnými rozměry, barvou a FPS. Uchová ho nejvýše 14 sekund při dostatku VRAM. Návrat vždy zahájí klíčovým snímkem.
+- **Hlášený příjem** v grafu odesílatele ukazuje dolní medián rychlosti u diváků. Každý posílá pouze zdroji číslo proudu, pořadí měření, délku intervalu a počty bajtů a snímků po ověření a seřazení před dekódováním. Zpoždění mezi měřeními může posunout špičky vůči odesílání. Chybějící údaje včetně starších klientů zůstávají prázdné.
 - **Živý náhled** ukazuje lokální obraz před kompresí v rozlišení do 640 × 360 při nejvýše 10 FPS. Vypneš ho tlačítkem **Skrýt náhled**. Pokud snímáš stejný monitor, na kterém máš otevřenou BitWave, může se obraz opakovat uvnitř sebe. Náhled skryj nebo sdílej jen okno.
 - **Celá obrazovka** otevře video příjemci v samostatném okně. Použít můžeš i F11. Dvojklik v přehrávači vedle chatu přepíná viditelnost panelu. Okno zavřeš přes Esc, F11, dvojklik nebo v SDR tlačítkem při horním okraji.
 - Kliknutím na údaj o kvalitě v záhlaví přehrávače otevřeš výkon videa. V běžném rozložení se pod ovládáním přibližně po sekundě obnovuje skutečné rozlišení, počet snímků za sekundu a datový tok komprimovaného videa bez zvuku a síťové režie. **Výstup** měří snímky předané do odesílací fronty. **Příjem** měří dekódované snímky. Frekvence displeje může být jiná. **RTT** je doba tam a zpět po síti. **Ztráty** jsou podíl ztracených odchozích paketů QUIC v měřicím intervalu. U více spojení se u každého ukazatele zobrazuje nejvyšší hodnota. Po najetí myší uvidíš i vynechané snímky a aktuální cíl nebo dekodér.
@@ -1056,17 +1260,37 @@ Diagnostika ukazuje kolísání příchodu snímků, dobu ve frontě a místní 
 
 Při ztrátě grafického zařízení se BitWave pokusí znovu vytvořit okno a napojit mediální modul na nový DirectX 12. Místnosti a zvukové služby zůstávají ve stejném procesu. Obnova sdílení vyžaduje stále platný původní zdroj, oprávnění vysílat a odemčenou relaci. Dvě obnovy za minutu jsou maximum. Přetrvávající selhání ovladače může vyžadovat nové spuštění.
 
+### Jak BitWave vyhodnocuje síťové cesty
+
+- Omezující GPU potřebuje k obnově 25 stabilních sekund, síť obvykle šest. Při potvrzeném příjmu všech diváků, volných frontách, nízkých ztrátách a dostatečném toku se síť může vrátit o stupeň výš už po čtyřech sekundách. Při měřeném zotavení cesty se snižování rozlišení odloží. Při dalším kroku se uplatní oba stropy. Úplné odpovědi o podpoře AV1 lze po dobu 60 sekund znovu použít pro ověřené kombinace rozlišení a barev, pokud se nezměnily rozměry zdroje, složení místnosti, připojení ani adaptér odesílatele.
+- Pokud všechny cesty opakovaně zapisují pomalu a současně se plní fronty nebo na žádné z nich nelze podle opakovaných měření přenést poslední klíčový snímek do 250 ms, může automatický režim přednostně snížit rozlišení na ověřených 1080p i při prioritě kvality. Nabídka pro GPU musí odpovídat skutečně dohodnuté barvě a snímkové frekvenci. V přímém přenosu se dvěma diváky může jeden z nich dostávat úsporný obraz. Větší místnosti jej mohou použít jen bez dostupné cesty přes pomocníka a mimo dobrovolný relay. Úsporná varianta se přepíná na společném klíčovém snímku.
+- Při poklesu automatického cíle pod polovinu nastaveného limitu a současně na nejvýše 4 Mb/s bere řízení komprese v úvahu i velikost jednotlivých klíčových snímků. Brání tak tomu, aby malé rozdílové snímky vyvolaly další nárůst objemu klíčových snímků. Doba přenosu má i nadále závislost na obsahu, stavu linek a výkonu zařízení.
+- Diagnostika QUIC zobrazuje nejvyšší podíl ztracených paketů na jednotlivých cestách s provozem. Počítá i další přenosy na stejném spojení. Pro řízení datového toku videa používá BitWave mezery v ověřeném pořadí snímků. Při zaplnění fronty zastupitelného pomocníka dostanou přednost dostupné cesty. Výpadky přímých kopií a nedostupnost všech cest zůstávají důvodem pro snížení toku.
+- Při méně než osmi snímcích za sekundu zůstává růst cíle opatrný. Mezi třemi a osmi FPS vyžaduje průběžný příjem u všech diváků a dokončené zápisy obrazu. Občasné opakování nehybné plochy cíl nezvyšuje. Pokud během intervalu upravíš nastavení, údaj o využití cíle se pro tento interval vynechá.
+- TCP relay může v jednom zápisu TLS poslat až osm již připravených paketů. Každý se stále účtuje samostatně do společného rozpočtu. Při opožděném probuzení lze v dalším kroku využít nejvýše 16 ms nevyčerpané kapacity.
+- Odhad kapacity porovnává nabídnuté video se zápisy do transportu, které místní odesílatel dokončil. Potvrzení příjmu ani volnou kapacitu přípojky takto zjistit nelze. Po třech průkazných vzorcích s nedostatečným odtokem se růst omezí. Samotný odhad může cíl snížit nejvýše o 20 % stropu. Po třech čistých vzorcích s dokončením alespoň 97 % nabídnutých bajtů může být obnova rychlejší.
+
 ### Testování výkonu
+
+Test **Změny kvality** v 1., 3., 5., 7. a 9. sekundě od začátku měření zadá na GPU kopii vzorků syntetické scény. Každý obsahuje 576 rozptýlených a 96 dalších oblastí o rozměru 8 × 8 pixelů. Srovnání rozlišuje světlé a tmavé pixely nápisu AV1 s tahy širokými jeden a dva pixely. Jde o kontrolu kontrastu na známém vzoru. Výsledky čte až po doběhnutí časomíry. JSON uvádí zvlášť zadané cíle a skutečné počty bajtů v jednotlivých sekundách.
+
+Pokud je dostupný lineární HDR výstup, test porovná jas ve stejných bodech textury scRGB ve formátu FP16 s předlohou před převodem do SDR. V JSON najdeš průměrnou absolutní odchylku jasu v nitech, nejvyšší jas vzorku a časové mezery mezi dekódovanými snímky při změně rozlišení. Samotný monitor se neměří.
+
+Volba **Vybrat vlastní PNG nebo JPEG** nahradí syntetickou scénu pohybem obrázku v měřítku 1:1 s opakováním na okrajích. Limit je 4096 pixelů na stranu, 12 Mpx a 64 MiB. Test předpokládá sRGB, pro HDR obrázek linearizuje. Vyhodnotí se 576 oblastí bez kontroly testovacího písma. Obrázek zůstane místní. Výsledek neobsahuje cestu ani pixely.
+
+Vývojářský test `hardware_av1_adaptive_mesh` běží 90 sekund. Tři místní klienti se spojí přes QUIC, odesílatel kóduje syntetické 4K SDR a oba příjemci dekódují AV1. Test střídá omezení zápisu na jednom a obou spojeních a ověří obnovu po jejich uvolnění. Zpoždění jednoho zápisu je omezeno na 250 ms. Formát se v tomto testu nemění, aby šel posoudit samotný síťový regulátor. Druhá varianta `hardware_av1_full_mesh_recovery` mění za stejné zátěže i FPS a rozlišení. Kontroluje návrat 4K60, rozměry u obou příjemců, počet dekódovaných snímků a nejdelší výpadek po zotavení.
 
 Místní testy jsou dostupné mimo hovor a sdílení. Nech okno otevřené na stránce Výkon videa. Přepnutí záložky nebo minimalizace test zruší. Krátké scénáře zabírají přibližně 26 sekund pro oba barevné režimy. **Zátěž GPU** přidává druhý převod ve 4K. **Omezená paměť GPU** simuluje signál nedostatku paměti pouze v testovacím kodéru. **Změny kvality** kombinují dva přechody rozlišení s úpravami toku. **Výdrž 30 minut** měří 15 minut SDR a 15 minut HDR. Tlačítko **Uložit JSON** zapisuje souhrn, sekundové vzorky a stav GPU do vybraného souboru.
 
 ### Datový tok a fronty GPU
 
-- V **Nastavení → Sdílení obrazovky** změň datový tok a během přenosu stiskni **Použít změny**. Volby místnosti mají dál přednost. Stejnou cestou mění cíl i volitelná adaptace na stav sítě. BitWave dokončí rozpracované snímky a upraví kvantizaci při dalším klíčovém snímku. U ovladače bez podpory změny řízení toku se v tomto bodě obnoví nativní kodér. Změny rozlišení, FPS nebo barev mohou vyžadovat nový kodér i na podporované kartě.
+- V **Nastavení → Sdílení obrazovky** změň datový tok a během přenosu stiskni **Použít změny**. Volby místnosti mají dál přednost. Stejnou cestou mění cíl i volitelná adaptace na stav sítě. BitWave vyhodnocuje velikost komprimovaných snímků a předává FFmpegu index kvantizace v režimu CQP. Když se index změní, aplikace dokončí rozpracované snímky a otevře nový kontext enkodéru na hranici skupiny snímků. Přechod může krátce ovlivnit plynulost.
 - Řízení kvality sleduje skutečný čas a velikost klíčových a navazujících snímků. Aktivita je odhad. U statické plochy dává přednost detailům, při náročném pohybu rychleji reaguje na překročení cíle. Vyšší QP znamená silnější kompresi. Jednotlivé snímky i krátké intervaly mohou cíl překročit.
 - **Nastavení → Výkon videa** platí pro celé zařízení. Automatické řízení dovolí 1–4 rozpracované snímky, nízká latence 1–2, vyvážený režim 2–3 a výkon 3–4. Při pomalém zpracování se fronta zkrátí. Prodlouží se až po sérii rychlých dokončení. Rozpracované snímky doběhnou.
 - Paměť ukazuje využití lokálního rozpočtu DXGI procesem BitWave. Při využití alespoň 90 % omezí BitWave frontu na jeden snímek a rychleji uvolňuje nevyužité prostředky. Při poklesu na 80 % nebo méně a krátkém ustálení se vrátí nastavený režim. Dostupnost údajů závisí na ovladači.
 - Kliknutím na statistiky videa otevřeš přehled přenosu. Porovnej mezery v časových značkách zdroje, převzetí snímků a dokončení videa. Při 60 FPS vychází běžný interval na 16,67 ms. Delší interval na statické ploše může znamenat, že se obraz nezměnil. Počítadla v podrobnostech GPU zahrnují i místní testy.
+- Graf uchovává posledních 60 měření v paměti od začátku aktuálního sdílení. Odhad kapacity vychází z dosaženého datového toku při dostatečném objemu videa a z podílu obsloužených bajtů jednotlivých cest za měřicí interval. Jde o orientační odhad pro video. Může jej ovlivnit jiný provoz na stejném spojení. Na statické ploše mohou údaje chybět. Graf neměří volnou kapacitu přípojky.
+- Po měření se z posledního dekódovaného snímku testu vyhodnotí 576 oblastí 8 × 8 pixelů. Srovnání RGB s původní scénou uvádí průměrnou absolutní odchylku na stupnici 0 až 255 a PSNR v decibelech. Vyšší PSNR znamená menší chybu na vzorku. U HDR se porovnává náhled převedený do SDR. Výsledek se týká vybraných pixelů, neurčuje čitelnost celého videa ani věrnost jasu HDR na monitoru. Měření se ukládá i do volitelného JSON protokolu.
 - **Standardní test 4K při 60 FPS** spouštěj mimo hovor a sdílení. Pro SDR 8 bitů a HDR 10 bitů měří po dvousekundovém zahřátí vždy deset sekund syntetického pohybu. Prochází GPU převodem, kódováním a dekódováním AV1. Nezachycuje plochu, mikrofon ani provoz sítě. Neověřuje fyzický monitor. Zavření stránky nebo zahájení hovoru či sdílení test zastaví.
 
 ### Cesta obrazu v aplikaci BitWave
@@ -1075,11 +1299,11 @@ Pro sdílení potřebuješ Windows 11 24H2 (sestavení 26100) nebo novější. P
 
 1. [Windows Graphics Capture](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture) předává snímky vybraného monitoru nebo okna jako textury D3D11 ve formátu RGBA16F. Pouze na vstupu je D3D11 kopíruje na stejném GPU do sdílené textury. D3D12 otevře její handle a počká na signál synchronizačního objektu. Vrstva D3D11On12 se nepoužívá.
 2. Výpočetní shader Direct3D 12 zachová poměr stran, použije plošný filtr a převede lineární scRGB na NV12 pro osm bitů nebo P010 pro deset bitů. Pro HDR používá převod primárních barev do BT.2020, přenosovou funkci PQ a omezený rozsah 4:2:0. Náhledy vznikají také na GPU.
-3. Vlastní enkodér používá [D3D12 Video Encode pro AV1](https://microsoft.github.io/DirectX-Specs/d3d/D3D12_Video_Encoding_AV1.html). Získá možnosti ovladače, vytvoří enkodér a jeho paměť a předává textury NV12 nebo P010 do EncodeFrame. CPU čte komprimovaná data a metadata, ze kterých sestaví hlavičky AV1 a zprávy pro přenos mezi účastníky. Datový tok je cílová hodnota. Aplikace upravuje kvantizaci podle velikosti snímků na hranicích skupin snímků.
-4. Vlastní parser v [media/parser.h](media/parser.h) přečte hlavičky OBU podle [specifikace AV1](https://aomediacodec.github.io/av1-spec/av1-spec.pdf), rozměry, nastavení filtrů, kvantizaci, reference a hranice dlaždic. [Dekodér](media/decode.h) ověří podporu konkrétního rozlišení, připraví parametry DXVA a předá komprimované dlaždice do [Direct3D 12 Video Decode](https://learn.microsoft.com/en-us/windows/win32/medfound/direct3d-12-video-overview) přes DecodeFrame na frontě VIDEO_DECODE. Po dokončení zkontroluje stav operace. Obraz i referenční snímky zůstávají v paměti GPU.
-5. Po dokončení dekódování shader převede NV12 nebo P010 do RGBA pro egui. Pro zobrazení HDR na vyžádání vytvoří lineární texturu RGBA16F. [Samostatné okno](media/hdr.h) předává tento obraz přes [DXGI ve formátu scRGB](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range) přímo z GPU. Po síti jde pouze komprimované video. Zvuk aplikace se přenáší samostatně jako stereo PCM 48 kHz, mikrofon jako mono PCM 16 kHz.
+3. [Enkodér](media/encode.h) předává GPU textury NV12 nebo P010 přes AVD3D12VAFrame do `av1_d3d12va` v libavcodec. FFmpeg vytváří celý komprimovaný proud AV1. Rozměry textury se zarovnávají na násobky 64 × 16, příjemce zobrazí jen původní viditelnou část.
+4. [Kontrola paketu](media/packet.c) používá čtečku OBU z téže revize FFmpeg. Ověří počet a pořadí částí jedné přenášené jednotky. [Dekodér](media/decode.h) předává paket dekodéru `av1` v libavcodec a vyžaduje hardwarový výstup D3D12VA. Kontroluje skutečné rozměry, profil, typ snímku, barevné parametry a formát textury.
+5. Po dokončení dekódování shader převede NV12 nebo P010 do RGBA pro egui. Pro zobrazení HDR na vyžádání vytvoří lineární texturu RGBA16F. [Samostatné okno](media/hdr.h) předává tento obraz přes [DXGI ve formátu scRGB](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/high-dynamic-range) přímo z GPU. Po síti jde pouze komprimované video. Zvuk aplikace se přenáší samostatně jako stereo Opus 48 kHz, mikrofon jako mono Opus 48 kHz.
 
-Příjem podporuje proud BitWave s profilem AV1 Main, 8 nebo 10 bitů, 4:2:0, BT.709 nebo BT.2020/PQ v omezeném rozsahu, s klíčovými a navazujícími snímky s jednou referencí. Každý paket obsahuje jednu časovou jednotku s jedním OBU snímku. Klíčové snímky obsahují i hlavičku sekvence. Při výpadku číslování kodeku, chybě dekódování nebo přeplnění přijímací fronty vyšle příjemce požadavek na nový klíčový snímek. U rámců přicházejících různými cestami nejprve nechá alespoň 45 ms na srovnání pořadí. Požadavky se slučují s odstupem 250 ms a platí jen pro aktuální vysílání. Periodické klíčové snímky přibližně po sekundě zůstávají zálohou. Libovolné soubory AV1 a vícevrstvé proudy aplikace nepřehraje.
+Příjem podporuje proud BitWave s profilem AV1 Main, 8 nebo 10 bitů, 4:2:0, BT.709 nebo BT.2020/PQ v omezeném rozsahu, s klíčovými a navazujícími snímky bez změny pořadí. Každý paket obsahuje jednu časovou jednotku s jedním snímkem. Rámec smí být v jednom OBU nebo rozdělen na hlavičku a skupiny dlaždic. Klíčové snímky obsahují i hlavičku sekvence. Při výpadku číslování kodeku, chybě dekódování nebo přeplnění přijímací fronty vyšle příjemce požadavek na nový klíčový snímek. U rámců přicházejících různými cestami nejprve nechá alespoň 45 ms na srovnání pořadí. Požadavky se slučují s odstupem 250 ms a platí jen pro aktuální vysílání. Periodické klíčové snímky přibližně po sekundě zůstávají zálohou. Libovolné soubory AV1 a vícevrstvé proudy aplikace nepřehraje.
 
 ### Paměť GPU v klidu
 
@@ -1089,11 +1313,11 @@ Při porovnávání verzí ve Správci úloh Windows sleduj vyhrazenou paměť G
 
 ### Asynchronní přenos
 
-Při běžném sdílení neblokuje BitWave CPU čekáním na dokončení příkazu GPU. Fronty COMPUTE, VIDEO_ENCODE, COPY, VIDEO_DECODE a DIRECT si předávají závislosti přes [synchronizační objekty D3D12](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-wait). Dokončení kopie výstupu nebo převodu obrazu ohlásí [událost](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-seteventoncompletion). Pracovní vlákno se probudí také při příchodu nového obrazu, síťových dat nebo při dosažení času dalšího snímku. Bez práce spí. Přenos AV1 i kontrola stavu dekódování používají trvale mapované buffery. CPU čte výsledek až po dokončení práce GPU. Při ukončení přenosu se prostředky uvolní po posledním použití na GPU.
+Enkodér běží na samostatném pracovním vlákně s omezenou frontou. FFmpeg může čekat na dokončení práce GPU. Vstupní textury mají vlastní synchronizační objekty, aby enkodér neposouval časovou osu zachytávání. Na příjmu čeká fronta pro zobrazení na dokončení dekódování. Další paket dostane FFmpeg po dokončení převodu předchozího obrazu, aby se předešlo souběžnému přístupu ke stejné referenční textuře.
 
 Enkodér a dekodér začínají se třemi místy ve frontě. Po překročení dvojnásobku časového rozpočtu klesne limit na dvě místa. Po 60 rychlých snímcích se zvýší o jedno až na čtyři. Při 60 FPS činí rozpočet 16,67 ms. Příjemce používá tento rozpočet i u pomalejšího zdroje. Časovač po zpoždění omezuje dohánění zameškaných snímků. Před kódováním má přednost poslední dostupný snímek. Dekodér zachovává pořadí referencí AV1. V režimu HDR přeskočí aplikace pokus o prezentaci, pokud by plná fronta DXGI zablokovala vlákno.
 
-Po najetí na statistiky videa uvidíš čas převodu a kopírování na GPU v mikrosekundách. Hodnoty ukazují poslední dokončený vzorek pro danou fázi v procesu. Nula může znamenat chybějící vzorek nebo nepodporované časové značky na kopírovací frontě. Doba zpracování v milisekundách zahrnuje čas od předání do kodeku po převzetí výsledku v aplikaci včetně front. Doba přenosu po síti se měří zvlášť. Údaj o obsazení počítá případy nedostupnosti prostředků GPU nebo prezentace od startu aplikace.
+Doba zpracování v milisekundách zahrnuje čas od předání do kodeku po převzetí výsledku v aplikaci včetně front. Doba přenosu po síti se měří zvlášť. Údaj o obsazení počítá případy nedostupnosti prostředků GPU nebo prezentace od startu aplikace.
 
 Velikost pracovních bufferů se řídí rozlišením, barevnou hloubkou a objemem dat. Síťová zpráva s videem má nadále strop 2 500 000 bajtů před obálkou distribuce. Pokud se snímek nevejde, aplikace zvýší kvantizaci a zkusí odeslat tentýž obraz jako nový klíčový snímek. Po dosažení limitu kvantizace vynechá příliš velký snímek a pokračuje klíčovým snímkem. Kvalita a frekvence mohou při velmi složitém obrazu přechodně klesnout.
 
@@ -1101,7 +1325,7 @@ Mezi texturami uvnitř GPU se data kopírují. Běžný přenos, zobrazení a n�
 
 ## BitWave Update Engine
 
-### Instalace a přechod na 0.89.0
+### Instalace a přechod na 0.96.5
 
 Spusť BitWave-win-Setup.exe. Volba **Pro můj účet** nabídne registrovanou cestu nebo výchozí složku %LOCALAPPDATA%\Programs\BitWave. **Přenosná kopie** přenáší jen program. Identita a historie zůstávají pod tvým účtem Windows. Instalátor hledá přenosnou verzi vedle sebe a ve výchozí přenosné složce. Další kopii vyber tlačítkem **Změnit…**. Každý režim si do zavření okna pamatuje svoji cestu. Průvodce převezme češtinu pro české a slovenské prostředí Windows, jinak angličtinu. Jazyk i motiv lze přepnout v záhlaví. Pohyb záře respektuje nastavení animací ve Windows. Na pozadí a při minimalizaci si záře nevyžaduje další snímky.
 
@@ -1123,9 +1347,19 @@ První kontrola proběhne po startu při dostupném spojení, další po šesti 
 
 1. Přetáhni `BitWave.bwupdate` do aplikace nebo v **Nastavení → Aktualizace** zvol **Vyhledat aktualizaci u členů**. Klient i spouštěč ověří oba podpisy, verzi, platformu, generaci profilu a otisk SHA-384 archivu. Instalátor ověřuje také vložený balíček.
 2. Změny klíčů schvalují alespoň dva ze tří držitelů kořenových klíčů. Podepsanou historii změn lze převzít od účastníků i samostatně přetažením `BitWave.bwkeys`. Po převzetí odvolání přestanou aktualizace podepsané starým klíčem procházet kontrolou, včetně dříve stažených balíčků. Odpojený počítač se o změně dozví až po doručení. Odvolání neodinstaluje již běžící kód.
-3. Po ukončení hovoru a sdílení zvol **Nainstalovat a restartovat**. Spouštěč ověří obsah a místo na disku, připraví složku ve `versions`, změní `current.json` a vyčká na potvrzení startu. Po neúspěšném startu může obnovit přesnou předchozí instalaci. Profil zůstává beze změny. Oprava vyžaduje vyšší číslo verze.
+3. Po ukončení hovoru a sdílení zvol **Nainstalovat a restartovat**. Klient zkouší nejnovější dostupné vydání jako první. Každý balíček obsahuje celého klienta, takže při přechodu z 1.0.0 na kompatibilní 3.0.0 nepotřebuješ 2.0.0. Spouštěč ověří soubory a místo na disku, připraví aktualizaci, přepne složky a vyčká na potvrzení startu.
 4. Pod účtem Windows zůstává v `%LOCALAPPDATA%\BitWaveUpdate` záznam o nejvyšší přijaté a instalované verzi i o generaci klíčů. Je společný pro přenosnou i instalovanou kopii se stejným základem důvěry. Odmítnut je starší balíček i změna již ověřeného obsahu stejné verze. Úplné smazání nebo vrácení stavu účtu ze zálohy tato ochrana nepokrývá.
 5. Běžné aktualizace mění klienta. Samotný spouštěč se dodává s instalátorem a ZIPem. Podrobnosti najdeš v repozitáři v [návodu pro vydavatele](docs/BUE.md).
+
+### Stálá cesta po aktualizaci
+
+Spouštěj `BitWave.exe` v hlavní složce. Zástupci a automatický start míří na tento spouštěč. Síť a vykreslování obsluhuje klient v `current\BitWave.exe`. Pro pravidlo firewallu nebo profil grafického ovladače s VSync vyber právě tohoto klienta. Při výchozí instalaci je v `%LOCALAPPDATA%\Programs\BitWave\current\BitWave.exe`. BitWave sám pravidla firewallu ani nastavení ovladače nemění.
+
+Pokud klient běží z `versions\<verze>`, spusť jednou nový instalátor ve stejném režimu a ve stejné složce. Při shodné verzi zvol opravu. Při změně cesty může Windows nebo ovladač vyžadovat nové potvrzení. Další aktualizace zachovají cestu, dokud nepřesuneš celou instalaci. Edici MSIX dál aktualizuje Microsoft Store.
+
+V `versions` zůstává poslední funkční verze. Pokud přepnutí přeruší výpadek napájení, znovu spusť hlavní `BitWave.exe`. Stav obnoví podle `current.json`. Při návratu ke starému klientovi, který ještě vyžaduje původní rozložení, se použije jeho původní cesta.
+
+Osobní profil zůstává v `%LOCALAPPDATA%\BitWave`. Starší nastavení se doplní při načtení. Před prvním uložením rozšířeného formátu se uloží záloha příslušného souboru, například `media.before-migration.json`. Návrat aplikace nevrací zpět historii zpráv.
 
 ### Oprava a návrat k funkční verzi
 
@@ -1137,15 +1371,30 @@ Spouštěč a klient rozlišují protokol enginu 1 a starší instalace. Klient 
 
 ## Sestavení pro vývojáře
 
-Potřebuješ Rust MSVC x64, Visual Studio Build Tools s C++ a Windows SDK 10.0.26100 nebo novější, PowerShell 7.2+. Pouze pro přechod ze starších instalací potřebuješ i .NET SDK a vpk 1.2.161.
+Potřebuješ Rust MSVC x64, Visual Studio Build Tools s C++, CMake a Windows SDK 10.0.26100 nebo novější, Git for Windows s Bash a PowerShell 7.2+. Pouze pro přechod ze starších instalací potřebuješ i .NET SDK a vpk 1.2.161. Knihovna libopus se sestavuje staticky v rámci Cargo. Pokud CMake není v PATH, nastav proměnnou `CMAKE` na úplnou cestu k `cmake.exe` z Visual Studia.
 
-Pro vydání s KLIPY ulož aplikační klíč platformy BitWave jako jeden řádek UTF-8 bez BOM do `%USERPROFILE%\.bitwave\klipy-app.key` mimo repozitář. Při sestavení lze zadat jinou absolutní cestu přes `BITWAVE_KLIPY_APP_KEY_FILE`. Klient zahrne hodnotu do spustitelného souboru, odkud ji lze získat. Použij pouze klíč určený k distribuci v klientovi. Změna vyžaduje nové sestavení a aktualizaci klientů. Bez konfigurace lze lokálně vyvíjet a testovat ostatní funkce. Před vytvořením balíčků ověří `tools/Publish.ps1` přítomnost klíče v klientovi offline pomocí `--verify-klipy`.
+### Hardwarové sdílení obrazovky
 
-V [KLIPY Partner Panelu](https://partner.klipy.com/) ponech vypnuté **Advertisements**. [Testovací limit 100 volání za hodinu](https://docs.klipy.com/getting-started) sdílí celá aplikace. Před veřejným vydáním požádej v panelu o produkční přístup. Funkčnost přístupu pro nový profil ověříš příkazem `cargo test --release --locked --bin bitwave klipy_live_catalog -- --ignored --nocapture`. Test kontaktuje KLIPY přímo a čerpá společný limit.
+V nastavení sdílení obrazovky vyber v řádku **Enkodér** možnost **Automaticky**, D3D12VA nebo enkodér aktivní grafické karty. Pro AV1 lze zvolit také CPU (8bitové SDR do 1080p při 30 FPS). VP8 a VP9 vždy používají CPU. Pokud ruční volba není dostupná, BitWave zkusí zálohu a předvolbu zachová. V nastavení místnosti v části Video lze základní volbu přepsat a tlačítkem Vrátit opět převzít.
+
+V automatickém režimu BitWave pro AV1, H.264 a H.265 porovná D3D12VA s enkodérem aktivního grafického adaptéru (NVIDIA NVENC, AMD AMF nebo Intel Quick Sync přes oneVPL). Při prvním použití režimu měří čas zpracování stejného klíčového snímku. Volbu si po dobu běhu pamatuje podle adaptéru, kodeku, rozměrů, FPS a barev. Při tlaku na videopaměť druhý enkodér pro porovnání neotvírá. Aktuální enkodér uvidíš během sdílení. V diagnostice lze otestovat jednotlivé adaptéry na umělém obrazu.
+
+Enkodéry používají sdílené textury na stejné GPU bez čtení pixelů procesorem. Přenos nepoužívá B-snímky. Adaptivní režim upravuje datový tok a podle potřeby omezuje FPS nebo rozlišení. Nejvyšší nabízená frekvence je 60 FPS. Pro 4K HDR je potřeba společná podpora AV1 nebo HEVC a 10bitového obrazu. H.264 přenáší 8bitové SDR.
+
+Při chybě enkodéru klient zkusí druhou hardwarovou cestu s novým klíčovým snímkem. Když nelze použít H.264 nebo HEVC, klienti mohou znovu dohodnout AV1. Záloha na CPU pro AV1 a příjem H.264 a HEVC je omezena na SDR do výšky 1080 px a šířky 4096 px, při dohodě nejvýše 30 FPS. DirectX 12 je dál potřeba pro zachycení a vykreslení.
+
+### Sdílení přes VP8 a VP9
+
+V nastavení videa nebo konkrétní místnosti vyber VP8 či VP9. Oba režimy používají 8bitové SDR do výšky 1080 px a 30 FPS (šířka nejvýše 4096 px). Odesílatel kóduje obraz na CPU přes libvpx. FFmpeg dekóduje VP8 na CPU. U VP9 nejdřív ověří podporu D3D12VA na vybraném adaptéru a při neúspěšném spuštění použije CPU. Pro zachycení a zobrazení zůstává potřeba DirectX 12. Pokud někdo v místnosti kodek nepotvrdí, klienti zkusí společný režim AV1.
+
+### Sestavení mediální knihovny
+
+Při prvním spuštění [Build-Media.ps1](media/Build-Media.ps1) stáhne [sestavovací skript](media/Build-FFmpeg.ps1) konkrétní revizi FFmpeg, GNU Make, hlavičky NVENC a AMF a zdroje oneVPL, ověří jejich SHA-256 a sestaví libavcodec a libavutil pro sdílení obrazovky. [Build-Vpx.ps1](media/Build-Vpx.ps1) stáhne a ověří libvpx 1.15.2 a sestaví oba enkodéry pomocí MSBuild a NASM. Další sestavení využijí `target/ffmpeg`. Přepínač `-Rebuild` vynutí nový překlad. Při distribuci přilož také vygenerovaný archiv `BitWave-FFmpeg.zip` se zdroji, objektovými soubory a [návodem k novému sestavení](media/RELINK.md).
 
 ```powershell
 cargo build --release --locked --bins
 ./media/Build-Media.ps1 -Destination target/release/media -TestParser
+./media/Verify-Kit.ps1 -Media target/release/media/BitWave.Media.dll
 cargo test --release --locked
 cargo test --release --locked hardware_ -- --ignored --nocapture
 ./tools/Video-Fixture.ps1 -Uhd
@@ -1178,9 +1427,9 @@ Pro samostatnou edici MSIX použij [postup pro Microsoft Store a zkušební bal�
 Po sestavení klienta, spouštěče, nástroje vydavatele a knihovny videa postupuj podle [správy vydavatelských klíčů](docs/BUE.md). Vydání vyžaduje aktuální veřejný soubor `.bwkeys` a soukromý klíč vydavatele chráněný Windows DPAPI. Klíče pro podepisování nikdy nepřibaluj k aplikaci.
 
 ```powershell
-./tools/Publish.ps1 -Target ./target -Releases ./Releases/0.89.0 -PrivateKey "$keys/publisher.dpapi" -KeyPolicy "$keys/1.bwkeys"
+./tools/Publish.ps1 -Target ./target -Releases ./Releases/0.96.5 -PrivateKey "$keys/publisher.dpapi" -KeyPolicy "$keys/1.bwkeys"
 cargo test --release --no-run --locked
-./tools/Verify-Release.ps1 -Release ./Releases/0.89.0 -TestBinary './target/release/deps/bitwave-<hash>.exe' -EngineTestBinary './target/release/deps/bitwave_engine-<hash>.exe' -Target ./target
+./tools/Verify-Release.ps1 -Release ./Releases/0.96.5 -Previous ./Releases/0.96.4 -TestBinary './target/release/deps/bitwave-<hash>.exe' -EngineTestBinary './target/release/deps/bitwave_engine-<hash>.exe' -Target ./target
 ```
 
 Doplň adresář klíčů `$keys`, platnou generaci a skutečnou cestu k testovacímu programu klienta. Parametr `-Previous` lze použít od druhého vydání formátu BUE2. Volitelné přepínače `-LegacyBridge -LegacyPrivateKey <cesta> -Vpk ./.tools/vpk.exe` slouží pouze pro samostatný přechodový balíček Velopacku. Starý veřejný klíč `src/publisher.bin` patří tomuto přechodu.
