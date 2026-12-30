@@ -1,4 +1,5 @@
 use super::{distribution::Distribution, *};
+use crate::audio::opus;
 use iroh::EndpointId;
 use std::collections::BTreeSet;
 use tokio::time::Instant;
@@ -82,6 +83,9 @@ enum Wire {
 #[path = "quality.rs"]
 mod quality;
 struct Peer {
+    opus: bool,
+    timed_media: bool,
+    last_clock: Option<Instant>,
     last_seen: Instant,
     quality: quality::LinkQuality,
     next_direct: Instant,
@@ -329,6 +333,8 @@ struct Mesh {
     distribution: Distribution,
     video_control: VideoControl,
     voice_seq: u16,
+    sound_seq: u16,
+    audio_encoders: opus::Senders,
     hub: Option<relay::Hub>,
     #[cfg(test)]
     blocked: BTreeSet<Id>,
@@ -569,6 +575,14 @@ impl Mesh {
         self.room.members.get_mut(&who).unwrap().av1 = profile.av1;
         self.room.members.get_mut(&who).unwrap().via = via;
         self.room.members.get_mut(&who).unwrap().volunteer = volunteer;
+        // Never allow buffered audio from a superseded connection to leak
+        // into a new peer session with a fresh sequence counter.
+        if self.peers.contains_key(&who) {
+            self.ui.mixer.stop_speaker(who);
+            if self.room.sharing == Some(who) {
+                self.ui.track.clear();
+            }
+        }
         let neighbors = self
             .peers
             .get(&who)
@@ -577,6 +591,9 @@ impl Mesh {
         self.peers.insert(
             who,
             Peer {
+                opus: false,
+                timed_media: false,
+                last_clock: None,
                 last_seen: Instant::now(),
                 quality: Default::default(),
                 next_direct: Instant::now() + Duration::from_secs(if upgrade { 90 } else { 20 }),
@@ -675,16 +692,32 @@ impl Mesh {
                     _ if !self.peers[&who].joined => {}
                     Packet::Audio(..) if media_blocked() || self.ui.media.borrow().locked => {}
                     Packet::Audio(tag, bytes) => {
-                        if bytes.len() == VOICE_BYTES {
-                            if self.room.members[&who].mic && self.room.members[&self.me].listening
-                            {
-                                // The QUIC connection authenticates the speaker. Legacy
-                                // clients send their id here and ignore the field on input.
-                                let seq = voice_sequence(who, tag);
-                                self.ui.mixer.push(who, seq, &bytes);
+                        // The authenticated connection identifies the speaker. The
+                        // encrypted tag carries only a per-stream sequence number.
+                        let voice =
+                            self.room.members[&who].mic && self.room.members[&self.me].listening;
+                        let sound = self.room.sharing == Some(who) && self.room.sound;
+                        let seq = voice_sequence(who, tag);
+                        match bytes.len() {
+                            opus::LEGACY if voice => self.ui.mixer.push_legacy(who, seq, &bytes),
+                            crate::app_sound::LEGACY if sound => self.ui.track.push(&bytes),
+                            2..=opus::MAX => {
+                                if let Some(n) = seq {
+                                    match bytes[0] {
+                                        opus::VOICE if voice => {
+                                            self.ui.mixer.push_opus(who, n, bytes)
+                                        }
+                                        opus::SOUND if sound => self.ui.track.push_opus(n, bytes),
+                                        // An authenticated datagram can arrive before
+                                        // the sender's capability on the control stream.
+                                        opus::TIMED_SOUND if sound => {
+                                            self.ui.track.push_opus(n, bytes)
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
-                        } else if self.room.sharing == Some(who) && self.room.sound {
-                            self.ui.track.push(&bytes);
+                            _ => {}
                         }
                     }
                     Packet::Video(source, frame) => self.video_in(who, source, frame),
@@ -749,9 +782,41 @@ impl Mesh {
             Wire::NameVote(token, ok) => self.name_vote(who, token, ok),
             Wire::FinishName(token, commit) => self.finish_name(who, token, commit),
             Wire::Roster(list) if list.is_empty() => match extra {
+                Some(Extension::Opus) => self.peers.get_mut(&who).unwrap().opus = true,
+                Some(Extension::TimedMedia) => self.peers.get_mut(&who).unwrap().timed_media = true,
+                Some(Extension::Clock(pulse)) => self.media_clock(who, pulse),
                 Some(Extension::Settings(record)) => self.receive_custom(who, record),
                 Some(Extension::Receipts(items)) => self.receive_receipts(who, items),
                 Some(Extension::Social(signal)) => self.receive_social(who, signal),
+                Some(Extension::Economy(stream))
+                    if self.room.sharing == Some(self.me)
+                        && self.distribution.stream == stream
+                        && self.peers[&who].joined =>
+                {
+                    self.peers.get_mut(&who).unwrap().quality.economy_support = Some(stream);
+                }
+                Some(Extension::VideoCursor(cursor))
+                    if self.room.sharing == Some(self.me)
+                        && self.distribution.stream == cursor.stream
+                        && self.peers[&who].joined =>
+                {
+                    self.peers
+                        .get_mut(&who)
+                        .unwrap()
+                        .quality
+                        .receive_cursor(cursor, self.distribution.sent_frames());
+                }
+                Some(Extension::Delivery(report))
+                    if self.room.sharing == Some(self.me)
+                        && self.distribution.stream == report.stream
+                        && self.peers[&who].joined =>
+                {
+                    self.peers
+                        .get_mut(&who)
+                        .unwrap()
+                        .quality
+                        .receive_delivery(report);
+                }
                 Some(Extension::Quality(report)) => {
                     self.peers.get_mut(&who).unwrap().quality.receive(report)
                 }
@@ -810,8 +875,18 @@ impl Mesh {
                     self.state();
                 }
             }
-            Wire::Probe(stream, nonce, offer) => self.probe_video(who, stream, nonce, offer),
-            Wire::Support(stream, nonce, caps) => self.video_support(who, stream, nonce, caps),
+            Wire::Probe(stream, nonce, mut offer) => {
+                if let Some(Extension::PreferCodec(kind)) = extra {
+                    offer.codec = kind;
+                }
+                self.probe_video(who, stream, nonce, offer)
+            }
+            Wire::Support(stream, nonce, mut caps) => {
+                if let Some(Extension::CodecRates(kind, rates)) = extra {
+                    caps.additional = Some((kind, rates));
+                }
+                self.video_support(who, stream, nonce, caps)
+            }
             Wire::Keyframe(stream) => self.refresh_video(who, stream),
             Wire::Reaction(data) => self.direct_reaction(who, data),
             Wire::Heads(ids) => self.graph_heads(who, ids, None),
@@ -836,7 +911,12 @@ impl Mesh {
             Wire::History(ids) => self.inventory(who, ids),
             Wire::Signed(raw) => self.direct_text(who, raw),
             Wire::Photo(hash) => self.photo_offer(who, hash),
-            Wire::Call(listening, mic) => self.apply(who, Action::Call { listening, mic }),
+            Wire::Call(listening, mic) => {
+                if !mic || !listening {
+                    self.ui.mixer.stop_speaker(who);
+                }
+                self.apply(who, Action::Call { listening, mic });
+            }
             Wire::Request(token, group) => self.request(who, token, group),
             Wire::Grant(token) => {
                 if let Some(proposal) = &mut self.proposal
@@ -947,6 +1027,7 @@ impl Mesh {
         self.commit();
     }
     fn commit(&mut self) {
+        self.audio_encoders.reset_sound();
         if media_blocked() || self.ui.media.borrow().locked {
             self.cancel("BitWave je uzamčený.");
             return;
@@ -1007,7 +1088,76 @@ impl Mesh {
             },
         );
     }
-    fn video_out(&mut self, frame: Frame) {
+    fn connected_helper(&self, peer: &Peer) -> bool {
+        peer.joined
+            && peer.neighbors.len() == self.peers.len()
+            && peer
+                .neighbors
+                .iter()
+                .all(|other| self.room.members.contains_key(other))
+    }
+    fn can_forward(&self, peer: &Peer) -> bool {
+        self.connected_helper(peer)
+            && peer.link.video.capacity() > 1
+            && peer.quality.available(self.distribution.stream)
+    }
+    // Reserve room for already submitted GPU work. Pacing before encode
+    // keeps the AV1 reference chain intact and only coalesces raw frames.
+    fn pace_video(&mut self, tick: bool) {
+        let blocked = self.peers.values().any(|p| p.joined)
+            && self.peers.values().all(|p| {
+                !p.joined
+                    || p.link.video.capacity() <= 3
+                    || (p.link.video.capacity() <= 5 && p.link.writes.load().writing)
+            });
+        // A few slow writes alone can be scheduler jitter. Require a
+        // backlog or a verified serialization risk for the last refresh.
+        if tick && blocked {
+            self.distribution.last_blocked = Some(Instant::now());
+        }
+        // Simulcast is direct per recipient. Never add those rates as
+        // if the viewers were forwarding a single striped rendition.
+        if tick
+            && !self
+                .peers
+                .values()
+                .any(|p| p.joined && p.quality.economy.active)
+        {
+            let routes = || {
+                self.peers
+                    .values()
+                    .filter(|p| p.joined)
+                    .map(|p| p.link.writes.load())
+            };
+            let drain = if self
+                .distribution
+                .last_blocked
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(180))
+                && routes().any(|q| q.writing)
+            {
+                routes().map(|q| q.urgent).sum::<Option<u32>>()
+            } else {
+                None
+            };
+            let risk = || {
+                let (at, bytes) = self.distribution.last_refresh?;
+                if at.elapsed() > Duration::from_millis(1500)
+                    || !self.peers.values().all(|p| self.connected_helper(p))
+                {
+                    return None;
+                }
+                super::flow::refresh_risk(routes(), bytes)
+            };
+            if let Some(kbps) = drain.or_else(risk).filter(|k| *k > 0 && *k <= 4000) {
+                self.ui.metrics.video.warn_congestion(kbps);
+            }
+        }
+        if tick && blocked {
+            self.distribution.paced_ticks = self.distribution.paced_ticks.saturating_add(1);
+        }
+        self.ui.metrics.video.set_backpressure(blocked);
+    }
+    fn video_out(&mut self, mut frame: Frame, mut low: Option<Frame>) {
         let current = *self.ui.media.borrow();
         let epoch = Some(current.lock_epoch);
         if current.locked
@@ -1015,87 +1165,207 @@ impl Mesh {
             || self.room.sharing != Some(self.me)
             || !self.peers.values().any(|p| p.joined)
             || !(6..=MAX_FRAME).contains(&frame.len())
-            || frame[4] & 2 == 0
         {
             return;
         }
-        let candidates: Vec<_> = self
+        let Ok((kind, color)) = crate::video::VideoCodec::parse(frame[4]) else {
+            return;
+        };
+        if kind != crate::video::VideoCodec::Av1 {
+            if frame.len() <= 9 {
+                return;
+            }
+            let size = (
+                u16::from_be_bytes([frame[5], frame[6]]) as u32,
+                u16::from_be_bytes([frame[7], frame[8]]) as u32,
+            );
+            if !self.confirmed_video_frame(kind, color, size) {
+                self.ui.metrics.video.force_key();
+                return;
+            }
+        }
+        // Relayed stripes must be byte-identical across mixed-version rooms.
+        if self.peers.values().any(|p| p.joined && !p.timed_media) {
+            crate::video::legacy_frame(&mut frame);
+            if let Some(small) = &mut low {
+                crate::video::legacy_frame(small);
+            }
+        }
+        // Switch only on a common refresh. All copies stay direct while
+        // peers use different reference chains. A missing companion can
+        // never be replaced by an inter frame from the other encoder.
+        let low = low.filter(|data| {
+            data.len() <= MAX_FRAME && data.len() > 9 && data.get(..5) == frame.get(..5)
+        });
+        if frame[4] & 1 != 0 {
+            // Only a successful striped enqueue below can arm the
+            // in-flight repair guard. Direct copies are independent.
+            self.distribution.last_refresh = None;
+            let ordinary = self
+                .peers
+                .values()
+                .any(|p| p.joined && !p.quality.economy.wanted);
+            for p in self.peers.values_mut() {
+                let tier = &mut p.quality.economy;
+                tier.active = ordinary && p.joined && tier.wanted && low.is_some();
+            }
+        }
+        if self
+            .peers
+            .values()
+            .any(|p| p.joined && p.quality.economy.active)
+        {
+            let signer = self.net.ep.secret_key();
+            let small: BTreeMap<_, _> = self
+                .peers
+                .iter()
+                .filter(|(_, p)| p.joined && p.quality.economy.active)
+                .filter_map(|(&id, _)| {
+                    Some((id, self.distribution.economy(signer, id, low.as_ref()?)))
+                })
+                .collect();
+            let normal = self.distribution.pack(signer, &frame, false);
+            for (&id, p) in &mut self.peers {
+                if !p.joined {
+                    continue;
+                }
+                let packet = if p.quality.economy.active {
+                    let Some(data) = small.get(&id) else {
+                        self.ui.metrics.video.force_key();
+                        continue;
+                    };
+                    data
+                } else {
+                    &normal
+                };
+                let sent = p
+                    .link
+                    .video
+                    .try_send((self.me, packet.clone(), epoch))
+                    .is_ok();
+                p.quality.video_attempt(sent, packet.len());
+                if !sent {
+                    self.ui.metrics.network_drop();
+                }
+            }
+            self.pace_video(false);
+            return;
+        }
+        let mut candidates: Vec<_> = self
             .peers
             .iter()
-            .filter(|(_, peer)| {
-                peer.joined
-                    && peer.neighbors.len() == self.peers.len()
-                    && peer
-                        .neighbors
-                        .iter()
-                        .all(|other| self.room.members.contains_key(other))
-                    && peer.link.video.capacity() > 0
-            })
+            .filter(|(_, peer)| self.can_forward(peer))
             .map(|(&id, peer)| (id, peer.quality.weight(self.distribution.stream)))
             .collect();
+        if candidates.len() > 1 {
+            let loads: BTreeMap<_, _> = candidates
+                .iter()
+                .map(|&(id, _)| (id, self.peers[&id].link.writes.load()))
+                .collect();
+            super::flow::prefer_ready(
+                &mut candidates,
+                |id| loads[&id],
+                frame[4] & 1 != 0,
+                frame.len(),
+            );
+        }
+        // If every uplink is backed up, do not multiply a large frame
+        // into one copy per viewer. A partial mesh still requires unicast.
+        if self.peers.len() > 1
+            && candidates.is_empty()
+            && self
+                .peers
+                .values()
+                .any(|p| self.connected_helper(p) && p.link.video.capacity() <= 1)
+            && let Some((&id, _)) = self
+                .peers
+                .iter()
+                .filter(|(_, p)| self.connected_helper(p))
+                .max_by_key(|(_, p)| p.link.video.capacity())
+        {
+            candidates.push((id, 1));
+        }
         if self.peers.len() > 1
             && let Some(who) = self.distribution.route(&candidates, frame.len())
         {
             let packet = self
                 .distribution
                 .pack(self.net.ep.secret_key(), &frame, true);
-            if self.peers[&who]
-                .link
-                .video
-                .try_send((self.me, packet, epoch))
-                .is_err()
-            {
-                self.ui.metrics.stage(crate::metrics::Stage::NetworkDrop);
-                self.ui.metrics.skip();
+            let peer = self
+                .peers
+                .get_mut(&who)
+                .expect("route selected from current peers");
+            let bytes = packet.len();
+            let sent = peer.link.video.try_send((self.me, packet, epoch)).is_ok();
+            peer.quality.route_attempt(sent, bytes);
+            if sent && frame[4] & 1 != 0 {
+                self.distribution.last_refresh = Some((Instant::now(), frame.len()));
+            }
+            if !sent {
+                self.ui.metrics.network_drop();
             }
         } else {
             let packet = self
                 .distribution
                 .pack(self.net.ep.secret_key(), &frame, false);
-            for peer in self.peers.values().filter(|p| p.joined) {
-                if peer
+            let bytes = packet.len();
+            for peer in self.peers.values_mut().filter(|p| p.joined) {
+                let sent = peer
                     .link
                     .video
                     .try_send((self.me, packet.clone(), epoch))
-                    .is_err()
-                {
-                    self.ui.metrics.stage(crate::metrics::Stage::NetworkDrop);
-                    self.ui.metrics.skip();
+                    .is_ok();
+                peer.quality.video_attempt(sent, bytes);
+                if !sent {
+                    self.ui.metrics.network_drop();
                 }
             }
         }
+        self.pace_video(false);
     }
     fn video_in(&mut self, from: Id, source: Id, packet: Frame) {
         if self.room.sharing != Some(source) || source == self.me {
             return;
         }
         let sender = self.peers[&source].address.id;
-        if !self.distribution.accept(sender, &packet) {
+        let accepted = if source == from {
+            self.distribution.accept_for(sender, &packet, Some(self.me))
+        } else {
+            self.distribution.accept(sender, &packet)
+        };
+        if !accepted {
             return;
         }
         if source == from && packet[0] == 1 {
-            for (&other, peer) in &self.peers {
+            let bytes = packet.len();
+            for (&other, peer) in &mut self.peers {
                 if other == source || !peer.joined {
                     continue;
                 }
-                if peer
+                let sent = peer
                     .link
                     .video
                     .try_send((source, packet.clone(), None))
-                    .is_ok()
-                {
-                    self.distribution.forwarded += packet.len() as u64;
-                } else {
-                    self.ui.metrics.stage(crate::metrics::Stage::NetworkDrop);
-                    self.ui.metrics.skip();
+                    .is_ok();
+                self.distribution.record_forward(sent, bytes);
+                peer.quality.video_attempt(sent, bytes);
+                if !sent {
+                    self.ui.metrics.network_drop();
                 }
             }
         }
+        let mut burst = false;
         while let Some(frame) = self.distribution.pop() {
             if media_blocked() || self.ui.media.borrow().locked {
                 continue;
             }
-            if self.ui.video.try_send((source, frame)).is_err() {
+            let result = if burst {
+                self.ui.video.enqueue((source, frame), true)
+            } else {
+                self.ui.video.try_send((source, frame))
+            };
+            burst = true;
+            if result.is_err() {
                 self.ui.metrics.stage(crate::metrics::Stage::DecodeDrop);
                 self.ui.metrics.skip();
                 self.ui.metrics.video.request_repair(source);
@@ -1240,12 +1510,19 @@ impl Mesh {
                 _ => {}
             },
             Input::Do(Action::Call { listening, mic }) => {
+                if !mic || !listening {
+                    self.audio_encoders.reset_voice();
+                }
+                if !listening {
+                    self.ui.mixer.clear();
+                }
                 self.apply(self.me, Action::Call { listening, mic });
                 self.all(Wire::Call(listening, mic));
             }
             Input::Do(Action::Share(true)) => self.propose(false),
             Input::Do(Action::ShareWithSound) => self.propose(true),
             Input::Do(Action::Share(false)) => {
+                self.audio_encoders.reset_sound();
                 if self.room.sharing == Some(self.me) {
                     self.all(Wire::Release(self.distribution.stream));
                     self.apply(self.me, Action::Share(false));
@@ -1256,24 +1533,64 @@ impl Mesh {
                 self.ui.mixer.observe(self.me, &p);
                 let tag = voice_tag(self.me, self.voice_seq);
                 self.voice_seq = self.voice_seq.wrapping_add(1);
+                let mut encoded = None;
+                let mut legacy = None;
                 for (&other, peer) in &mut self.peers {
                     if peer.joined && self.room.members[&other].listening {
-                        peer.link.voice(tag, &p);
+                        if peer.opus
+                            && let Some(data) = encoded
+                                .get_or_insert_with(|| self.audio_encoders.encode(&p, opus::VOICE))
+                                .as_deref()
+                        {
+                            peer.link.voice(tag, data);
+                        } else if let Some(data) = legacy
+                            .get_or_insert_with(|| self.audio_encoders.legacy(&p))
+                            .as_ref()
+                        {
+                            peer.link.voice(tag, data);
+                        }
                     }
                 }
             }
-            Input::Sound(p)
+            Input::Sound(p, captured)
                 if self.room.sharing == Some(self.me)
                     && self.room.sound
                     && p.len() == crate::app_sound::BYTES =>
             {
+                let tag = voice_tag(self.me, self.sound_seq);
+                self.sound_seq = self.sound_seq.wrapping_add(1);
+                let mut encoded = None;
+                let mut timed = None;
                 for peer in self.peers.values_mut().filter(|p| p.joined) {
-                    peer.link.voice(self.me, &p);
+                    if peer.opus
+                        && let Some(data) = encoded
+                            .get_or_insert_with(|| self.audio_encoders.encode(&p, opus::SOUND))
+                            .as_deref()
+                    {
+                        let data = if peer.timed_media {
+                            timed
+                                .get_or_insert_with(|| opus::with_timestamp(data, captured))
+                                .as_deref()
+                                .unwrap_or(data)
+                        } else {
+                            data
+                        };
+                        peer.link.voice(tag, data);
+                    } else {
+                        for packet in p.chunks_exact(crate::app_sound::LEGACY) {
+                            peer.link.voice(self.me, packet);
+                        }
+                    }
                 }
             }
-            Input::Screen(frame) => self.video_out(frame),
+            Input::Screen(frame) => self.video_out(frame, None),
+            Input::ScreenPair(frame, low) => self.video_out(frame, Some(low)),
             Input::UpdatePeers(reply) => {
                 let _ = reply.send(self.peers.values().map(|p| p.link.conn.clone()).collect());
+            }
+            #[cfg(test)]
+            Input::VideoBudget(id, kbps, strict) => {
+                *self.peers[&id].link.budget.lock().unwrap() = (kbps, strict);
             }
             #[cfg(test)]
             Input::Stats(tx) => {
@@ -1455,6 +1772,8 @@ pub(super) async fn run(
         distribution: Default::default(),
         video_control: Default::default(),
         voice_seq: 0,
+        sound_seq: 0,
+        audio_encoders: Default::default(),
     };
     // Publish locally even if every other replica is offline. The room secret
     // remains the invitation. A public lookup never carries room contents.
@@ -1525,6 +1844,7 @@ pub(super) async fn run(
     } else if !joining {
         mesh.publish()?;
     }
+    let video_events = mesh.ui.metrics.clone();
     let mut video_tick = tokio::time::interval(Duration::from_millis(16));
     video_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -1550,8 +1870,6 @@ pub(super) async fn run(
     }
     let (connected, active) = watch::channel(BTreeSet::new());
     let mut resume = None;
-    let mut last_forwarded = 0;
-    let mut last_skips = 0;
     let mut measured = Instant::now();
     let mut rotated = false;
     let mut applied = MediaIntent::default();
@@ -1654,7 +1972,8 @@ pub(super) async fn run(
                     other=>mesh.input(other),
                 }
             },
-            _=video_tick.tick(),if mesh.room.sharing.is_some()=> mesh.video_tick(),
+            _=video_tick.tick(),if mesh.room.sharing.is_some()=> mesh.video_tick(true),
+            _=video_events.video.changed.notified(),if mesh.room.sharing==Some(mesh.me)=>mesh.video_tick(false),
             Some(data)=rx.recv()=>mesh.incoming(data)?,
             _=tick.tick()=>{
                 mesh.expire_names();
@@ -1696,7 +2015,7 @@ pub(super) async fn run(
                 mesh.sync_history();
                 mesh.download();
                 if measured.elapsed()>=Duration::from_secs(1){
-                    mesh.sample_links(measured.elapsed(),&mut last_forwarded,&mut last_skips);
+                    mesh.sample_links(measured.elapsed());
                     measured=Instant::now();
                 }
                 if public_network{

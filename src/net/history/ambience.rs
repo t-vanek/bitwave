@@ -124,15 +124,34 @@ pub struct Personal {
     pub fps: Option<u32>,
     pub kbps: Option<u32>,
     pub color: Option<crate::video::Color>,
+    pub codec: Option<crate::video::VideoCodec>,
+    #[serde(default)]
+    pub encoder: Option<crate::video::EncoderChoice>,
     pub adaptive: Option<bool>,
+    pub rate_mode: Option<crate::metrics::RateMode>,
 }
 impl Personal {
+    pub fn mode_override(self) -> Option<crate::metrics::RateMode> {
+        match self.adaptive {
+            Some(false) => Some(crate::metrics::RateMode::Manual),
+            Some(true) => Some(self.rate_mode.unwrap_or_default()),
+            None => self.rate_mode,
+        }
+    }
+    pub fn set_mode_override(&mut self, mode: Option<crate::metrics::RateMode>) {
+        self.adaptive = mode.map(|v| v != crate::metrics::RateMode::Manual);
+        self.rate_mode = mode.filter(|v| *v != crate::metrics::RateMode::Manual);
+    }
     pub fn quality(self, mut base: crate::video::Quality) -> crate::video::Quality {
         base.height = self.height.unwrap_or(base.height);
         base.fps = self.fps.unwrap_or(base.fps);
         base.kbps = self.kbps.unwrap_or(base.kbps);
         base.color = self.color.unwrap_or(base.color);
-        base.adaptive = self.adaptive.unwrap_or(base.adaptive);
+        base.codec = self.codec.unwrap_or(base.codec);
+        base.encoder = self.encoder.unwrap_or(base.encoder);
+        if let Some(mode) = self.mode_override() {
+            base.set_mode(mode);
+        }
         base
     }
     fn valid(self) -> bool {

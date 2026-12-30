@@ -79,7 +79,7 @@ impl Target {
     }
 }
 
-pub fn sources() -> Vec<Source> {
+pub fn monitors() -> Vec<Source> {
     let primary = Monitor::primary().ok();
     let mut monitors = Monitor::enumerate().unwrap_or_default();
     if let Some(main) = primary
@@ -105,6 +105,11 @@ pub fn sources() -> Vec<Source> {
             target: Target::Display(monitor),
         });
     }
+    list
+}
+
+pub fn sources() -> Vec<Source> {
+    let mut list = monitors();
     for window in Window::enumerate().unwrap_or_default() {
         if let (Ok(pid), Ok(title)) = (window.process_id(), window.title())
             && !title.trim().is_empty()
@@ -122,13 +127,15 @@ pub fn sources() -> Vec<Source> {
 use crate::metrics::{Profile, Stage, priority, profile};
 use crate::video::adapt::Adaptation;
 
-type Latest = Arc<Mutex<Option<(Pixels, &'static str)>>>;
+type CapturePair<T> = (T, Option<T>, &'static str);
+type Latest = Arc<Mutex<Option<CapturePair<Pixels>>>>;
 type Pipe = (Latest, Arc<VideoControls>, thread::Thread);
 struct Grabber {
     pipe: Pipe,
     target: Target,
     last: Option<Instant>,
     filter: crate::av1::Filter,
+    economy_filter: Option<crate::av1::Filter>,
     last_preview: Option<Instant>,
     adaptation: Adaptation,
 }
@@ -141,6 +148,7 @@ impl GraphicsCaptureApiHandler for Grabber {
             target: ctx.flags.1,
             last: None,
             filter: Default::default(),
+            economy_filter: None,
             last_preview: None,
             adaptation: Adaptation::default(),
         })
@@ -155,12 +163,13 @@ impl GraphicsCaptureApiHandler for Grabber {
             return Ok(());
         }
         let now = Instant::now();
+        let captured = crate::metrics::clock::micros();
         self.pipe
             .1
             .metrics
             .capture(now, frame.timestamp()?.Duration);
         // Leave headroom for compositor jitter. The encoder sets the exact cadence.
-        let q = *self.pipe.1.quality.lock().unwrap();
+        let q = self.pipe.1.effective();
         let target = self.target;
         if target.minimized() {
             return Ok(());
@@ -183,14 +192,26 @@ impl GraphicsCaptureApiHandler for Grabber {
         };
         let metrics = &self.pipe.1.metrics;
         let pressure = crate::av1::memory_pressure();
-        let offer = self.adaptation.update(
+        let counters = metrics.snapshot();
+        let offer = self.adaptation.update_projected(
             now,
             base,
-            metrics.video.applied().flatten(),
+            (metrics.video.applied().flatten(), |candidate| {
+                metrics.video.forecast(candidate)
+            }),
             priority(),
-            metrics.snapshot(),
+            counters,
             pressure,
         );
+        let note = self.adaptation.note();
+        let busy = self.adaptation.gpu_limited();
+        let recovering = self.adaptation.gpu_recovering();
+        if counters.gpu_limited != busy
+            || counters.gpu_recovering != recovering
+            || counters.format_note != note
+        {
+            metrics.format_status(busy, recovering, note);
+        }
         let mut agreed = metrics.video.negotiate(offer);
         if offer != base && agreed == Some(None) {
             // A GPU may support the original 4K mode but not an intermediate
@@ -209,15 +230,42 @@ impl GraphicsCaptureApiHandler for Grabber {
                 now.saturating_duration_since(t)
                     >= self.adaptation.preview_period(profile(), pressure)
             });
-        let (pixels, image) = self.filter.process(frame, w, h, preview, q.color)?;
+        let (pixels, image) =
+            self.filter
+                .process(frame, w, h, preview, q.color, q.effects.picture as u32)?;
         if self.pipe.1.stopped() {
             control.stop();
             return Ok(());
         }
-        if let Some(pixels) = pixels {
+        if let Some(mut pixels) = pixels {
+            pixels.captured = Some(captured);
             let scale = if resize { "DX12" } else { "DX12 · 1:1" };
+            // The optional second conversion reads the same WGC picture.
+            // Only use a size and colour confirmed by the current survey.
+            let economy = Offer {
+                height: 1080,
+                ..mode
+            };
+            let small = if h > 1080
+                && (metrics.video.economy() > 0
+                    || metrics.video.encoding_economy.load(Ordering::Relaxed))
+                && !pressure
+                && !busy
+                && q.mode() != crate::metrics::RateMode::Manual
+                && metrics.video.forecast(economy) == Some(economy)
+            {
+                let (ew, eh) = economy.dimensions();
+                self.economy_filter
+                    .get_or_insert_with(Default::default)
+                    .process(frame, ew, eh, false, q.color, q.effects.picture as u32)
+                    .ok()
+                    .and_then(|p| p.0)
+            } else {
+                self.economy_filter = None;
+                None
+            };
             // One replaceable mailbox. Never queue stale unencoded desktop frames.
-            let replaced = self.pipe.0.lock().unwrap().replace((pixels, scale));
+            let replaced = self.pipe.0.lock().unwrap().replace((pixels, small, scale));
             if replaced.is_some() {
                 self.pipe.1.metrics.stage(Stage::Replaced);
             }
@@ -225,7 +273,7 @@ impl GraphicsCaptureApiHandler for Grabber {
             self.pipe.2.unpark();
         } else {
             self.pipe.1.metrics.stage(Stage::CaptureBusy);
-            self.pipe.1.metrics.skip();
+            self.pipe.1.metrics.gpu_skip();
         }
         // A slow local preview must never hold up the capture or the encoder.
         if let Some(image) = image {
@@ -282,13 +330,14 @@ impl AbsenceTimer {
 }
 
 pub struct VideoControls {
+    pub recording: crate::av1::recording::Recording,
     cancel: Arc<AtomicBool>,
     absence: Mutex<AbsenceTimer>,
     pub native: Mutex<Option<(u32, u32)>>,
     pub preview: Mutex<Option<crate::av1::Surface>>,
     pub preview_enabled: AtomicBool,
     metrics: Arc<crate::metrics::Metrics>,
-    quality: Mutex<Quality>,
+    quality: Mutex<(Quality, crate::display::Limits)>,
 }
 impl VideoControls {
     pub fn window_pause(&self, target: Target) -> Option<&'static str> {
@@ -307,9 +356,9 @@ impl VideoControls {
         if self.metrics.video.applied() == Some(None) && self.metrics.video.desired() == Some(offer)
         {
             return Some(if native.1 < crate::video::MIN_HEIGHT {
-                "Bez společného režimu AV1 · zvětši okno nebo aktualizujte BitWave"
+                "Bez společného režimu videa · zvětši okno nebo aktualizujte BitWave"
             } else {
-                "Bez společného režimu AV1 · změň velikost okna nebo kvalitu"
+                "Bez společného režimu videa · změň velikost okna nebo kvalitu"
             });
         }
         None
@@ -317,8 +366,14 @@ impl VideoControls {
     fn stopped(&self) -> bool {
         self.cancel.load(Ordering::Acquire) || crate::net::media_blocked()
     }
-    fn effective(&self) -> Quality {
-        *self.quality.lock().unwrap()
+    pub(crate) fn record_audio(&self, packet: &[u8], at: u64) {
+        if !self.stopped() && !self.metrics.video.suspended() {
+            self.recording.audio(packet, at);
+        }
+    }
+    pub(crate) fn effective(&self) -> Quality {
+        let (preferred, limits) = *self.quality.lock().unwrap();
+        limits.apply(preferred)
     }
 }
 pub struct Share {
@@ -330,6 +385,7 @@ impl Drop for Share {
     fn drop(&mut self) {
         self.video.cancel.store(true, Ordering::Release);
         self.worker.unpark();
+        self.video.recording.finish();
     }
 }
 impl Share {
@@ -340,7 +396,7 @@ impl Share {
         self.video.absence.lock().unwrap().expired
     }
     pub fn configure(&self, quality: Quality) {
-        *self.video.quality.lock().unwrap() = quality;
+        self.video.quality.lock().unwrap().0 = quality;
     }
     pub fn start(
         tx: Sender<Input>,
@@ -352,13 +408,14 @@ impl Share {
         let cancel = Arc::new(AtomicBool::new(false));
         let (report, errors) = mpsc::channel();
         let video = Arc::new(VideoControls {
+            recording: crate::av1::recording::Recording::new(sound && source.target.is_window()),
             cancel: cancel.clone(),
             absence: Mutex::default(),
             native: Mutex::new(None),
             metrics,
             preview: Mutex::new(None),
             preview_enabled: AtomicBool::new(true),
-            quality: Mutex::new(quality),
+            quality: Mutex::new((quality, Default::default())),
         });
         let prefs = video.clone();
         let worker = thread::spawn(move || {
@@ -439,6 +496,7 @@ impl Cadence {
 
 #[derive(Default)]
 struct CodecRecovery {
+    codec: Option<crate::video::VideoCodec>,
     last: Option<Instant>,
     previous: Option<Instant>,
 }
@@ -462,8 +520,18 @@ impl CodecRecovery {
         error: anyhow::Error,
     ) -> Result<()> {
         metrics.video_error();
-        metrics.skip();
+        metrics.gpu_skip();
+        if self.codec != Some(encoder.quality.codec) {
+            *self = Self {
+                codec: Some(encoder.quality.codec),
+                ..Default::default()
+            };
+        }
         if !self.allow(Instant::now()) {
+            if !crate::av1::device_lost() && metrics.video.fallback_to_av1(encoder.quality) {
+                encoder.reset();
+                return Ok(());
+            }
             return Err(error);
         }
         // Retire the entire failed reference chain. The next submission
@@ -485,15 +553,43 @@ fn capture(
     if prefs.stopped() {
         return Ok(());
     }
+    // Even in the tray, follow the selected display or the window's current
+    // monitor. No driver queries on the frame path. Dropping the sender on
+    // any exit wakes the watcher immediately.
+    let target = source.target;
+    let read = move || crate::display::Display::read(target, false).map(|d| d.limits);
+    prefs.quality.lock().unwrap().1 = read().unwrap_or_default();
+    let (_watch, done) = mpsc::channel::<()>();
+    let controls = Arc::downgrade(&prefs);
+    let _ = thread::Builder::new()
+        .name("display-watch".into())
+        .spawn(move || {
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                done.recv_timeout(Duration::from_secs(2))
+            {
+                let Some(video) = controls.upgrade() else {
+                    break;
+                };
+                if video.stopped() {
+                    break;
+                }
+                if let Some(limits) = read() {
+                    video.quality.lock().unwrap().1 = limits;
+                }
+            }
+        });
     let mut encoder = Compressor::new(prefs.effective())?;
+    let mut ladder = crate::video::ladder::Ladder::default();
     let frames: Latest = Default::default();
     let send = (frames.clone(), prefs.clone(), thread::current());
     let control = source.target.start::<Grabber>((send, source.target))?;
     if sound && let Target::Window(window, pid) = source.target {
         let audio = tx.clone();
+        let controls = prefs.clone();
         let stopped = cancel.clone();
         thread::spawn(move || {
-            if let Err(e) = crate::app_sound::record(window, pid, stopped.clone(), audio) {
+            if let Err(e) = crate::app_sound::record(window, pid, stopped.clone(), audio, &controls)
+            {
                 stopped.store(true, Ordering::Release);
                 let _ = report.send(format!(
                     "Zvuk aplikace není dostupný. Zkus sdílet bez zvuku. {e}"
@@ -504,13 +600,15 @@ fn capture(
     let mut last_key = Instant::now();
     let mut cadence = Cadence::new(last_key);
     let mut paused = false;
+    let mut last_stamped = None;
     let mut negotiating = None;
     let mut awaiting_frame = None;
-    let mut rate = crate::metrics::Rate::new(encoder.quality.kbps);
-    let mut cached: Option<(std::rc::Rc<Pixels>, &'static str)> = None;
+    let mut rate = crate::metrics::Rate::default();
+    let mut cached: Option<CapturePair<std::rc::Rc<Pixels>>> = None;
     let mut fresh = false;
     let mut repair = false;
     let mut recovery = CodecRecovery::default();
+    let mut timer = None;
     let result = (|| -> Result<()> {
         while !prefs.stopped() && !tx.is_closed() {
             if control.is_finished() {
@@ -539,38 +637,74 @@ fn capture(
                 );
             }
             paused = suspended || window_paused;
+            if paused {
+                timer = None;
+            } else {
+                timer.get_or_insert_with(crate::video::VideoTimer::start);
+            }
             loop {
-                let (packet, scale) = match encoder.poll(&prefs.metrics) {
+                if ladder.pending() {
+                    break;
+                }
+                let (mut packet, scale) = match encoder.poll(&prefs.metrics) {
                     Ok(Some(packet)) => packet,
                     Ok(None) => break,
                     Err(error) => {
+                        ladder.reset();
                         recovery.restart(&mut encoder, &prefs.metrics, error)?;
                         repair = true;
                         break;
                     }
                 };
+                let mut companion = ladder.take(&packet);
                 if window_paused || prefs.metrics.video.suspended() {
                     continue;
+                }
+                prefs.recording.video(
+                    &packet,
+                    encoder.quality.fps,
+                    crate::metrics::clock::micros(),
+                );
+                if let Some(t) = encoder.last_capture
+                    && last_stamped != Some(t)
+                    && crate::metrics::clock::micros().saturating_sub(t) < 500_000
+                    && packet.len() <= crate::net::MAX_FRAME - 8
+                    && companion
+                        .as_ref()
+                        .is_none_or(|f| f.len() <= crate::net::MAX_FRAME - 8)
+                {
+                    crate::video::stamp(&mut packet, t);
+                    last_stamped = Some(t);
+                    if let Some(low) = &mut companion {
+                        crate::video::stamp(low, t);
+                    }
                 }
                 let bytes = packet.len();
                 if bytes > 0
                     && !prefs.stopped()
-                    && tx.try_send(Input::Screen(packet.into())).is_ok()
+                    && tx
+                        .try_send(match companion {
+                            Some(low) => Input::ScreenPair(packet.into(), low.into()),
+                            None => Input::Screen(packet.into()),
+                        })
+                        .is_ok()
                 {
                     prefs
                         .metrics
                         .frame(encoder.dimensions(), bytes, encoder.quality.kbps, scale);
                 } else {
                     // A missing reference invalidates every packet queued behind it.
+                    ladder.reset();
                     encoder.reset();
                     repair = true;
                     if bytes > 0 {
-                        prefs.metrics.stage(Stage::NetworkDrop);
+                        prefs.metrics.stage(Stage::InputDrop);
                     }
                     prefs.metrics.skip();
                 }
             }
             if let Err(error) = encoder.arm() {
+                ladder.reset();
                 recovery.restart(&mut encoder, &prefs.metrics, error)?;
                 repair = true;
                 continue;
@@ -614,7 +748,7 @@ fn capture(
                         && prefs.metrics.video.applied() == Some(None) =>
                 {
                     bail!(
-                        "Nenalezen společný režim AV1 pro toto rozlišení. Ověř ovladače a podporu AV1."
+                        "Pro toto rozlišení se nepodařilo najít společný režim videa. Zkus jiný kodek nebo nižší rozlišení."
                     )
                 }
                 Some(None) | None => {
@@ -627,23 +761,30 @@ fn capture(
                 }
             };
             let mut quality = mode.apply(requested);
-            if quality.adaptive {
-                quality.kbps = rate.update(quality.kbps, prefs.metrics.snapshot(), Instant::now());
-            } else if encoder.quality.adaptive {
-                rate = crate::metrics::Rate::new(quality.kbps);
+            let counters = prefs.metrics.snapshot();
+            let status = rate.update(requested, mode, counters, Instant::now());
+            quality.kbps = status.target;
+            if counters.rate != status {
+                prefs.metrics.rate_status(status);
             }
+            if status.mode != crate::metrics::RateMode::Manual && prefs.metrics.video.paced() {
+                thread::park_timeout(Duration::from_millis(5));
+                continue;
+            }
+            encoder.limit_refresh(status, counters.link);
             let changed = encoder.format_changed(quality);
             repair |= prefs.metrics.video.take_key();
             // Windows can stop producing frames on a static desktop. Send a new
             // keyframe every second so newly joined viewers can see it too.
-            if let Some((pixels, scale)) = frames.lock().unwrap().take() {
+            if let Some((pixels, small, scale)) = frames.lock().unwrap().take() {
                 if fresh {
                     prefs.metrics.stage(Stage::Replaced);
                 }
-                cached = Some((std::rc::Rc::new(pixels), scale));
+                cached = Some((std::rc::Rc::new(pixels), small.map(std::rc::Rc::new), scale));
                 fresh = true;
             }
             let key = repair
+                || prefs.recording.take_key()
                 || changed
                 || (now.duration_since(last_key) >= Duration::from_secs(1)
                     && (fresh || cadence.idle(now, quality.period())));
@@ -651,7 +792,7 @@ fn capture(
                 thread::park_timeout(Duration::from_millis(12));
                 continue;
             }
-            let Some((raw, scale)) = &cached else {
+            let Some((raw, small, scale)) = &cached else {
                 ensure!(
                     awaiting_frame.get_or_insert(now).elapsed() < Duration::from_secs(6),
                     "Okno neposkytuje obraz. Zkus ho obnovit z minimalizace."
@@ -682,6 +823,7 @@ fn capture(
             let submitted = match encoder.submit(raw.clone(), key, scale) {
                 Ok(submitted) => submitted,
                 Err(error) => {
+                    ladder.reset();
                     recovery.restart(&mut encoder, &prefs.metrics, error)?;
                     repair = true;
                     continue;
@@ -693,6 +835,24 @@ fn capture(
                 thread::park_timeout(Duration::from_millis(10));
                 continue;
             }
+            // The scaling pass remains enabled through the last delta
+            // even if the request expires midway through the GOP.
+            let secondary = if raw.height <= 1080 {
+                Some(raw.clone())
+            } else {
+                small.clone()
+            };
+            ladder.submit(
+                secondary,
+                quality,
+                encoder.submitted_key(),
+                prefs.metrics.video.economy(),
+            );
+            prefs
+                .metrics
+                .video
+                .encoding_economy
+                .store(ladder.active(), Ordering::Relaxed);
             prefs
                 .metrics
                 .stage(if fresh { Stage::Fresh } else { Stage::Repeat });

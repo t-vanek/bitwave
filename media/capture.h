@@ -1,13 +1,47 @@
 #pragma once
 #include <memory>
 struct Capture : DeviceUser {
+    UINT effect = 0;
+    ComPtr<ID3D11Device> sourceDevice;
     ComPtr<ID3D11Device5> inputDevice;
     ComPtr<ID3D11DeviceContext4> inputContext;
     ComPtr<ID3D11Texture2D> staging;
     ComPtr<ID3D11Fence> sent;
     ComPtr<ID3D12Fence> ready;
     UINT64 tick = 0;
-    Tex shared, packed;
+    Tex shared, packed, sceneUpload;
+    // Local benchmark only. Upload one bounded raster before the timed loop.
+    // The WGC path never allocates a CPU staging buffer.
+    void scene(const uint8_t *rgba, UINT width, UINT height, UINT length) {
+        VALID(!inputDevice && !shared && !convert.cmd.tick && rgba &&
+              width && height && width <= 4096 && height <= 4096 &&
+              width * height <= 12000000 && length == width * height * 4);
+        sw = width;
+        sh = height;
+        const auto format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        shared = texture(sw, sh, format);
+        convert.view(shared.Get(), format, 0);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout = {};
+        auto d = shared->GetDesc();
+        UINT64 bytes = 0;
+        device->GetCopyableFootprints(&d, 0, 1, 0, &layout, nullptr, nullptr, &bytes);
+        VALID(bytes && bytes < UINT32_MAX);
+        D3D12_RESOURCE_DESC desc = {D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes, 1, 1, 1,
+                                    DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        sceneUpload = resource(desc, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD);
+        auto dst = mapped(sceneUpload.Get(), true);
+        for (UINT y = 0; y < sh; ++y)
+            memcpy(dst + layout.Footprint.RowPitch * y, rgba + 4 * sw * y, 4 * sw);
+        auto &cmd = convert.cmd;
+        D3D12_TEXTURE_COPY_LOCATION from = {sceneUpload.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+        from.PlacedFootprint = layout;
+        D3D12_TEXTURE_COPY_LOCATION to = {shared.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        cmd.begin();
+        cmd.transition(shared.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd.list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        cmd.transition(shared.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        cmd.submit();
+    }
     Compute convert, preview;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT planes[2] = {};
     const UINT color;
@@ -31,6 +65,16 @@ struct Capture : DeviceUser {
                   desc.ArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1);
             ComPtr<ID3D11Device> d;
             source->GetDevice(&d);
+            VALID(d);
+            ComPtr<IDXGIDevice> input;
+            ComPtr<IDXGIAdapter> adapter;
+            DXGI_ADAPTER_DESC gpu{};
+            CHECK(d.As(&input));
+            CHECK(input->GetAdapter(&adapter));
+            CHECK(adapter->GetDesc(&gpu));
+            const auto luid = device->GetAdapterLuid();
+            VALID(gpu.AdapterLuid.HighPart == luid.HighPart && gpu.AdapterLuid.LowPart == luid.LowPart);
+            sourceDevice = d;
             CHECK(d.As(&inputDevice));
             ComPtr<ID3D11DeviceContext> ctx;
             d->GetImmediateContext(&ctx);
@@ -75,6 +119,17 @@ struct Capture : DeviceUser {
             convert.raw(packed.Get(), (UINT)total);
         }
     }
+    Tex encoderTexture() const {
+        const UINT width=(w+63)&~63u, height=(h+15)&~15u;
+        D3D12_RESOURCE_DESC desc={D3D12_RESOURCE_DIMENSION_TEXTURE2D,0,width,height,1,1,
+            videoFormat(color),{1,0},D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        ComPtr<ID3D12Resource> image;
+        D3D12_HEAP_PROPERTIES heap={D3D12_HEAP_TYPE_DEFAULT};
+        if (SUCCEEDED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_SHARED,&desc,
+            D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&image)))) return image;
+        return texture(width,height,videoFormat(color));
+    }
     std::shared_ptr<Frame> next() {
         const UINT64 grace = vram::underPressure() ? 24 : 180;
         constexpr UINT count = Depth + 2;
@@ -99,15 +154,20 @@ struct Capture : DeviceUser {
                 return {};
             reusable = empty;
             pool[reusable] = std::make_shared<Frame>(
-                texture((w + 63) & ~63u, (h + 15) & ~15u, videoFormat(color)), w, h);
+                encoderTexture(), w, h);
         }
         lastUse[reusable] = sequence;
         return pool[reusable];
     }
     void submit(ID3D11Texture2D *source) {
+        VALID(source && sourceDevice);
+        ComPtr<ID3D11Device> owner;
+        source->GetDevice(&owner);
+        VALID(owner.Get() == sourceDevice.Get());
         D3D11_TEXTURE2D_DESC desc;
         source->GetDesc(&desc);
-        VALID(desc.Width == sw && desc.Height == sh);
+        VALID(desc.Width == sw && desc.Height == sh && desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+              desc.ArraySize == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1);
         // A single release fence covers both readers of this WGC texture.
         if (tick)
             CHECK(inputContext->Wait(sent.Get(), tick + 1));
@@ -128,7 +188,7 @@ struct Capture : DeviceUser {
             CHECK(c.queue->Wait(ready.Get(), tick));
         constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
         c.transition(packed.Get(), common, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        convert.dispatch(w, h, sw, sh, planes[0].Footprint.RowPitch, (UINT)planes[1].Offset, pattern, color);
+        convert.dispatch(w, h, sw, sh, planes[0].Footprint.RowPitch, (UINT)planes[1].Offset, pattern, color, effect);
         c.transition(packed.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         c.transition(dst->tex.Get(), common, D3D12_RESOURCE_STATE_COPY_DEST);
         for (UINT i = 0; i < 2; ++i) {
@@ -157,7 +217,7 @@ struct Capture : DeviceUser {
         c.begin();
         CHECK(c.queue->Wait(ready.Get(), tick));
         c.transition(preview.image.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        preview.dispatch(tw, th, sw, sh);
+        preview.dispatch(tw, th, sw, sh, 0, 0, 0, 0, effect);
         c.transition(preview.image.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         c.submit();
         return preview.image;
@@ -170,6 +230,13 @@ API Capture *oz_capture17(ID3D11Texture2D *source, UINT w, UINT h, UINT color) {
     } catch (...) {
         return nullptr;
     }
+}
+API int oz_benchmark_scene899(Capture *c, const uint8_t *rgba, UINT w, UINT h, UINT length) {
+    try {
+        VALID(c);
+        c->scene(rgba, w, h, length);
+        return 1;
+    } catch (...) { return 0; }
 }
 API void oz_drop_capture(Capture *c) { retire(c); }
 API void oz_drop_frame(Picture *p) { delete p; }
@@ -208,6 +275,7 @@ API Picture *oz_frame18(Capture *c, ID3D11Texture2D *source, UINT tw, UINT th, I
         return nullptr;
     }
 }
+API void bw_effect(Capture *c, UINT effect) { if (c && effect <= 3) c->effect = effect; }
 // Deterministic stress fixture; no desktop or window involved.
 API Picture *oz_noise18(UINT mode) {
     try {
@@ -216,48 +284,6 @@ API Picture *oz_noise18(UINT mode) {
         return new Picture(test->scale(3));
     } catch (...) {
         return nullptr;
-    }
-}
-API Encoder *oz_encoder17(UINT w, UINT h, UINT fps, UINT qp, UINT color) {
-    try {
-        return new Encoder((w + 63) & ~63u, (h + 15) & ~15u, fps, qp * 4, color);
-    } catch (...) {
-        return nullptr;
-    }
-}
-API int oz_reconfigure(Encoder *e, UINT qp) {
-    if (!e->canChange || qp < 1 || qp > 51)
-        return 0;
-    e->quant = {4 * qp, 4 * qp, 4 * qp};
-    e->seq.Flags = D3D12_VIDEO_ENCODER_SEQUENCE_CONTROL_FLAG_RATE_CONTROL_CHANGE;
-    ++vram::reconfigurations;
-    return 1;
-}
-API void oz_drop_encoder(Encoder *e) { retire(e); }
-API int oz_push19(Encoder *e, Picture *frame, int force, UINT growth) {
-    try {
-        VALID(e && frame && *frame && growth <= 6);
-        auto &pic = **frame;
-        VALID(e->res.Width == ((pic.w + 63) & ~63u) && e->res.Height == ((pic.h + 15) & ~15u));
-        VALID(pic.tex->GetDesc().Format == e->fmt);
-        if (!e->tail)
-            for (UINT i = 0; i < growth && e->capacity < (64u << 20); ++i)
-                e->capacity *= 2;
-        return e->push(*frame, force != 0);
-    } catch (...) {
-        return -1;
-    }
-}
-API int oz_pop19(Encoder *e, const uint8_t **out, int *key) {
-    try {
-        int n = e->pop(key);
-        if (n > 0)
-            *out = e->packet.data();
-        return n;
-    } catch (const Encoder::Oversize &) {
-        return -2;
-    } catch (...) {
-        return -1;
     }
 }
 API Picture *oz_retain19(Picture *frame) { return new (std::nothrow) Picture(*frame); }

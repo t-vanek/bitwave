@@ -92,7 +92,7 @@ impl GraphicsCaptureApiHandler for PreviewCapture {
         self.last = Some((now, size));
         let (_, Some(image)) = self
             .filter
-            .process(frame, 0, 0, true, crate::video::Color::Sdr8)?
+            .process(frame, 0, 0, true, crate::video::Color::Sdr8, 0)?
         else {
             return Ok(());
         };

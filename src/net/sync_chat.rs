@@ -132,6 +132,11 @@ impl Mesh {
     pub(super) fn start_chat(&mut self, who: Id) {
         let peer = self.peers.get_mut(&who).unwrap();
         peer.joined = true;
+        // Unknown optional tails on an empty roster are ignored by legacy peers.
+        peer.link
+            .control_with(Wire::Roster(Vec::new()), Some(Extension::Opus));
+        peer.link
+            .control_with(Wire::Roster(Vec::new()), Some(Extension::TimedMedia));
         peer.chat.enabled = true;
         peer.chat.paged = true;
         peer.chat.sync.ranges = true;

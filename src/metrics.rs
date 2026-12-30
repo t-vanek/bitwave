@@ -1,24 +1,73 @@
+mod bitrate;
+pub(crate) mod clock;
+pub use bitrate::{Rate, RateMode, RateStatus, guide};
 mod profiles;
 mod timing;
+mod trial;
+pub(crate) use profiles::PREPARE_ENCODER;
 pub use profiles::{Priority, Profile, priority, profile};
 pub use timing::{QueueMode, Report, Stage, queue_bounds};
 
-use std::{
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::{sync::Mutex, time::Duration};
 
 #[derive(Default, Clone, Copy)]
 pub struct LinkSample {
+    pub unsupported_video: u32,
+    pub unconfirmed_video: u32,
+    pub legacy_timing: u32,
+    pub voice_yields: u64,
     pub rtt_ms: Option<u64>,
     pub loss: Option<f32>,
     pub busy: bool,
     pub volunteer: bool,
     pub relay_fanout: u32,
+    pub relay_generation: u64,
+    pub relay_written: u64,
+    pub relay_offered: u64,
+    pub receivers: u32,
+    pub viewers: u32,
+    pub received_kbps: Option<u32>,
+    pub received_fps: Option<u32>,
+    pub min_received_kbps: Option<u32>,
+    pub min_received_fps: Option<u32>,
+    pub paced_ticks: u32,
+    pub slow_write_kbps: Option<u32>,
+    pub economy_viewers: u32,
+    pub total_video_kbps: u32,
+    pub economy_drops: u64,
     pub downstream: bool,
+    pub network_drops: u64,
+    pub video_loss: Option<f32>,
+    pub expected_frames: u64,
+    pub skipped_frames: u64,
+    pub coverage_viewers: u32,
+    pub affected_viewers: u32,
+    pub viewer_generation: u64,
+    pub isolated_paths: u32,
+    pub active_paths: u32,
+    pub strained_paths: u32,
+    pub measured_paths: u32,
+    pub offered_bytes: u64,
+    pub served_bytes: u64,
+    pub delay_rising: bool,
+    pub queue_delay: bool,
+}
+impl LinkSample {
+    pub fn complete_video_feedback(self) -> bool {
+        self.viewers > 0
+            && self.receivers == self.viewers
+            && self.coverage_viewers == self.viewers
+            && self.video_loss.is_some_and(|loss| loss < 1.)
+            && self.min_received_fps.is_some_and(|fps| fps >= 8)
+            && self.min_received_kbps.is_some_and(|kbps| kbps >= 200)
+    }
+    pub fn backlogged(self) -> bool {
+        self.busy || self.network_drops > 0 || self.paced_ticks >= 6
+    }
 }
 #[derive(Default, Clone, Copy)]
 pub struct Counters {
+    pub emergency: Option<u32>,
     pub frames: u64,
     pub in_flight: usize,
     pub limit: usize,
@@ -27,6 +76,7 @@ pub struct Counters {
     pub jitter_us: u64,
     pub receive_limit: usize,
     pub received_to_ui_us: u64,
+    pub capture_to_ui: Option<(u64, u64)>,
     pub audio_target_ms: u32,
     pub bytes: u64,
     pub skipped: u64,
@@ -36,6 +86,12 @@ pub struct Counters {
     pub scale: &'static str,
     pub link: LinkSample,
     pub network_tick: u64,
+    pub rate: RateStatus,
+    pub network_drops: u64,
+    pub gpu_skips: u64,
+    pub gpu_limited: bool,
+    pub gpu_recovering: bool,
+    pub format_note: &'static str,
 }
 
 #[derive(Clone)]
@@ -49,22 +105,32 @@ pub struct Edge {
 }
 #[derive(Default)]
 pub struct Metrics {
+    pub encoder_backend: std::sync::atomic::AtomicU32,
+    pub(crate) clock: Mutex<clock::Clock>,
+    pub(crate) trial: trial::Trial,
     #[cfg(test)]
     pub simulate_slow_direct: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub trace: crate::live_tests::FrameTrace,
+    #[cfg(test)]
+    pub probe_request: Mutex<Option<(u64, usize)>>,
+    #[cfg(test)]
+    pub network_probes: Mutex<crate::av1::benchmark::NetworkProbes>,
     pub hdr_requested: std::sync::atomic::AtomicBool,
     pub video_epoch: std::sync::atomic::AtomicU64,
     pub mapping: Mutex<String>,
     pub topology: Mutex<Vec<Edge>>,
     timing: Mutex<timing::Timeline>,
     state: Mutex<Counters>,
+    history: Mutex<std::collections::VecDeque<(u64, RateStatus)>>,
     pub video: crate::video::negotiation::Shared,
 }
 
 impl Metrics {
     pub fn snapshot(&self) -> Counters {
-        *self.state.lock().unwrap()
+        let mut sample = *self.state.lock().unwrap();
+        sample.emergency = self.video.emergency();
+        sample
     }
     pub fn receive_wait(&self, wait: Duration, jitter: Duration, limit: usize) {
         let mut s = self.state.lock().unwrap();
@@ -72,16 +138,21 @@ impl Metrics {
         s.jitter_us = jitter.as_micros() as u64;
         s.receive_limit = limit;
     }
-    pub fn handed_to_ui(&self, age: Duration, audio_target_ms: u32) {
+    pub fn handed_to_ui(&self, age: Duration, audio_target_ms: u32, captured: Option<u64>) {
+        let delay = captured.and_then(|t| self.clock.lock().unwrap().latency(t, clock::micros()));
         self.stage(Stage::Presented);
         let mut s = self.state.lock().unwrap();
         s.received_to_ui_us = age.as_micros() as u64;
+        s.capture_to_ui = delay;
         s.audio_target_ms = audio_target_ms;
     }
     pub fn new_stream(&self) {
+        *self.clock.lock().unwrap() = Default::default();
+        self.trial.stop();
         self.hdr_requested
             .store(false, std::sync::atomic::Ordering::Release);
         *self.timing.lock().unwrap() = Default::default();
+        self.history.lock().unwrap().clear();
         let mut s = self.state.lock().unwrap();
         *s = Counters {
             link: s.link,
@@ -98,6 +169,9 @@ impl Metrics {
         s.size = size;
         s.target = target;
         s.scale = scale;
+        let current = *s;
+        drop(s);
+        self.trial.frame(current, bytes);
     }
     pub fn pipeline(&self, in_flight: usize, limit: usize, elapsed: Duration) {
         let mut s = self.state.lock().unwrap();
@@ -108,6 +182,43 @@ impl Metrics {
     pub fn video_error(&self) {
         self.state.lock().unwrap().video_error = true;
     }
+    pub fn gpu_skip(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.skipped += 1;
+        s.gpu_skips += 1;
+    }
+    pub fn network_drop(&self) {
+        self.stage(Stage::NetworkDrop);
+        let mut s = self.state.lock().unwrap();
+        s.skipped += 1;
+        s.network_drops += 1;
+    }
+    pub fn rate_status(&self, status: RateStatus) {
+        self.state.lock().unwrap().rate = status;
+        let tick = status.tick;
+        let mut history = self.history.lock().unwrap();
+        if history.back().is_some_and(|(t, _)| *t == tick) {
+            history.pop_back();
+        }
+        if history.len() >= 60 {
+            history.pop_front();
+        }
+        history.push_back((tick, status));
+    }
+    pub fn rate_history(&self) -> Vec<RateStatus> {
+        self.history
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, r)| *r)
+            .collect()
+    }
+    pub fn format_status(&self, limited: bool, recovering: bool, note: &'static str) {
+        let mut s = self.state.lock().unwrap();
+        s.gpu_limited = limited;
+        s.gpu_recovering = recovering;
+        s.format_note = note;
+    }
     pub fn skip(&self) {
         self.state.lock().unwrap().skipped += 1;
     }
@@ -116,120 +227,4 @@ impl Metrics {
         s.network_tick += 1;
         s.link = sample;
     }
-}
-
-// One shared encoder for all viewers. Allow enough time for a new GOP to
-// settle before another rate change. The manual setting is always the ceiling.
-pub struct Rate {
-    limit: u32,
-    current: u32,
-    last: u64,
-    healthy: u32,
-    bad: u32,
-    last_change: Instant,
-    baseline: Option<u64>,
-}
-impl Rate {
-    pub fn new(limit: u32) -> Self {
-        Self {
-            limit,
-            current: limit,
-            last: 0,
-            healthy: 0,
-            bad: 0,
-            last_change: Instant::now(),
-            baseline: None,
-        }
-    }
-    pub fn update(&mut self, limit: u32, s: Counters, now: Instant) -> u32 {
-        if self.limit != limit {
-            *self = Self::new(limit);
-        }
-        let cap = if s.link.volunteer {
-            limit.min((24_000 / s.link.relay_fanout.max(1)).max(500))
-        } else {
-            limit
-        };
-        self.current = self.current.min(cap);
-        if self.last != s.network_tick {
-            self.last = s.network_tick;
-            let rtt = s.link.rtt_ms.unwrap_or_default();
-            if rtt > 0 {
-                self.baseline = Some(self.baseline.map_or(rtt, |v| v.min(rtt)));
-            }
-            let congested = s.link.busy
-                || s.link.downstream
-                || s.link.loss.is_some_and(|v| v >= 2.)
-                || self.baseline.is_some_and(|v| rtt > v * 2 + 45);
-            if congested {
-                self.bad += 1;
-                self.healthy = 0;
-            } else {
-                self.bad = 0;
-                if s.link.loss.is_some_and(|v| v < 0.5) {
-                    self.healthy += 1;
-                } else {
-                    self.healthy = 0;
-                }
-            }
-            if now.saturating_duration_since(self.last_change) >= Duration::from_secs(3) {
-                let old = self.current;
-                if self.bad >= 2 || s.link.busy {
-                    self.current = (old * 7 / 10).max(500);
-                } else if self.healthy >= 6 {
-                    self.current = (old + (old / 6).max(500)).min(cap);
-                }
-                if self.current != old {
-                    self.last_change = now;
-                    self.healthy = 0;
-                    self.bad = 0;
-                }
-            }
-        }
-        self.current
-    }
-}
-#[test]
-fn rate_responds_to_congestion_then_recovers() {
-    let mut r = Rate::new(50000);
-    let start = Instant::now();
-    let mut s = Counters::default();
-    s.link.loss = Some(4.);
-    for n in 1..=4 {
-        s.network_tick = n;
-        r.update(50000, s, start + Duration::from_secs(n));
-    }
-    assert_eq!(r.current, 35000);
-    s.link.loss = Some(0.);
-    for n in 5..=26 {
-        s.network_tick = n;
-        r.update(50000, s, start + Duration::from_secs(n));
-    }
-    assert_eq!(r.current, 50000);
-    s.link.volunteer = true;
-    assert_eq!(r.update(50000, s, start), 24000);
-    assert_eq!(r.update(500, s, start), 500);
-}
-
-#[test]
-fn relay_budget_and_remote_congestion() {
-    let mut r = Rate::new(50000);
-    let mut s = Counters::default();
-    s.link.volunteer = true;
-    s.link.relay_fanout = 3;
-    let start = Instant::now();
-    assert_eq!(r.update(50000, s, start), 8000);
-    s.link.downstream = true;
-    for n in 1..=4 {
-        s.network_tick = n;
-        r.update(50000, s, start + Duration::from_secs(n));
-    }
-    assert_eq!(r.current, 5600);
-    s.link.downstream = false;
-    s.link.loss = Some(0.);
-    for n in 5..=28 {
-        s.network_tick = n;
-        r.update(50000, s, start + Duration::from_secs(n));
-    }
-    assert_eq!(r.current, 8000);
 }

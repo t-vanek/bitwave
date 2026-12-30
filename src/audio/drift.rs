@@ -40,8 +40,9 @@ impl Soundscape {
         }
     }
 }
-// Signed little-endian 16-bit mono at the mixer's native rate.
-const BYTES: usize = 18 * RATE as usize * 2;
+// The original assets are 16 kHz. Interpolate on the 48 kHz mixer clock.
+const SAMPLES: usize = 18 * 16_000;
+const BYTES: usize = SAMPLES * 2;
 static LOOPS: [&[u8; BYTES]; 8] = [
     include_bytes!("drift.pcm"),
     include_bytes!("rainfall.pcm"),
@@ -58,6 +59,7 @@ const FADE_OUT: usize = RATE as usize * 120 / 1000;
 const FADE_IN: usize = RATE as usize * 1200 / 1000;
 
 pub struct Ambient {
+    pub(crate) level: Fader,
     origin: Instant,
     choice: AtomicU16,
     blocked: AtomicBool,
@@ -68,6 +70,7 @@ impl Default for Ambient {
     fn default() -> Self {
         Self {
             origin: Instant::now(),
+            level: Fader::default(),
             choice: AtomicU16::new(0),
             blocked: AtomicBool::new(false),
             sharing: AtomicBool::new(false),
@@ -110,7 +113,7 @@ impl Ambient {
         {
             0.
         } else {
-            f32::from(volume) / 100.
+            f32::from(volume) / 100. * self.level.gain()
         };
         (usize::from(choice >> 8), level)
     }
@@ -159,7 +162,10 @@ impl Loop {
     }
     fn sample(&self, index: usize) -> f32 {
         let pcm = LOOPS[index];
-        f32::from(i16::from_le_bytes([pcm[self.cursor], pcm[self.cursor + 1]])) / 32768.
+        let at = |i: usize| f32::from(i16::from_le_bytes([pcm[2 * i], pcm[2 * i + 1]]));
+        let i = self.cursor / 3;
+        let a = at(i);
+        (a + (at((i + 1) % SAMPLES) - a) * (self.cursor % 3) as f32 / 3.) / 32768.
     }
     fn render(&mut self, dst: &mut Block, target: f32) {
         if self.target != target {
@@ -200,7 +206,7 @@ impl Loop {
             } else {
                 self.sample(self.selected)
             };
-            self.cursor = (self.cursor + 2) % BYTES;
+            self.cursor = (self.cursor + 1) % (SAMPLES * 3);
             *sample = (*sample + self.gain * value).clamp(-0.99, 0.99);
         }
     }
@@ -365,7 +371,7 @@ mod tests {
         player.render(&mut block, 0.);
         assert_eq!(block, [0.5; PACKET]);
         assert_eq!(player.cursor, cursor);
-        for _ in 0..BYTES / 2 / PACKET {
+        for _ in 0..SAMPLES * 3 / PACKET {
             block.fill(0.98);
             player.render(&mut block, 1.);
             assert!(block.iter().all(|v| v.abs() <= 0.99));

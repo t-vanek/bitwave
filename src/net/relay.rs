@@ -207,7 +207,9 @@ pub(super) struct Hub {
 fn wire_len(n: usize) -> usize {
     let size = HEADER + n;
     // Leave legacy microphone and application audio packet sizes unambiguous.
-    size + usize::from(size == VOICE_BYTES + 4 || size == crate::app_sound::BYTES + 4)
+    size + usize::from(
+        size == crate::audio::opus::LEGACY + 4 || size == crate::app_sound::LEGACY + 4,
+    )
 }
 fn fragment(who: Id, seq: u32, packet: &[u8], index: usize) -> Vec<u8> {
     let data = &packet[index * PIECE..packet.len().min((index + 1) * PIECE)];
@@ -621,7 +623,10 @@ mod tests {
             for index in 0..n.div_ceil(PIECE) {
                 let mut packet = fragment(3, 10, &bytes, index);
                 assert!(packet.len() <= 1016);
-                assert!(![VOICE_BYTES + 4, crate::app_sound::BYTES + 4].contains(&packet.len()));
+                assert!(
+                    ![crate::audio::opus::LEGACY + 4, crate::app_sound::LEGACY + 4]
+                        .contains(&packet.len())
+                );
                 assert_eq!(parse(&packet).unwrap().total, n);
                 packet[15] = 3;
                 assert!(parse(&packet).is_none());

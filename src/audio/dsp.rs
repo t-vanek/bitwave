@@ -22,7 +22,6 @@ unsafe extern "C" {
         err: *mut i32,
     ) -> Handle;
     fn speex_resampler_destroy(state: Handle);
-    fn speex_resampler_reset_mem(state: Handle) -> i32;
     fn speex_resampler_process_float(
         state: Handle,
         ch: u32,
@@ -83,47 +82,39 @@ const ECHO_ACTIVE: i32 = 22;
 const ECHO_STATE: i32 = 24;
 
 // RNNoise operates on two 10 ms frames per 20 ms BitWave packet. Keep the
-// model and both resamplers stateful across packets on the microphone worker.
+// model state across packets on the microphone worker. No rate conversion.
 struct RnNoise {
-    up: Converter,
-    down: Converter,
     state: Option<Box<DenoiseState<'static>>>,
+    floor_gain: f32,
+    hiss_frames: u8,
+    floor_power: f32,
 }
 
 impl RnNoise {
     fn new() -> Result<Self> {
         Ok(Self {
-            up: Converter::new(RATE, 48_000)?,
-            down: Converter::new(48_000, RATE)?,
             state: None,
+            floor_gain: 1.,
+            hiss_frames: 0,
+            floor_power: 0.,
         })
     }
 
     fn reset(&mut self) {
-        if self.state.take().is_some() {
-            // SAFETY: valid Speex states, exclusively owned by this worker.
-            unsafe {
-                speex_resampler_reset_mem(self.up.0);
-                speex_resampler_reset_mem(self.down.0);
-            }
-        }
+        self.state = None;
+        self.floor_gain = 1.;
+        self.floor_power = 0.;
+        self.hiss_frames = 0;
     }
 
     fn filter(&mut self, pcm: [f32; PACKET]) -> [f32; PACKET] {
         const FRAME: usize = DenoiseState::FRAME_SIZE;
         const SAMPLES: usize = FRAME * 2;
         const _: () = assert!(PACKET * 48_000 == SAMPLES * RATE as usize);
-        let mut input = [0.; SAMPLES];
         let mut clean = [0.; SAMPLES];
-        // The exact integer ratio must not drift. Never send an unfiltered
-        // packet on a conversion error.
-        if self.up.process(&pcm, &mut input) != (PACKET, SAMPLES) {
-            self.reset();
-            return [0.; PACKET];
-        }
         let first = self.state.is_none();
         let state = self.state.get_or_insert_with(DenoiseState::new);
-        for (src, dst) in input
+        for (src, dst) in pcm
             .as_chunks::<FRAME>()
             .0
             .iter()
@@ -131,17 +122,35 @@ impl RnNoise {
         {
             // The model takes signed 16-bit PCM levels in floating point.
             state.process_frame(dst, src);
+            // Broadband hiss may be classified as speech at 48 kHz. Require
+            // 200 ms of low-level, steady, decorrelated input before applying
+            // a gentle extra reduction. Release at the first voiced transient.
+            let power = src.iter().map(|x| x * x).sum::<f32>() / FRAME as f32;
+            let corr = src.windows(2).map(|p| p[0] * p[1]).sum::<f32>().abs() / FRAME as f32;
+            let steady = (power - self.floor_power).abs() < 0.3 * power;
+            if power < (0.04_f32 * 32768.).powi(2) && corr < 0.25 * power && steady {
+                self.hiss_frames = self.hiss_frames.saturating_add(1);
+                self.floor_power += (power - self.floor_power) * 0.1;
+            } else {
+                self.floor_power = power;
+                self.hiss_frames = 0;
+            }
+            let target = if self.hiss_frames >= 20 { 0.63 } else { 1. };
+            let speed = if target > self.floor_gain {
+                1. / 96.
+            } else {
+                1. / 5760.
+            };
+            for sample in dst {
+                self.floor_gain += (target - self.floor_gain) * speed;
+                *sample *= self.floor_gain;
+            }
         }
         if first {
             // Overlap-add needs one frame of history. Keep packet boundaries.
             clean[..FRAME].fill(0.);
         }
-        let mut out = [0.; PACKET];
-        if self.down.process(&clean, &mut out) != (SAMPLES, PACKET) {
-            self.reset();
-            return [0.; PACKET];
-        }
-        out
+        clean
     }
 }
 
@@ -239,7 +248,7 @@ impl Processor {
         for (x, y) in input.into_iter().zip(&mut raw) {
             let clean = if x.is_finite() { x.clamp(-1., 1.) } else { 0. };
             // Remove low-frequency rumble when noise reduction is requested.
-            self.dc += 0.027 * (clean - self.dc);
+            self.dc += 0.00908 * (clean - self.dc);
             let filtered = if opts.noise.db() < 0 {
                 clean - self.dc
             } else {
@@ -283,11 +292,11 @@ impl Processor {
             let mut curve = [1f32; PACKET];
             let mut target = 1f32;
             for (g, x) in curve.iter_mut().zip(&scaled).rev() {
-                target = (target + 1. / 32.).min(1.).min(27850. / x.abs().max(1.));
+                target = (target + 1. / 96.).min(1.).min(27850. / x.abs().max(1.));
                 *g = target;
             }
             for (x, ceiling) in scaled.iter_mut().zip(curve) {
-                self.gain = (self.gain + (1. - self.gain) / 2880.).min(ceiling);
+                self.gain = (self.gain + (1. - self.gain) / 8640.).min(ceiling);
                 *x *= self.gain;
             }
         } else {

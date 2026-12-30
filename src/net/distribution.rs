@@ -9,14 +9,53 @@ pub(super) const OVERHEAD: usize = 1 + 64 + 8 + 8;
 pub(super) struct Distribution {
     pub stream: u64,
     seq: u64,
+    pub paced_ticks: u32,
+    pub last_blocked: Option<tokio::time::Instant>,
+    pub last_refresh: Option<(tokio::time::Instant, usize)>,
+    batch: u64,
+    received: u64,
+    frames: u16,
     assigned: BTreeMap<Id, u64>,
     next: Option<u64>,
     pending: BTreeMap<u64, Frame>,
     pub forwarded: u64,
+    pub attempted_forward: bool,
     gap: Option<tokio::time::Instant>,
 }
 
 impl Distribution {
+    // Only signed, ordered payloads released for playback. A gap or a
+    // superseded delta is not usable video. The first interval is partial.
+    pub fn delivery(&mut self, elapsed: Duration) -> Option<Delivery> {
+        self.batch = self.batch.saturating_add(1);
+        let millis = elapsed.as_millis();
+        let bytes = std::mem::take(&mut self.received);
+        let frames = std::mem::take(&mut self.frames);
+        (self.batch > 1 && (500..=3000).contains(&millis)).then_some(Delivery {
+            stream: self.stream,
+            sample: self.batch,
+            millis: millis as u16,
+            frames,
+            bytes,
+        })
+    }
+    pub fn cursor(&self) -> Option<VideoCursor> {
+        Some(VideoCursor {
+            stream: self.stream,
+            sample: self.batch,
+            next: self.next?,
+        })
+    }
+    pub fn sent_frames(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn record_forward(&mut self, sent: bool, bytes: usize) {
+        self.attempted_forward = true;
+        if sent {
+            self.forwarded = self.forwarded.saturating_add(bytes as u64);
+        }
+    }
     pub fn new(stream: u64) -> Self {
         Self {
             stream,
@@ -54,7 +93,30 @@ impl Distribution {
         self.seq += 1;
         Arc::new(bytes)
     }
+    // Direct-only variant. Bind the rendition to its recipient and the
+    // main frame index. Never sign two interchangeable AV1 chains.
+    pub fn economy(&self, signer: &SecretKey, viewer: Id, frame: &Frame) -> Frame {
+        let mut bytes = vec![0; 65];
+        bytes[0] = 2;
+        bytes.extend(self.stream.to_be_bytes());
+        bytes.extend(self.seq.to_be_bytes());
+        bytes.extend(frame.iter());
+        let signature = signer.sign(&Self::bound(viewer, &bytes[65..]));
+        bytes[1..65].copy_from_slice(&signature.to_bytes());
+        Arc::new(bytes)
+    }
+    fn bound(viewer: Id, body: &[u8]) -> Vec<u8> {
+        [
+            b"BitWave/AV1/economy/1".as_slice(),
+            &viewer.to_be_bytes(),
+            body,
+        ]
+        .concat()
+    }
     pub fn accept(&mut self, source: EndpointId, packet: &Frame) -> bool {
+        self.accept_for(source, packet, None)
+    }
+    pub fn accept_for(&mut self, source: EndpointId, packet: &Frame, direct: Option<Id>) -> bool {
         if packet.len() < OVERHEAD + 6
             || packet.len() > OVERHEAD + MAX_FRAME
             || packet[65..73] != self.stream.to_be_bytes()
@@ -69,7 +131,12 @@ impl Distribution {
             return false;
         }
         let sig = Signature::from_bytes(packet[1..65].try_into().unwrap());
-        if source.verify(&packet[65..], &sig).is_err() {
+        let verified = match (packet[0], direct) {
+            (0 | 1, _) => source.verify(&packet[65..], &sig),
+            (2, Some(viewer)) => source.verify(&Self::bound(viewer, &packet[65..]), &sig),
+            _ => return false,
+        };
+        if verified.is_err() {
             return false;
         }
         let payload = Arc::new(packet[OVERHEAD..].to_vec());
@@ -96,13 +163,25 @@ impl Distribution {
             return false;
         }
         let since = self.gap.get_or_insert_with(tokio::time::Instant::now);
-        since.elapsed() >= Duration::from_millis(45)
+        // A slow striped frame often catches up on the reliable stream.
+        // Leave the decoder's explicit repair request independent of this
+        // short reorder window. Never wait beyond the pending-frame bound.
+        let wait = match self.pending.len() {
+            14.. => 45,
+            // Several later packets prove another route is making progress.
+            // Ask while it can still deliver a refresh before 250 ms.
+            4.. => 90,
+            _ => 185,
+        };
+        since.elapsed() >= Duration::from_millis(wait)
     }
     pub fn pop(&mut self) -> Option<Frame> {
         let seq = self.next?;
         let frame = self.pending.remove(&seq)?;
         self.gap = None;
         self.next = Some(seq + 1);
+        self.received = self.received.saturating_add(frame.len() as u64);
+        self.frames = self.frames.saturating_add(1);
         Some(frame)
     }
 }
@@ -110,6 +189,25 @@ impl Distribution {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn economy_is_addressed_and_shares_one_monotonic_position() {
+        let key = SecretKey::from_bytes(&rand::random());
+        let mut src = Distribution::new(47);
+        let mut dst = Distribution::new(47);
+        let small = src.economy(&key, 2, &Arc::new(vec![0, 0, 0, 0, 3, 7]));
+        let primary = src.pack(&key, &Arc::new(vec![0, 0, 0, 0, 3, 8]), false);
+        assert!(!dst.accept(key.public(), &small));
+        assert!(!dst.accept_for(key.public(), &small, Some(3)));
+        let mut forged = (*small).clone();
+        forged[0] = 1;
+        assert!(!dst.accept(key.public(), &Arc::new(forged)));
+        assert!(dst.accept_for(key.public(), &small, Some(2)));
+        assert_eq!(dst.pop().unwrap()[5], 7);
+        assert!(!dst.accept(key.public(), &primary));
+        let next = src.pack(&key, &Arc::new(vec![0, 0, 0, 1, 3, 9]), true);
+        assert!(dst.accept(key.public(), &next));
+        assert_eq!(dst.pop().unwrap()[5], 9);
+    }
     #[test]
     fn reorder_reject_modified_and_stale() {
         let key = SecretKey::from_bytes(&rand::random());
@@ -121,6 +219,7 @@ mod tests {
         let mut bad = (*frames[0]).clone();
         *bad.last_mut().unwrap() = 2;
         assert!(!rx.accept(key.public(), &Arc::new(bad)));
+        assert!(rx.delivery(Duration::from_secs(1)).is_none());
         for i in [2, 0, 3, 1] {
             assert!(rx.accept(key.public(), &frames[i]));
         }
@@ -128,6 +227,9 @@ mod tests {
             assert_eq!(rx.pop().unwrap()[3], i);
         }
         assert!(!rx.accept(key.public(), &frames[1]));
+        let d = rx.delivery(Duration::from_secs(1)).unwrap();
+        assert_eq!((d.frames, d.bytes), (4, 24));
+        assert_eq!(rx.delivery(Duration::from_secs(1)).unwrap().bytes, 0);
         assert!(!Distribution::new(5).accept(key.public(), &frames[0]));
     }
     #[test]

@@ -1,4 +1,4 @@
-use super::{Color, FPS, Quality, Scenario, WARMUP};
+use super::{Color, FPS, Quality, Scenario, Trial, VideoCodec, WARMUP};
 use crate::av1;
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -64,6 +64,11 @@ pub(super) struct Second {
     target_kbps: u32,
     simulated_pressure: bool,
     pub submitted: u32,
+    missed_deadline: u32,
+    queue_full: u32,
+    conversion_busy: u32,
+    encoder_busy: u32,
+    reconfigure: u32,
     pub decoded: u32,
     encoded_bytes: usize,
     pub extra_conversions: u32,
@@ -73,14 +78,25 @@ pub(super) struct Second {
     real_pressure: Option<bool>,
 }
 
+#[derive(Serialize)]
+pub(super) struct Phase {
+    pub second: u64,
+    pub target_kbps: u32,
+    pub image: super::comparison::Comparison,
+}
+
 pub(super) struct Sample {
     latency: Vec<Duration>,
     intervals: Vec<Duration>,
     last: Option<Instant>,
     previous_quality: Option<Quality>,
+    resize_gaps_ms: Vec<f64>,
     decoded_transitions: u32,
     buckets: Vec<Second>,
     sampled: Option<u32>,
+    pub quality_sample: Option<super::comparison::Comparison>,
+    pub phases: Vec<Phase>,
+    pub quality_error: Option<String>,
 }
 
 impl Sample {
@@ -90,6 +106,7 @@ impl Sample {
                 let q = scenario.quality(Color::Sdr8, second);
                 Second {
                     second,
+                    missed_deadline: FPS,
                     target_height: q.height,
                     target_kbps: q.kbps,
                     simulated_pressure: scenario.pressure(second),
@@ -102,15 +119,26 @@ impl Sample {
             intervals: Vec::new(),
             last: None,
             previous_quality: None,
+            resize_gaps_ms: Vec::new(),
             decoded_transitions: 0,
             buckets,
             sampled: None,
+            quality_sample: None,
+            phases: Vec::new(),
+            quality_error: None,
         }
     }
 
-    pub fn tick(&mut self, second: u32, submitted: bool, extra: bool) {
+    pub fn tick(&mut self, second: u32, admission: Trial, extra: bool) {
         let bucket = &mut self.buckets[second as usize];
-        bucket.submitted += u32::from(submitted);
+        bucket.missed_deadline -= 1;
+        match admission {
+            Trial::Submitted => bucket.submitted += 1,
+            Trial::Reconfigure => bucket.reconfigure += 1,
+            Trial::QueueFull => bucket.queue_full += 1,
+            Trial::ConversionBusy => bucket.conversion_busy += 1,
+            Trial::EncoderBusy => bucket.encoder_busy += 1,
+        }
         bucket.extra_conversions += u32::from(extra);
         if self.sampled != Some(second) {
             self.sampled = Some(second);
@@ -136,10 +164,20 @@ impl Sample {
     }
 
     pub fn record(&mut self, start: Instant, input: Instant, output: Instant, q: Quality) {
+        // A warmup frame can still be in the decoder at the measurement boundary.
+        if input < start {
+            return;
+        }
         let Some(bucket) = self.bucket(start, output) else {
             return;
         };
         bucket.decoded += 1;
+        if self.previous_quality.is_some_and(|p| p.height != q.height)
+            && let Some(last) = self.last
+        {
+            self.resize_gaps_ms
+                .push(output.duration_since(last).as_secs_f64() * 1000.);
+        }
         if self
             .previous_quality
             .replace(q)
@@ -169,6 +207,7 @@ impl Sample {
             submitted: self.buckets.iter().map(|b| b.submitted).sum(),
             decoded,
             decoded_transitions: self.decoded_transitions,
+            resize_gaps_ms: self.resize_gaps_ms,
             min_fps: self
                 .buckets
                 .iter()
@@ -192,6 +231,9 @@ impl Sample {
                 .count(),
             sampled_peak_bytes: self.buckets.iter().filter_map(|b| b.used_bytes).max(),
             seconds: self.buckets,
+            quality_sample: self.quality_sample,
+            phases: self.phases,
+            quality_error: self.quality_error,
         })
     }
 }
@@ -202,6 +244,7 @@ pub(super) struct Scores {
     pub submitted: u32,
     pub decoded: usize,
     pub decoded_transitions: u32,
+    pub resize_gaps_ms: Vec<f64>,
     min_fps: u32,
     max_fps: u32,
     latency_p50_ms: f64,
@@ -211,6 +254,9 @@ pub(super) struct Scores {
     pub gaps_over_25_ms: usize,
     sampled_peak_bytes: Option<u64>,
     pub seconds: Vec<Second>,
+    pub quality_sample: Option<super::comparison::Comparison>,
+    pub phases: Vec<Phase>,
+    quality_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -282,6 +328,63 @@ impl Outcome {
             mib(s.sampled_peak_bytes),
             mib(self.after.used_bytes)
         );
+        if s.submitted < scenario.seconds() * FPS {
+            let total = |f: fn(&Second) -> u32| s.seconds.iter().map(f).sum::<u32>();
+            text.push_str(&format!(
+                "\nVynecháno · časování {} · plná fronta {} · převod {} · kodér {} · změna režimu {}",
+                total(|b| b.missed_deadline), total(|b| b.queue_full), total(|b| b.conversion_busy),
+                total(|b| b.encoder_busy), total(|b| b.reconfigure),
+            ));
+        }
+        if s.phases.iter().any(|p| p.image.local_raster) {
+            text.push_str("\nVlastní obrázek · posun v měřítku 1:1");
+        }
+        let errors = s.phases.iter().filter_map(|p| p.image.hdr_luma_mae_nits);
+        if let Some(worst) = errors.reduce(f64::max) {
+            text.push_str(&format!(
+                "\nLineární HDR · nejvyšší průměrná odchylka jasu {worst:.2} nitů · {} z {} vzorků",
+                s.phases
+                    .iter()
+                    .filter(|p| p.image.hdr_luma_mae_nits.is_some())
+                    .count(),
+                s.phases.len()
+            ));
+        }
+        if self.color == Color::Hdr10
+            && !s.phases.is_empty()
+            && s.phases.iter().all(|p| p.image.hdr_luma_mae_nits.is_none())
+        {
+            text.push_str("\nLineární výstup HDR nebyl pro měření k dispozici.");
+        }
+        if let [down, up] = s.resize_gaps_ms.as_slice() {
+            text.push_str(&format!(
+                "\nMezery při změně rozlišení · dolů {down:.1} ms · zpět {up:.1} ms"
+            ));
+        }
+        if let Some(p) = &s.quality_sample {
+            let psnr = p
+                .psnr_db
+                .map_or_else(|| "shoda".to_owned(), |db| format!("{db:.1} dB"));
+            let view = if p.tone_mapped {
+                "HDR převedené do SDR"
+            } else {
+                "SDR"
+            };
+            text.push_str(&format!("\nVzorek posledního snímku ({view}) · PSNR {psnr}\n{} pixelů · průměrná odchylka RGB {:.2} ze 255",p.pixels,p.mean_abs_rgb));
+        } else if let Some(reason) = &s.quality_error {
+            text.push_str(&format!("\nPorovnání obrazu není dostupné · {reason}"));
+        }
+        if let Some(worst) = s
+            .phases
+            .iter()
+            .filter_map(|p| p.image.text_accuracy_percent)
+            .reduce(f64::min)
+        {
+            text.push_str(&format!(
+                "\nVzorky při změnách toku · {} z 5 · shoda pixelů textu nejméně {worst:.1} %",
+                s.phases.len()
+            ));
+        }
         match scenario {
             Scenario::Load => text.push_str(&format!(
                 "\nDalší převody GPU   {}",
@@ -298,7 +401,7 @@ impl Outcome {
                 ));
             }
             Scenario::Switch => text.push_str(&format!(
-                "\nZměny kvality   {} ze 4  ·  vytvořené kodéry   {}",
+                "\nZměny zadání u dekódovaných snímků   {} ze 4  ·  vytvořené kodéry   {}",
                 s.decoded_transitions,
                 self.after
                     .encoders_created
@@ -312,6 +415,7 @@ impl Outcome {
 
 #[derive(Serialize)]
 pub(super) struct Report {
+    codec: VideoCodec,
     version: &'static str,
     scenario: Scenario,
     target_fps: u32,
@@ -322,8 +426,9 @@ pub(super) struct Report {
 }
 
 impl Report {
-    pub fn new(scenario: Scenario) -> Self {
+    pub fn new(scenario: Scenario, codec: VideoCodec) -> Self {
         Self {
+            codec,
             version: env!("CARGO_PKG_VERSION"),
             scenario,
             target_fps: FPS,
@@ -339,7 +444,7 @@ impl Report {
             "failed"
         } else if cancelled {
             "cancelled"
-        } else if self.runs.len() != super::MODES.len()
+        } else if self.runs.len() != super::modes(self.codec).len()
             || self.runs.iter().any(|r| r.error.is_some())
         {
             "failed"
@@ -350,8 +455,9 @@ impl Report {
 
     pub fn summary(&self) -> String {
         let mut text = format!(
-            "BitWave {}  ·  AV1 / DX12  ·  {}  ·  {} s na režim",
+            "BitWave {}  ·  {} / DX12  ·  {}  ·  {} s na režim",
             self.version,
+            self.codec.label(),
             self.scenario.title(),
             self.measurement_seconds_per_mode
         );

@@ -66,47 +66,7 @@ END
     );
     println!("cargo:rustc-link-arg-bins={}", res.display());
 }
-// Only the desktop client consumes this public application key. Keep its
-// contents out of Cargo's output, diagnostics and the other executables.
-fn klipy_config() {
-    use std::{env, fs, path::PathBuf};
-    println!("cargo:rustc-check-cfg=cfg(klipy_configured)");
-    println!("cargo:rerun-if-env-changed=BITWAVE_KLIPY_APP_KEY_FILE");
-    println!("cargo:rerun-if-env-changed=USERPROFILE");
-    let supplied = env::var_os("BITWAVE_KLIPY_APP_KEY_FILE");
-    let path = match &supplied {
-        Some(file) => PathBuf::from(file),
-        None => {
-            let Some(home) = env::var_os("USERPROFILE") else {
-                return;
-            };
-            PathBuf::from(home).join(".bitwave/klipy-app.key")
-        }
-    };
-    assert!(path.is_absolute(), "KLIPY app key path must be absolute");
-    println!("cargo:rerun-if-changed={}", path.display());
-    if supplied.is_none()
-        && !path
-            .try_exists()
-            .expect("Cannot inspect KLIPY configuration")
-    {
-        return;
-    }
-    let raw = fs::read_to_string(&path).expect("Cannot read the KLIPY app key file");
-    let key = raw.trim();
-    assert!(
-        (1..=256).contains(&key.len())
-            && key
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
-        "Invalid KLIPY app key file"
-    );
-    println!("cargo:rustc-cfg=klipy_configured");
-    println!("cargo:rustc-env=KLIPY_APP_KEY_PATH={}", path.display());
-}
-
 fn main() {
-    klipy_config();
     shell_icon();
     // Setup, uninstall, the portable launcher and the client run as the
     // invoking user. A protected destination is an error, never an elevation request.
@@ -115,6 +75,8 @@ fn main() {
         println!("cargo:rustc-link-arg-bin={bin}=/MANIFESTUAC:level='asInvoker' uiAccess='false'");
     }
     println!("cargo:rerun-if-changed=src/desktop.cpp");
+    println!("cargo:rerun-if-changed=src/desktop_menu.h");
+    println!("cargo:rerun-if-changed=src/display.cpp");
     println!("cargo:rerun-if-changed=src/desktop_notifications.h");
     println!("cargo:rerun-if-changed=src/desktop_thumbnail.h");
     println!("cargo:rerun-if-changed=src/bue_registration.cpp");
@@ -135,6 +97,7 @@ fn main() {
         .flag("/utf-8")
         .flag("/EHsc")
         .file("src/desktop.cpp")
+        .file("src/display.cpp")
         .file("src/bue_registration.cpp")
         .file("src/vault_tpm.cpp")
         .file("src/vault_hello.cpp")
@@ -147,7 +110,9 @@ fn main() {
         "user32",
         "comdlg32",
         "gdi32",
+        "dwmapi",
         "shell32",
+        "shcore",
         "comctl32",
         "winmm",
         "advapi32",

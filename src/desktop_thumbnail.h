@@ -15,7 +15,7 @@ struct Toolbar {
 
 const wchar_t* toolHint(Tool t) {
     constexpr const wchar_t* names[] = {
-        L"", L"Centrum oznámení", L"Otevřít nepřečtené zprávy", L"Přátelé a soukromé zprávy",
+        L"", L"Centrum oznámení", L"Otevřít nepřečtené zprávy", L"Přátelé a zprávy",
         L"Připojit k hovoru s vypnutým mikrofonem", L"Přijmout hovor s vypnutým mikrofonem",
         L"Odmítnout hovor", L"Ztlumit mikrofon", L"Zapnout mikrofon",
         L"Blokovat Push to Talk", L"Povolit Push to Talk", L"Vypnout zvuk", L"Zapnout zvuk",

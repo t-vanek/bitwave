@@ -1,0 +1,110 @@
+BitWave | Diagnostika rozlišení pro Windows
+
+Rozbal celý ZIP a spusť BitWave-Resolution.exe vedle složky media.
+Instalace ani spuštění hlavního BitWave nejsou potřeba.
+
+1. Porovnej automatický výběr s konkrétním monitorem. Před výběrem
+   zdroje BitWave používá nejvyšší plochu, při shodě tu širší.
+2. Pro okno klikni na Načíst okna a vyber jeho název v seznamu vlevo.
+   Po změně velikosti nebo přesunu na jiný monitor klikni na Změřit znovu.
+3. Vyzkoušej kodek, výšku, FPS a barvy. Obnovit hodnoty vrátí hodnoty při spuštění.
+   Nástroj čte globální kvalitu desktopové verze, jinak použije výchozí.
+   Nečte nastavení konkrétní místnosti, nic neukládá do profilu.
+4. V Režimech Windows uvidíš, které výšky ovladače BitWave použije a proč.
+   Šířku určuje poměr stran zdroje. Např. z plochy 3440 × 1440 při limitu
+   1080p vychází 2580 × 1080. Okno menší než 1080p se nezvětšuje.
+5. Viditelný výstup je místní výpočet před připojením dalších účastníků.
+   Paměť enkodéru má rozměry zarovnané na násobky 64 × 16 pixelů.
+   Nabízené hodnoty FPS vyjadřují podporu režimu, nikoli naměřenou rychlost.
+   Síť, výkon, příjemci a nastavení místnosti mohou skutečný přenos změnit.
+
+Nástroj nepořizuje snímky ani nenavazuje hovor. Kopírovat report zkopíruje
+výsledky k vybranému zdroji bez názvů otevřených oken. V PowerShellu lze
+vytvořit textový report všech monitorů bez spuštění grafického rozhraní.
+
+Start-Process .\BitWave-Resolution.exe -ArgumentList '--report' -Wait -RedirectStandardOutput .\monitory.txt
+
+Test GPU
+
+Klikni na Test GPU a pak na Spustit test GPU. Každý adaptér se testuje
+v samostatném procesu. Během měření zavři případné náročné hry a pozastav
+sdílení. Report uvádí název GPU, dostupnou verzi ovladače a identifikátor
+LUID ověřený proti zařízení D3D12. Po restartu zkontroluj výběr znovu.
+
+Start-Process .\BitWave-Resolution.exe -ArgumentList '--gpu-report' -Wait -RedirectStandardOutput .\GPU.txt
+
+enc označuje úspěšné otevření enkodéru v konkrétním režimu. dec je výsledek
+dotazu na dekódování. Hodnota 1F zahrnuje všech pět frekvencí, 00 žádnou.
+H.264 a H.265 zkouší každou frekvenci samostatně. Vedle rozměrů najdeš
+kodek, ke kterému se uvedené frekvence vztahují. Příkaz --gpu-report
+vrátí při chybě procesu nebo překročení limitu 60 s na adaptér kód 1.
+Samotná nepodporovaná kombinace není chybou testovacího procesu.
+
+Pro měření výkonu vyber v hlavní aplikaci v místním testu 4K kodek
+a scénář Stabilita. Po dvou sekundách zahřátí se měří minuta SDR
+a u AV1 a H.265 také minuta HDR. Test nezahrnuje síť ani monitor.
+
+Opakovatelná kontrola pro vývojáře
+
+V kořeni projektu spusť v PowerShellu 7.2 nebo novějším následující příkaz.
+$test je cesta k testovacímu EXE z cargo test --release --bin bitwave --no-run.
+Vedle něj musí být složka media s odpovídající BitWave.Media.dll.
+
+./tools/Test-4K60.ps1 -TestBinary $test -OutputDirectory ./target/mereni-01
+
+Pro konkrétní GPU přidej -AdapterIndex 0 nebo jiný index z aktuálního
+výpisu --gpu-report. Test ověří adaptér a uloží LUID a dostupnou verzi
+ovladače do summary.csv. Když se mezi kodeky změní zjištěná verze nebo
+LUID, test skončí chybou. Chybějící adaptér se nenahradí jinou kartou.
+
+Pro další měření zvol novou složku. Výstup obsahuje soubory JSON po
+jednotlivých sekundách, otisky obou binárních souborů a tabulku summary.csv.
+Stable vyžaduje všech 3 600 přijatých i dekódovaných snímků, 60 v každé
+sekundě a žádný interval nad 25 ms. Přepínač -RequireStable vrátí při
+nesplnění cíle chybu. Samotné dokončení znamená pouze ověření funkčnosti.
+Údaje o prodlevách zahrnují místní převod, kódování i dekódování.
+
+Pro samostatnou propustnost bez omezení frekvence spusť
+& $test av1::benchmark::split::hardware_split_endpoints --ignored --exact --nocapture
+
+Tento test zpracuje 60 zahřívacích a 360 měřených snímků. Stejné pakety
+dekóduje až po ukončení kódování. Výsledek vyjadřuje kapacitu každé
+strany, nikoli stabilitu společného provozu nebo výkon přes síť.
+
+Pro pravidelné zadávání po 1/60 s lze použít
+& $test av1::benchmark::split::hardware_paced_endpoints --ignored --exact --nocapture
+
+Po 60 zahřívacích snímcích změří každá strana 900 výstupů. Při zpoždění
+test přeskočí zmeškané termíny a čas potřebný na dokončení se prodlouží.
+Příjemce zpracuje všechny původní pakety ve správném pořadí. Počet
+zmeškaných termínů v tomto testu zahrnuje i zahřátí.
+Na 1080p při 30 FPS a 4K při 60 FPS testuje nástroj také čtyři skutečné
+umělé snímky v každém dostupném barevném režimu. Ověří klíčový snímek,
+navazující snímky, rozměry a vzorek barvy. Nejde o dlouhodobý test výkonu.
+
+Úvodní tabulka masek patří AV1. Následují samostatné řádky H.264 (AVC)
+a H.265 (HEVC). H.264 používá SDR 8 bitů. H.265 zvládá také 10bitové SDR
+a HDR, pokud je podporuje karta i ovladač. Stav „nedostupné“ znamená,
+že pro daný režim schází kódování, dekódování nebo obojí. Pokud vybraný
+kodek nepodporují všichni účastníci, BitWave zkusí společný režim AV1.
+
+U AV1 popisují masky enc a dec hardware. U VP8 a VP9 zahrnují i procesor.
+U H.264 a H.265 může dekódování využít softwarovou zálohu.
+Pro AV1 jsou zvlášť uvedené výsledky
+CPU → CPU a podle možností karty také CPU → GPU a GPU → CPU. Vlevo je
+enkodér odesílatele, vpravo dekodér příjemce. Pokud enc=00, ale CPU → CPU
+projde, můžeš odesílat AV1 pomocí procesoru. Na počítači s hardwarovým
+dekódováním zkontroluj také CPU → GPU.
+
+Procesor zpracovává AV1 přes libaom v SDR 8 bitů, do výšky 1080 řádků
+a šířky 4096 bodů při 15, 24 nebo 30 FPS. DirectX 12 je potřeba i v tomto
+režimu. Uvedené FPS označují nastavený cíl. Výkon závisí na počítači.
+
+Na RTX 5070 Ti s ovladačem 621.47 hledej u 1080p SDR 8 bitů bit 0x04
+v masce enc a úspěšný obrazový test. V řádku BWAV1 má být missing=0.
+Při chybě zkopíruj celý report včetně názvu adaptéru a ValidationFlags.
+Pouhé rozpoznání dekodéru samo o sobě nestačí pro odesílání obrazovky.
+
+Při přenosu ponech složku media u EXE. Licenční informace obsahuje
+media\NOTICE.md. K odpovídající verzi knihovny je vedle balíčku připraven
+samostatný archiv BitWave-FFmpeg.zip se zdroji a podklady pro nové sestavení.

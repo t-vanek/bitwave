@@ -161,10 +161,12 @@ fn rate_conversion_and_alias_rejection() -> Result<()> {
         let voice = convert(sr, RATE, 700.)?;
         let high = convert(sr, RATE, 12000.)?;
         let play = convert(RATE, sr, 700.)?;
-        assert!(voice.len().abs_diff(16000) <= 1 && play.len().abs_diff(sr as usize) <= 1);
-        let attenuation = suppression(energy(&voice[512..]), energy(&high[512..]));
-        println!("{sr} Hz input, out-of-band rejection {attenuation:.1} dB");
-        assert!(attenuation > 45.);
+        assert!(voice.len().abs_diff(48000) <= 1 && play.len().abs_diff(sr as usize) <= 1);
+        assert!(suppression(energy(&voice[512..]), energy(&high[512..])).abs() < 1.);
+        if sr == 96000 {
+            let ultrasonic = convert(sr, RATE, 32_000.)?;
+            assert!(suppression(energy(&voice[512..]), energy(&ultrasonic[512..])) > 45.);
+        }
         assert!((energy(&play[1000..]) / (play.len() - 1000) as f64 - 0.125).abs() < 0.01);
     }
     Ok(())
@@ -269,6 +271,9 @@ fn filtered_voice_over_local_call() -> Result<()> {
     }
     println!("Local call: {played} audible blocks, 60 generated");
     assert!(played >= 48 && decoder.len() == 1);
+    let stats = guest.mixer.diagnostics();
+    assert_eq!(stats.len(), 1);
+    assert!(stats[0].1.is_some_and(|s| s.played >= 48 && s.kbps > 0.));
     assert!(
         power[0] > 3. * power[1] && power[1] > 0.,
         "Missing stereo placement: {power:?}"
@@ -478,6 +483,21 @@ fn push_to_talk_drops_blocks_immediately_on_release() {
         "continuous voice must not poll keys"
     )));
     assert!(matches!(rx.try_recv(), Ok(Input::Voice(_))));
+}
+
+#[test]
+fn quick_mix_levels_follow_session_clones_and_do_not_touch_other_rooms() {
+    let mix = Mixer::default();
+    let other = Mixer::default();
+    let output = mix.clone();
+    mix.voices.set(35);
+    mix.ambient.level.set(0);
+    assert_eq!(output.voices.gain(), 0.35);
+    assert_eq!(output.ambient.level.gain(), 0.);
+    assert_eq!(other.voices.gain(), 1.);
+    assert_eq!(other.ambient.level.gain(), 1.);
+    mix.voices.set(255);
+    assert_eq!(output.voices.gain(), 1.);
 }
 
 #[test]

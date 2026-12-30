@@ -1,13 +1,21 @@
 [package]
 name = "bitwave"
-version = "0.89.0"
+version = "0.96.5"
 default-run = "bitwave"
 edition = "2024"
+
+[[bin]]
+name = "bitwave-resolution"
+path = "src/resolution_tool.rs"
+test = false
+bench = false
 
 [features]
 microsoft-store = []
 
 [dependencies]
+opusic-c = "=1.6.1"
+opusic-sys = "=0.7.9"
 nnnoiseless = { version = "=0.5.2", default-features = false }
 unicode-segmentation = "1.14"
 unicode-normalization = "=0.1.26"
@@ -47,7 +55,7 @@ windows-core = "0.62.2"
 windows-capture = { path = "vendor/wgc" }
 wasapi = "0.28"
 wgpu = { version = "27", default-features = false, features = ["dx12"] }
-windows58 = { package = "windows", version = "=0.58.0", features = ["Win32_Graphics_Direct3D12"] }
+windows58 = { package = "windows", version = "=0.58.0", features = ["Win32_Graphics_Direct3D12", "Win32_Graphics_Direct3D", "Win32_Graphics_Dxgi"] }
 velopack = "=1.2.161"
 zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

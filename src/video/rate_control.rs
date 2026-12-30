@@ -1,11 +1,13 @@
-//! Sender-side CQP control. Only completed pictures influence the next GOP.
+//! Translate the application bitrate target into FFmpeg AV1 global_quality.
+//! FFmpeg uses CQP. Update its input only between GOPs using completed packets.
 use super::{Duration, Instant, Quality};
 use crate::metrics::{Profile, profile};
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Sample {
     first: Option<Instant>,
     key_bytes: u64,
+    largest_key: u64,
     inter_bytes: u64,
     inter_frames: u32,
 }
@@ -19,17 +21,18 @@ enum Activity {
     High,
 }
 
-#[derive(Default)]
-pub(super) struct Quantizer {
+#[derive(Default, Clone)]
+pub(super) struct FfmpegQuality {
     pub(super) qp: u32,
     target: u32,
     seed: u32,
+    refresh_budget: Option<u64>,
     profile: Option<Profile>,
     sample: Sample,
     activity: Activity,
 }
 
-impl Quantizer {
+impl FfmpegQuality {
     pub(super) fn new(q: Quality, w: u32, h: u32) -> Self {
         Self::for_profile(q, w, h, profile())
     }
@@ -55,14 +58,29 @@ impl Quantizer {
         }
     }
 
+    /// D3D12VA's global_quality accepts the full AV1 qindex range.
+    pub(super) fn qindex(&self) -> u32 {
+        (self.qp * 4).clamp(1, 255)
+    }
+
     pub(super) fn record(&mut self, submitted: Instant, key: bool, bytes: usize) {
         self.sample.first.get_or_insert(submitted);
         if key {
             self.sample.key_bytes += bytes as u64;
+            self.sample.largest_key = self.sample.largest_key.max(bytes as u64);
         } else {
             self.sample.inter_bytes += bytes as u64;
             self.sample.inter_frames += 1;
         }
+    }
+
+    // An intra picture is sent on one link even when successive deltas
+    // are striped. Reserve time for jitter and decode inside 250 ms.
+    pub(super) fn refresh_limit(&mut self, status: crate::metrics::RateStatus, paths: u32) {
+        self.refresh_budget = (status.mode != crate::metrics::RateMode::Manual
+            && (500..=4000).contains(&status.target)
+            && status.target.saturating_mul(2) < status.limit)
+            .then(|| u64::from((status.target / paths.clamp(1, 2)).max(750)) * 160 / 8);
     }
 
     pub(super) fn discard_sample(&mut self) {
@@ -151,12 +169,40 @@ impl Quantizer {
             Profile::Cinema => (4., 1., 7),
             Profile::Economy => (9., 1., 4),
         };
-        let delta = if ratio > 1.10 {
-            (ratio.log2() * 5.).ceil().min(max_raise)
+        // Keep a tighter dead band on moving content. A single oversized
+        // keyframe must not cause a large quantizer jump at normal load.
+        let moving =
+            matches!(self.activity, Activity::Low | Activity::High) && profile != Profile::Economy;
+        let delta = if ratio > (if moving { 1.0 } else { 1.10 }) {
+            let raise = (ratio.log2() * 5.).ceil().min(max_raise);
+            if moving && inter <= 1. && ratio < 2.5 {
+                raise.min(2.)
+            } else {
+                raise
+            }
+        } else if moving && ratio < 0.88 {
+            if ratio >= 0.72 { -1. } else { -gain }
         } else if ratio < 0.72 {
             -gain
         } else {
             0.
+        };
+        // Cheap deltas can leave ample average bandwidth but still let
+        // a single increasingly detailed key stall both viewers. Bound
+        // only the extra detail, never accumulate repeated QP penalties.
+        let delta = if let Some(budget) = self
+            .refresh_budget
+            .filter(|_| q.mode() != crate::metrics::RateMode::Manual)
+        {
+            if sample.largest_key > budget {
+                delta.max(if old < self.seed { 1. } else { 0. })
+            } else if sample.largest_key * 4 > budget * 3 {
+                delta.max(0.)
+            } else {
+                delta.max(-1.)
+            }
+        } else {
+            delta
         };
         let floor = self.seed.saturating_sub(detail).max(8);
         self.qp = (old as f64 + delta).clamp(floor.min(old) as f64, 51.) as u32;
@@ -169,10 +215,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ffmpeg_quality_uses_the_full_av1_scale() {
+        let q = Quality::default();
+        let mut rate = FfmpegQuality::for_profile(q, 1920, 1080, Profile::Auto);
+        assert_eq!(rate.qindex(), 100);
+        rate.qp = 51;
+        assert_eq!(rate.qindex(), 204);
+    }
+
+    #[test]
     fn live_profile_changes_rebase_at_keyframes_and_economy_reserves_bandwidth() {
         let q = Quality::default();
         let now = Instant::now();
-        let mut rate = Quantizer::for_profile(q, 1920, 1080, Profile::Desktop);
+        let mut rate = FfmpegQuality::for_profile(q, 1920, 1080, Profile::Desktop);
         let base = rate.qp;
         rate.record(now, true, 123_000);
         assert!(rate.adjust_for(q, (1920, 1080), now, Profile::Economy));
@@ -189,10 +244,76 @@ mod tests {
     }
 
     #[test]
+    fn sparse_deltas_cannot_inflate_refreshes_during_severe_network_cut() {
+        use crate::metrics::{RateMode, RateStatus};
+        let q = Quality {
+            kbps: 2200,
+            ..Default::default()
+        };
+        let mut r = FfmpegQuality::for_profile(q, 1920, 1080, Profile::Auto);
+        let mut status = RateStatus {
+            mode: RateMode::Quality,
+            target: q.kbps,
+            limit: 25000,
+            ..Default::default()
+        };
+        r.refresh_limit(status, 2);
+        assert_eq!(r.refresh_budget, Some(22000));
+        let now = Instant::now();
+        for sec in 0..4 {
+            let at = now + Duration::from_secs(sec);
+            r.record(at, true, 31000);
+            r.record(at, false, 1000);
+            r.adjust_for(q, (1920, 1080), at + Duration::from_secs(1), Profile::Auto);
+            assert_eq!(r.qp, r.seed);
+        }
+        status.mode = RateMode::Manual;
+        r.refresh_limit(status, 2);
+        assert_eq!(r.refresh_budget, None);
+        status.mode = RateMode::Balanced;
+        status.limit = 2500;
+        r.refresh_limit(status, 2);
+        assert_eq!(r.refresh_budget, None);
+    }
+
+    #[test]
+    fn motion_uses_spare_budget_and_protects_detail_on_one_keyframe() {
+        let q = Quality {
+            kbps: 8000,
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut rate = FfmpegQuality::for_profile(q, 1920, 1080, Profile::Auto);
+        let old = rate.qp;
+        for i in 0..50 {
+            rate.record(start + Duration::from_millis(i * 20), false, 16000);
+        }
+        assert!(rate.adjust_for(
+            q,
+            (1920, 1080),
+            start + Duration::from_secs(1),
+            Profile::Auto
+        ));
+        assert_eq!(rate.qp, old - 1);
+        let next = start + Duration::from_secs(1);
+        rate.record(next, true, 1_000_000);
+        for i in 0..50 {
+            rate.record(next + Duration::from_millis(i * 20), false, 16000);
+        }
+        assert!(rate.adjust_for(
+            q,
+            (1920, 1080),
+            next + Duration::from_secs(1),
+            Profile::Auto
+        ));
+        assert_eq!(rate.qp, old + 1);
+    }
+
+    #[test]
     fn static_refresh_uses_elapsed_time_not_nominal_fps() {
         let q = Quality::default();
         let start = Instant::now();
-        let mut rate = Quantizer::new(q, 1920, 1080);
+        let mut rate = FfmpegQuality::new(q, 1920, 1080);
         let old = rate.qp;
         rate.record(start, true, 250_000);
         assert!(rate.adjust(q, (1920, 1080), start + Duration::from_secs(1)));
@@ -211,7 +332,7 @@ mod tests {
     fn motion_and_keyframes_share_one_budget_across_short_gops() {
         let q = Quality::default();
         let start = Instant::now();
-        let mut rate = Quantizer::new(q, 1920, 1080);
+        let mut rate = FfmpegQuality::new(q, 1920, 1080);
         let old = rate.qp;
         rate.record(start, true, 350_000);
         assert!(!rate.adjust(q, (1920, 1080), start + Duration::from_millis(250)));

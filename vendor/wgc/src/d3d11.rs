@@ -10,6 +10,10 @@ static CAPTURE_ADAPTER: Mutex<Option<LUID>> = Mutex::new(None);
 pub fn set_capture_adapter(low: u32, high: i32) {
     *CAPTURE_ADAPTER.lock().unwrap() = Some(LUID { LowPart: low, HighPart: high });
 }
+/// Drop the expired renderer's selection after its capture sessions drain.
+pub fn clear_capture_adapter() {
+    *CAPTURE_ADAPTER.lock().unwrap() = None;
+}
 
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::HMODULE;

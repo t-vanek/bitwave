@@ -8,7 +8,9 @@
 # ./tools/Video-Fixture.ps1 -Strict60 -CpuWorkers 6
 # Add -ProbeCapture for 30 seconds of WGC-only timing before the full pipeline.
 param([switch]$Uhd,[switch]$Window,[switch]$Hdr,[switch]$Resize,[switch]$Strict60,[switch]$ProbeCapture,[switch]$DeviceLoss,
-      [ValidateRange(0,8)][int]$CpuWorkers=0)
+      [ValidateRange(0,8)][int]$CpuWorkers=0,
+      [ValidateRange(0,3600)][int]$RunSeconds=0)
+if($RunSeconds -and !$Window){throw 'Use -RunSeconds only with -Window.'}
 if($CpuWorkers -gt [Math]::Max(1,[Math]::Floor([Environment]::ProcessorCount/2))){
     throw 'Use at most half the logical processors for this test.'
 }
@@ -92,7 +94,7 @@ $writer.Write([int]192000)
 $writer.Write([byte[]]::new(192000))
 $audio.Position=0
 $player=[Media.SoundPlayer]::new($audio)
-$player.PlayLooping()
+if(!$RunSeconds){$player.PlayLooping()}
 $watch=[Diagnostics.Stopwatch]::StartNew()
 $form.Show()
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class WindowSize { [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd,IntPtr other,int x,int y,int w,int h,uint flags); }'
@@ -170,7 +172,7 @@ $lastUpdate=0
 $overBudget=0
 $maxInterval=0
 try {
-    while($form.Visible -and $watch.Elapsed.TotalSeconds -lt $(if($Uhd){90}else{45})){
+    while($form.Visible -and $watch.Elapsed.TotalSeconds -lt $(if($RunSeconds){$RunSeconds}elseif($Uhd){90}else{45})){
       $anim.Location=[Drawing.Point]::new(340+[int](310*[Math]::Sin($watch.Elapsed.TotalSeconds*2)),350+[int](260*[Math]::Cos($watch.Elapsed.TotalSeconds*3)))
       $form.Update()
       [Windows.Forms.Application]::DoEvents()

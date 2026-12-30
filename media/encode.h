@@ -1,273 +1,365 @@
-using Output = D3D12_VIDEO_ENCODER_OUTPUT_METADATA;
-using Tile = D3D12_VIDEO_ENCODER_FRAME_SUBREGION_METADATA;
-using Layout = D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_SUBREGIONS_LAYOUT_DATA_TILES;
-using Values = D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES;
-struct Oversize {};
-static constexpr UINT NetworkPayload = 2500000 - 9;
-struct Job {
-    Picture frame;
-    Tex data, metadata, resolved, cpu, stats;
-    UINT capacity = 0, readSize = 0, copied = 0;
-    UINT64 lastUse = 0;
-    av1_buffers::Capacity readPolicy;
-    uint8_t *info = nullptr, *bytes = nullptr;
-    D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_CODEC_DATA pic = {};
-    bool key = false;
-    Point end;
-    void resizeReadback(UINT n) {
-        if (readSize == n)
-            return;
-        auto next = buffer(n, true);
-        auto ptr = mapped(next.Get());
-        if (n < readSize)
-            ++vram::shrinks;
-        cpu = std::move(next);
-        bytes = ptr;
-        readSize = n;
+#pragma once
+#include <avrt.h>
+#include "vendor_encoder.h"
+inline bool h26xUnit(const AVPacket &,bool,bool);
+#pragma comment(lib, "avrt.lib")
+
+// Register only the hardware submission thread, never the CPU codecs or
+// the whole process. Failure to join MMCSS leaves normal scheduling intact.
+struct CaptureScheduling {
+    DWORD task = 0;
+    HANDLE registration;
+    explicit CaptureScheduling(bool hardware) noexcept
+        : registration(hardware ? AvSetMmThreadCharacteristicsW(L"Capture", &task) : nullptr) {}
+    CaptureScheduling(const CaptureScheduling &) = delete;
+    ~CaptureScheduling() {
+        if (registration) AvRevertMmThreadCharacteristics(registration);
     }
-    void prepare(UINT size, UINT meta) {
-        if (!stats) {
-            metadata = buffer(meta);
-            resolved = buffer(16384);
-            stats = buffer(16384, true);
-            info = mapped(stats.Get());
+};
+// FFmpeg signals its input fence after encoding. Give it a private fence,
+// never the shared capture timeline (advancing that would release other frames).
+struct Encoder : DeviceUser {
+    // The encoder signals this private timeline too. Return a fence only
+    // after FFmpeg releases the last input reference AND both signals finish.
+    struct FencePool {
+        std::mutex lock;
+        ComPtr<ID3D12Fence> free[Depth];
+        UINT count = 0;
+        ComPtr<ID3D12Fence> take() {
+            std::lock_guard guard(lock);
+            return count ? std::move(free[--count]) : ComPtr<ID3D12Fence>{};
         }
-        if (size > capacity) {
-            data = buffer(size);
-            capacity = size;
+    };
+    struct Input {
+        AVD3D12VAFrame view{};
+        Picture picture;
+        ComPtr<ID3D12Fence> fence;
+        std::shared_ptr<FencePool> pool;
+        ~Input() {
+            if (!fence || !pool) return;
+            const auto done = fence->GetCompletedValue();
+            if (done != view.sync_ctx.fence_value || done >= UINT64_MAX - 2) return;
+            std::lock_guard guard(pool->lock);
+            if (pool->count < Depth) pool->free[pool->count++] = std::move(fence);
+        }
+    };
+    struct Job {
+        Picture picture;
+        bool key = false;
+        ff::Packet packet;
+    } jobs[Depth];
+    const UINT width, height, color, kind;
+    ff::Codec codec;
+    std::unique_ptr<vendor::Encoder> native;
+    std::atomic<UINT> backend{vendor::Direct};
+    const vendor::Mode modeKey;
+    const UINT initialQuality;
+    const bool nativeOnly;
+    const bool automatic;
+    std::unique_ptr<cpu963::Encoder> cpu;
+    std::unique_ptr<vp::Encoder> vpx;
+    std::shared_ptr<FencePool> fences = std::make_shared<FencePool>();
+    std::shared_ptr<WaitCache> waits = std::make_shared<WaitCache>();
+    ComPtr<ID3D12Fence> finished;
+    ComPtr<ID3D12CommandQueue> sync;
+    std::mutex lock;
+    std::condition_variable changed;
+    UINT64 head = 0, tail = 0;
+    bool stop = false, failed = false;
+    ff::Packet returned;
+    std::thread worker;
+
+    Encoder(UINT w, UINT h, UINT fps, UINT quality, UINT mode, bool probe = false, bool software = false, UINT type = 0, bool forceVendor = false, UINT preferred = UINT_MAX)
+        : width(w), height(h), color(mode), kind(type),
+          modeKey{device->GetAdapterLuid(),w,h,fps,mode,type}, initialQuality(quality), nativeOnly(forceVendor),
+          automatic(!forceVendor && preferred==UINT_MAX) {
+        VALID(ff::supports(kind, mode) && (!software || kind == 0));
+        VALID(w >= 16 && h >= 16 && w <= 8192 && h <= 8192 && w * h <= 8192 * 4320 &&
+              fps && fps <= 60 && quality >= 1 && quality <= 255 && mode <= HDR10);
+        if (kind >= vp::VP8) {
+            vpx = std::make_unique<vp::Encoder>(kind,w,h,fps,quality);
+        } else if (software) {
+            VALID(mode == SDR8 && !probe);
+            cpu = std::make_unique<cpu963::Encoder>(w,h,fps,quality);
+        } else {
+            auto choice=automatic ? vendor::preference(modeKey) :
+                (preferred==vendor::Direct ? vendor::UseDirect : vendor::UseVendor);
+            if (forceVendor || (!probe && choice==vendor::UseVendor)) {
+                try {
+                    ComPtr<IDXGIAdapter1> gpu;
+                    if (forceVendor || automatic || vendor::adapter(gpu)==preferred) openNative();
+                } catch (...) { if (forceVendor) throw; }
+            }
+            if (!native) {
+                try { openHardware(w,h,fps,quality); }
+                catch (...) {
+                    codec.reset();
+                    openNative();
+                }
+            }
+            if (!probe && !native && choice==vendor::Unknown && !vram::underPressure()) {
+                try { openNative(); }
+                catch (...) { if (automatic) vendor::preference(modeKey,vendor::UseDirect); }
+            }
+        }
+        if (probe) return;
+        if (cpu || vpx) backend=vendor::Cpu;
+        else if (native && !codec) backend=native->backend;
+        CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&finished)));
+        if (!cpu && !vpx) {
+            D3D12_COMMAND_QUEUE_DESC desc = {D3D12_COMMAND_LIST_TYPE_DIRECT};
+            CHECK(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&sync)));
+        }
+        worker = std::thread([this] { run(); });
+        ++vram::encoders;
+    }
+    void openNative() {
+        native=std::make_unique<vendor::Encoder>(kind,width,height,modeKey.fps,initialQuality,color);
+    }
+    void openHardware(UINT w, UINT h, UINT fps, UINT quality, bool preferSpeed = true) {
+        codec = ff::context(kind, true);
+        auto ctx = codec.get();
+        ctx->width = w;
+        ctx->height = h;
+        ctx->pix_fmt = AV_PIX_FMT_D3D12;
+        ctx->time_base = {1, (int)fps};
+        ctx->framerate = {(int)fps, 1};
+        ctx->gop_size = fps;
+        ctx->max_b_frames = 0;
+        // AV1 global_quality takes a full 8-bit qindex. The private qp
+        // option is limited to 52, which is insufficient for high motion.
+        if (!kind) ctx->global_quality = quality;
+        else {
+            ctx->profile = kind == 1 ? AV_PROFILE_H264_HIGH :
+                (color == SDR8 ? AV_PROFILE_HEVC_MAIN : AV_PROFILE_HEVC_MAIN_10);
+            ff::check(av_opt_set_int(ctx->priv_data, "qp", std::clamp((quality + 2) / 5, 1u, 51u), 0));
+        }
+        ff::describe(ctx, color);
+        ctx->hw_frames_ctx = av_hwframe_ctx_alloc(ctx->hw_device_ctx);
+        VALID(ctx->hw_frames_ctx);
+        auto pool = reinterpret_cast<AVHWFramesContext *>(ctx->hw_frames_ctx->data);
+        pool->format = ctx->pix_fmt;
+        pool->sw_format = ff::format(color);
+        pool->width = w;
+        pool->height = h;
+        ff::check(av_hwframe_ctx_init(ctx->hw_frames_ctx));
+        ff::check(av_opt_set(ctx->priv_data, "rc_mode", "CQP", 0));
+        // One packet per submission even when capture stops on a still desktop.
+        ff::check(av_opt_set_int(ctx->priv_data, "async_depth", 1, 0));
+        // The D3D12 encoder clamps this hint to the driver-supported range.
+        // Keep the default for lower pixel rates and retry without the hint
+        // on drivers that reject the extended rate-control configuration.
+        const bool fast = preferSpeed && UINT64(w) * h * fps >= UINT64(3840) * 2160 * 60 &&
+            av_opt_set_int(ctx->priv_data, "preset", 0, 0) >= 0;
+        const auto rc = avcodec_open2(ctx, ctx->codec, nullptr);
+        if (rc < 0 && fast) {
+            codec.reset();
+            return openHardware(w, h, fps, quality, false);
+        }
+        ff::check(rc);
+    }
+    ~Encoder() {
+        {
+            std::lock_guard guard(lock);
+            stop = true;
+        }
+        changed.notify_one();
+        if (worker.joinable()) worker.join();
+    }
+    ff::Packet encode(Picture picture, bool key, UINT64 pts, const ff::Image &frame) {
+        ff::Packet packet(av_packet_alloc());
+        VALID(frame && packet);
+        auto input = std::make_unique<Input>();
+        input->picture = std::move(picture);
+        auto &pic = *input->picture;
+        input->pool = fences;
+        input->fence = fences->take();
+        if (!input->fence) {
+            CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&input->fence)));
+        }
+        auto &value = input->view.sync_ctx.fence_value;
+        value = input->fence->GetCompletedValue();
+        VALID(value < UINT64_MAX - 2);
+        input->view.texture = pic.tex.Get();
+        input->view.sync_ctx.fence = input->fence.Get();
+        if (pic.point && !Point{pic.ready.Get(), pic.point}.complete()) {
+            CHECK(sync->Wait(pic.ready.Get(), pic.point));
+            CHECK(sync->Signal(input->fence.Get(), ++value));
+        }
+        frame->format = codec->pix_fmt;
+        frame->width = width;
+        frame->height = height;
+        frame->pts = pts;
+        frame->pict_type = key ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        frame->hw_frames_ctx = av_buffer_ref(codec->hw_frames_ctx);
+        VALID(frame->hw_frames_ctx);
+        frame->data[0] = reinterpret_cast<uint8_t *>(&input->view);
+        frame->buf[0] = av_buffer_create(frame->data[0], sizeof(input->view),
+            [](void *p, uint8_t *) { delete static_cast<Input *>(p); }, input.get(), 0);
+        VALID(frame->buf[0]);
+        input.release();
+        ff::check(avcodec_send_frame(codec.get(), frame.get()));
+        av_frame_unref(frame.get());
+        ff::check(avcodec_receive_packet(codec.get(), packet.get()));
+        VALID(packet->size > 0 && packet->pts == (int64_t)pts &&
+              (!key || (packet->flags & AV_PKT_FLAG_KEY)));
+        return packet;
+    }
+    ff::Packet hardware(Picture pic, bool key, UINT64 pts, const ff::Image &frame) {
+        using Clock=std::chrono::steady_clock;
+        ff::Packet alternative;
+        Clock::duration elapsed{};
+        if (native) {
+            try {
+                // Exclude capture completion and first-time shared-handle
+                // setup from the comparison with the D3D12 submission.
+                if (codec) native->prepare(pic);
+                auto start=Clock::now();
+                alternative=native->encode(pic,key,pts);
+                elapsed=Clock::now()-start;
+                bool refresh=!!(alternative->flags&AV_PKT_FLAG_KEY);
+                VALID(kind ? h26xUnit(*alternative,kind==2,refresh) : bw_av1_unit(alternative.get(),refresh));
+                if (!codec) return alternative;
+            } catch (...) {
+                if (nativeOnly || media71::lost.load()) throw;
+                alternative.reset();
+                native.reset();
+                if (automatic) vendor::preference(modeKey,vendor::UseDirect);
+                backend=vendor::Direct;
+                key=true;
+            }
+        }
+        try {
+            if (!codec) openHardware(width,height,modeKey.fps,initialQuality);
+            auto start=Clock::now();
+            auto packet=encode(pic,key,pts,frame);
+            if (!alternative) return packet;
+            if (Clock::now()-start <= elapsed) {
+                native.reset();
+                if (automatic) vendor::preference(modeKey,vendor::UseDirect);
+                return packet;
+            }
+        } catch (...) {
+            if (media71::lost.load()) throw;
+            if (!alternative) {
+                openNative();
+                alternative=native->encode(pic,true,pts);
+                VALID(kind ? h26xUnit(*alternative,kind==2,true) : bw_av1_unit(alternative.get(),true));
+            }
+        }
+        codec.reset();
+        backend=native->backend;
+        if (automatic) vendor::preference(modeKey,vendor::UseVendor);
+        return alternative;
+    }
+    // libavcodec can wait for GPU readback. Only this bounded worker does so.
+    void run() noexcept {
+        CaptureScheduling scheduling(!cpu && !vpx);
+        UINT64 next = 0;
+        try {
+            ff::Image frame(av_frame_alloc());
+            for (;;) {
+                std::unique_lock guard(lock);
+                changed.wait(guard, [&]{ return stop || next < tail; });
+                if (stop) return;
+                auto &job = jobs[next % Depth];
+                auto pic = std::move(job.picture);
+                const bool key = job.key;
+                guard.unlock();
+                ff::Packet packet;
+                if (vpx) packet=vpx->encode(*pic,key,next);
+                else if (cpu) packet=cpu->encode(*pic,key,next);
+                else {
+                    try {
+                        packet=hardware(pic,key,next,frame);
+                    } catch (...) {
+                        // Only AV1 SDR can switch to software without changing
+                        // the negotiated stream. Restart its reference chain.
+                        if (nativeOnly || kind || modeKey.fps>30 || pic->h>1080 ||
+                            !cpu963::allowed(width,height,color) || media71::lost.load()) throw;
+                        native.reset();
+                        codec.reset();
+                        cpu=std::make_unique<cpu963::Encoder>(width,height,modeKey.fps,initialQuality);
+                        packet=cpu->encode(*pic,true,next);
+                        backend=vendor::Cpu;
+                    }
+                }
+                guard.lock();
+                job.packet = std::move(packet);
+                CHECK(finished->Signal(++next));
+            }
+        } catch (...) {
+            std::lock_guard guard(lock);
+            failed = true;
+            if (FAILED(device->GetDeviceRemovedReason())) media71::removed();
+            finished->Signal(tail);
         }
     }
-} jobs[Depth];
-UINT capacity = 0, metaSize = 0;
-av1_buffers::Forecast forecast;
-UINT64 head = 0, tail = 0;
-Commands<ID3D12VideoEncodeCommandList2> cmd;
-Graphics copy;
-Tex refs[2];
-Point pending() const {
-    if (auto p = copy.pending(); p.value)
-        return p;
-    return cmd.pending();
+    Point completion() const { return {finished.Get(), head + 1}; }
+    int push(const Picture &picture, bool key) {
+        std::lock_guard guard(lock);
+        VALID(!failed && !media71::lost.load());
+        if (tail - head >= Depth) { ++pressure; return 0; }
+        auto &job = jobs[tail++ % Depth];
+        job.picture = picture;
+        job.key = key;
+        changed.notify_one();
+        return 1;
+    }
+    int pop(const uint8_t **data, int *key) {
+        std::lock_guard guard(lock);
+        VALID(!failed && head < tail);
+        if (!completion().complete()) return 0;
+        returned = std::move(jobs[head++ % Depth].packet);
+        VALID(returned && !media71::lost.load());
+        *data = returned->data;
+        *key = !!(returned->flags & AV_PKT_FLAG_KEY);
+        return returned->size;
+    }
+};
+API UINT bw_encoder_backend(Encoder *e) {
+    return e ? e->backend.load() : 0;
 }
-UINT sub[2] = {}, index = 0, step = 0;
-bool array = false, canChange = false;
-Bytes packet;
-void allocate(D3D12_VIDEO_ENCODER_SUPPORT_FLAGS flags) {
-    D3D12_FEATURE_DATA_VIDEO_ENCODER_RESOURCE_REQUIREMENTS req = {};
-    req.Codec = codec;
-    req.Profile = profile;
-    req.InputFormat = fmt;
-    req.PictureTargetResolution = res;
-    CHECK(vd->CheckFeatureSupport(D3D12_FEATURE_VIDEO_ENCODER_RESOURCE_REQUIREMENTS, &req, sizeof req));
-    VALID(req.IsSupported);
-    canChange = flags & D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RATE_CONTROL_RECONFIGURATION_AVAILABLE;
-    array = (flags & D3D12_VIDEO_ENCODER_SUPPORT_FLAG_RECONSTRUCTED_FRAMES_REQUIRE_TEXTURE_ARRAYS) != 0;
-    auto rf = D3D12_RESOURCE_FLAG_VIDEO_ENCODE_REFERENCE_ONLY | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
-    refs[0] = texture(res.Width, res.Height, fmt, rf, array ? 2 : 1);
-    refs[1] = array ? refs[0] : texture(res.Width, res.Height, fmt, rf);
-    sub[1] = array ? 1 : 0;
-    cmd.create(D3D12_COMMAND_LIST_TYPE_VIDEO_ENCODE);
-    copy.create(D3D12_COMMAND_LIST_TYPE_COPY, nullptr, Readback);
-    // Allow high-entropy pictures to complete before deciding to requantize.
-    // Allocate for coded area and bit depth, grow on driver overflow.
-    capacity =
-        std::clamp<UINT>(std::bit_ceil(res.Width * res.Height * (color ? 2u : 1u)), 1u << 20, 64u << 20);
-    metaSize = std::max(req.MaxEncoderOutputMetadataBufferSize, 16384U);
+// A manual preference bypasses timing and never changes the automatic cache.
+// Keep the usual same-codec recovery if opening or submitting fails.
+API Encoder *bw_preferred_encoder(UINT backend, UINT kind, UINT w, UINT h, UINT fps, UINT quality, UINT color) {
+    if (backend==vendor::Cpu || backend>vendor::Intel || kind>2 ||
+        w<16 || h<16 || w>8192 || h>8192) return nullptr;
+    try { return new Encoder((w+63)&~63u,(h+15)&~15u,fps,quality,color,false,false,kind,false,backend); }
+    catch (...) { return nullptr; }
 }
-void barrier(UINT slot, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
-    if (!array)
-        cmd.transition(refs[slot].Get(), before, after);
-    else
-        for (UINT plane = 0; plane < 2; plane++)
-            cmd.transition(refs[slot].Get(), before, after, slot + 2 * plane);
+API Encoder *bw_vendor_encoder(UINT kind, UINT w, UINT h, UINT fps, UINT quality, UINT color) {
+    if (kind>2 || w<16 || h<16 || w>8192 || h>8192) return nullptr;
+    try { return new Encoder((w+63)&~63u,(h+15)&~15u,fps,quality,color,false,false,kind,true); }
+    catch (...) { return nullptr; }
 }
-bool push(const Picture &inputFrame, bool force) {
-    VALID(!media71::lost.load());
-    if (tail - head == Depth || !cmd.available() || !copy.available()) {
-        ++pressure;
-        return false;
-    }
-    const bool tight = vram::underPressure();
-    auto &j = jobs[tail % Depth];
-    // [head,tail) owns the submitted jobs. Only pop() can advance head,
-    // after the final copy fence has completed and the packet is packed.
-    // Prefer the hottest free slot. E.g. a one-frame pipeline needs just one
-    // bitstream buffer even though the submission ring can handle four.
-    for (UINT64 i = tail + 1; i < head + Depth; ++i) {
-        auto &idle = jobs[i % Depth];
-        if (idle.lastUse > j.lastUse)
-            std::swap(idle, j);
-        if (idle.lastUse && tail - idle.lastUse >= (tight ? 12u : 180u)) {
-            idle = Job{};
-            ++vram::shrinks;
-        }
-    }
-    j.prepare(capacity, metaSize);
-    j.frame = inputFrame;
-    auto input = inputFrame->tex.Get();
-    if (inputFrame->point)
-        CHECK(cmd.queue->Wait(inputFrame->ready.Get(), inputFrame->point));
-    auto &data = j.data, &metadata = j.metadata, &resolved = j.resolved;
-    const bool key = force || step >= gop.IntraDistance || step == 0;
-    if (key)
-        step = 0;
-    j.key = key;
-    j.copied = std::min({capacity, NetworkPayload, forecast.bytes[key]});
-    j.resizeReadback(j.readPolicy.target(j.readSize, j.copied, tight));
-    auto &pic = j.pic;
-    pic = {};
-    pic.FrameType = (D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE)(key ? 0 : 1);
-    pic.InterpolationFilter = D3D12_VIDEO_ENCODER_AV1_INTERPOLATION_FILTERS_SWITCHABLE;
-    pic.TxMode = tx[key ? 0 : 1];
-    pic.OrderHint = order ? step : 0;
-    pic.SuperResDenominator = 8;
-    pic.PictureIndex = step;
-    pic.PrimaryRefFrame = key ? 7 : 0;
-    pic.RefreshFrameFlags = key ? 255 : 1;
-    pic.Quantization.BaseQIndex = quant.ConstantQP_FullIntracodedFrame;
-    if (key)
-        pic.Flags = D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_FLAG_ENABLE_ERROR_RESILIENT_MODE;
-    for (auto &d : pic.ReferenceFramesReconPictureDescriptors)
-        d.ReconstructedPictureResourceIndex = 0xff;
-    D3D12_VIDEO_ENCODER_ENCODEFRAME_INPUT_ARGUMENTS args = {};
-    args.SequenceControlDesc = seq;
-    args.pInputFrame = input;
-    auto &control = args.PictureControlDesc;
-    control.Flags = D3D12_VIDEO_ENCODER_PICTURE_CONTROL_FLAG_USED_AS_REFERENCE_PICTURE;
-    control.PictureControlCodecData.DataSize = sizeof(pic);
-    control.PictureControlCodecData.pAV1PicData = &pic;
-    const UINT last = index ^ 1;
-    ID3D12Resource *ref = refs[last].Get();
-    if (!key) {
-        control.ReferenceFrames = {1, &ref, &sub[last]};
-        auto &d = pic.ReferenceFramesReconPictureDescriptors[0];
-        d.ReconstructedPictureResourceIndex = 0;
-        d.PictureIndex = step - 1;
-        d.OrderHint = order ? step - 1 : 0;
-        d.FrameType = (D3D12_VIDEO_ENCODER_AV1_FRAME_TYPE)(step == 1 ? 0 : 1);
-    }
-    D3D12_VIDEO_ENCODER_ENCODEFRAME_OUTPUT_ARGUMENTS out = {};
-    out.Bitstream = {data.Get(), 0};
-    out.ReconstructedPicture = {refs[index].Get(), sub[index]};
-    out.EncoderOutputMetadata = {metadata.Get(), 0};
-    D3D12_VIDEO_ENCODER_RESOLVE_METADATA_INPUT_ARGUMENTS ri = {};
-    ri.EncoderCodec = codec;
-    ri.EncoderProfile = profile;
-    ri.EncoderInputFormat = fmt;
-    ri.EncodedPictureEffectiveResolution = res;
-    ri.HWLayoutMetadata = out.EncoderOutputMetadata;
-    D3D12_VIDEO_ENCODER_RESOLVE_METADATA_OUTPUT_ARGUMENTS ro = {{resolved.Get(), 0}};
-    constexpr auto common = D3D12_RESOURCE_STATE_COMMON, rd = D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ,
-                   wr = D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE;
-    cmd.begin();
-    cmd.transition(input, common, rd);
-    barrier(index, common, wr);
-    if (!key)
-        barrier(last, common, rd);
-    cmd.transition(data.Get(), common, wr);
-    cmd.transition(metadata.Get(), common, wr);
-    cmd.list->EncodeFrame(encoder.Get(), heap.Get(), &args, &out);
-    cmd.transition(metadata.Get(), wr, rd);
-    cmd.transition(resolved.Get(), common, wr);
-    cmd.list->ResolveEncoderOutputMetadata(&ri, &ro);
-    cmd.transition(resolved.Get(), wr, common);
-    cmd.transition(metadata.Get(), rd, common);
-    cmd.transition(data.Get(), wr, common);
-    cmd.transition(input, rd, common);
-    barrier(index, wr, common);
-    if (!key)
-        barrier(last, rd, common);
-    cmd.submit();
-    copy.after(cmd);
-    copy.begin();
-    copy.list->CopyResource(j.stats.Get(), resolved.Get());
-    copy.list->CopyBufferRegion(j.cpu.Get(), 0, data.Get(), 0, j.copied);
-    copy.submit();
-    j.end = copy.point();
-    j.lastUse = ++tail;
-    if (tight)
-        ++vram::tightFrames;
-    seq.Flags = {};
-    index ^= 1;
-    ++step;
-    return true;
+API Encoder *bw_h26x_encoder(UINT kind, UINT w, UINT h, UINT fps, UINT quality, UINT color) {
+    if (kind >= vp::VP8 && !vp::validSize(w,h)) return nullptr;
+    if (!kind || !ff::supports(kind,color) || w < 16 || h < 16 || w > 8192 || h > 8192) return nullptr;
+    try { return new Encoder((w+63)&~63u,(h+15)&~15u,fps,quality,color,false,false,kind); }
+    catch (...) { return nullptr; }
 }
-int pop(int *isKey) {
-    VALID(head < tail);
-    auto &j = jobs[head % Depth];
-    if (!j.end.complete())
-        return 0;
-    VALID(j.end.fence->GetCompletedValue() != UINT64_MAX);
-    const auto &pic = j.pic;
-    bool key = j.key;
-    auto m = (const Output *)j.info;
-    auto tile = (const Tile *)(m + 1);
-    auto count = tiles.RowCount * tiles.ColCount;
-    if (m->EncodedBitstreamWrittenBytesCount > capacity)
-        throw Oversize{};
-    if (m->EncodedBitstreamWrittenBytesCount > NetworkPayload)
-        throw Oversize{};
-    VALID(!m->EncodeErrorFlags && m->WrittenSubregionsCount == count && count > 0 && count <= 8);
-    auto layout = (const Layout *)(tile + count);
-    auto vals = (const Values *)(layout + 1);
-#ifdef PROBE
-    fprintf(stderr,
-            "stats errors=%llu n=%llu bytes=%llu tile %llu %llu %llu rows=%llu cols=%llu qp=%llu "
-            "lf=%llu/%llu delta=%llu seg=%llu prim=%llu\n",
-            m->EncodeErrorFlags, m->WrittenSubregionsCount, m->EncodedBitstreamWrittenBytesCount,
-            tile->bStartOffset, tile->bSize, tile->bHeaderSize, layout->RowCount, layout->ColCount,
-            vals->Quantization.BaseQIndex, vals->LoopFilter.LoopFilterLevel[0],
-            vals->LoopFilter.LoopFilterLevel[1], vals->QuantizationDelta.DeltaQPresent,
-            vals->SegmentationConfig.NumSegments, vals->PrimaryRefFrame);
-#endif
-    size_t length = 0;
-    for (UINT i = 0; i < count; i++) {
-        if (!tile[i].bSize || tile[i].bSize > capacity - length)
-            throw Oversize{};
-        if (tile[i].bSize > NetworkPayload - length)
-            throw Oversize{};
-        VALID(tile[i].bSize > tile[i].bStartOffset);
-        length += tile[i].bSize;
-    }
-    if (length > j.copied) {
-        // The first readback has finished. Copy only the missing suffix if the
-        // committed buffer still fits, otherwise populate a new buffer in full.
-        const UINT offset = j.readSize >= length ? j.copied : 0;
-        if (!offset) {
-            j.resizeReadback(std::bit_ceil(UINT(length)));
-            j.readPolicy.quiet = 0;
-        }
-        copy.begin();
-        copy.list->CopyBufferRegion(j.cpu.Get(), offset, j.data.Get(), offset, length - offset);
-        copy.submit();
-        ++vram::extraCopies;
-        j.end = copy.point();
-        j.copied = UINT(length);
-        return 0;
-    }
-    forecast.observe(key, UINT(length));
-    if (count == 1)
-        pack(pic, *vals, j.bytes + tile->bStartOffset, length - tile->bStartOffset, key, 0);
-    else {
-        VALID(layout->ColCount == tiles.ColCount && layout->RowCount == tiles.RowCount);
-        Bytes group = {0}; // one tile group with every tile in raster order
-        size_t offset = 0;
-        for (UINT i = 0; i < count; i++) {
-            const auto size = tile[i].bSize - tile[i].bStartOffset;
-            if (i + 1 < count)
-                for (int j = 0; j < 4; j++)
-                    group.push_back((uint8_t)((size - 1) >> (j * 8)));
-            group.insert(group.end(), j.bytes + offset + tile[i].bStartOffset,
-                         j.bytes + offset + tile[i].bSize);
-            offset += tile[i].bSize;
-        }
-        pack(pic, *vals, group.data(), group.size(), key, (UINT)layout->ContextUpdateTileId);
-    }
-    if (packet.size() > NetworkPayload)
-        throw Oversize{};
-    *isKey = key;
-    j.frame.reset();
-    ++head;
-    return int(packet.size());
+API Encoder *bw_av1_encoder(UINT w, UINT h, UINT fps, UINT quality, UINT color) {
+    try {
+        VALID(w <= 8192 && h <= 8192);
+        return new Encoder((w + 63) & ~63u, (h + 15) & ~15u, fps, quality, color);
+    } catch (...) { return nullptr; }
 }
-#include "obu.h"
+API Encoder *bw_cpu_encoder963(UINT w, UINT h, UINT fps, UINT quality, UINT color) {
+    if (!cpu963::allowed(w,h,color) || h>1080 || fps>30) return nullptr;
+    try { return new Encoder((w+63)&~63u,(h+15)&~15u,fps,quality,color,false,true); }
+    catch (...) { return nullptr; }
+}
+API void oz_drop_encoder(Encoder *e) { delete e; }
+API int bw_av1_push(Encoder *e, Picture *frame, int force) {
+    try {
+        VALID(e && frame && *frame);
+        auto &pic = **frame;
+        VALID(e->width == ((pic.w + 63) & ~63u) && e->height == ((pic.h + 15) & ~15u));
+        VALID(pic.tex->GetDesc().Format == videoFormat(e->color));
+        return e->push(*frame, force != 0);
+    } catch (...) { return -1; }
+}
+API int oz_pop19(Encoder *e, const uint8_t **out, int *key) {
+    try { return e->pop(out, key); } catch (...) { return -1; }
+}

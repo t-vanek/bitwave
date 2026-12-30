@@ -760,6 +760,22 @@ mod tests {
 
     #[tokio::test]
     async fn configured_tcp_no_udp_or_dht() -> Result<()> {
+        local_tcp(None).await
+    }
+
+    #[tokio::test]
+    #[ignore = "DX12 AV1 rate control over a local TCP volunteer relay"]
+    async fn hardware_av1_local_volunteer_rate() -> Result<()> {
+        local_tcp(Some(60)).await
+    }
+
+    #[tokio::test]
+    #[ignore = "Local volunteer TCP relay, 4K AV1 stress with frequent keyframes"]
+    async fn hardware_av1_loaded_volunteer_rate() -> Result<()> {
+        local_tcp(Some(4)).await
+    }
+
+    async fn local_tcp(key_interval: Option<u32>) -> Result<()> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let addr = listener.local_addr()?.to_string();
         let (tx, mut status) = watch::channel(String::new());
@@ -800,6 +816,9 @@ mod tests {
         })
         .await?;
         assert!(status.borrow().contains("bez zveřejnění"));
+        if let Some(interval) = key_interval {
+            measure_relay(&s, &b, interval).await?;
+        }
         server.abort();
         Ok(())
     }
@@ -1107,6 +1126,98 @@ mod tests {
         servers[1].abort();
         Ok(())
     }
+    async fn measure_relay(s: &Session, b: &Session, key_interval: u32) -> Result<()> {
+        use crate::{
+            metrics::Rate,
+            video::{Compressor, Quality, negotiation::Offer},
+        };
+        let q = Quality {
+            height: 2160,
+            kbps: 32_000,
+            ..Quality::default()
+        };
+        let offer = Offer::new((3840, 2160), q);
+        let mut moving = crate::av1::benchmark::moving_video(q)?;
+        let mut enc = Compressor::new(q)?;
+        let mut controller = Rate::default();
+        // exercise_tunnel already decoded a small connectivity probe.
+        let initial_frames = b.metrics.snapshot().frames;
+        let mut high = 0;
+        let mut throughput = Vec::new();
+        let mut reports = 0;
+        let mut sent = 0;
+        let mut last = None;
+        let mut cadence = tokio::time::interval(q.period());
+        cadence.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(17) {
+            cadence.tick().await;
+            let sample = s.metrics.snapshot();
+            let state = controller.update(q, offer, sample, std::time::Instant::now());
+            if last != Some(state.tick) {
+                last = Some(state.tick);
+                if sample.link.volunteer
+                    && sample.link.receivers == 1
+                    && sample.link.relay_written > 0
+                {
+                    high = high.max(state.cap);
+                    throughput.push(sample.link.received_kbps.unwrap());
+                    reports += 1;
+                    println!(
+                        "relay t={} cap={} target={} video={:?} received={:?} fps={:?}",
+                        start.elapsed().as_secs(),
+                        state.cap,
+                        state.target,
+                        state.actual,
+                        sample.link.received_kbps,
+                        sample.link.received_fps
+                    );
+                }
+            }
+            if s.metrics.video.paced() {
+                continue;
+            }
+            assert!(enc.reconfigure(Quality {
+                kbps: state.target,
+                ..q
+            })?);
+            let input = moving(sent)?;
+            let frame = enc.encode(
+                &input,
+                sent.is_multiple_of(key_interval) || s.metrics.video.take_key(),
+            )?;
+            s.metrics
+                .frame(offer.dimensions(), frame.len(), state.target, "test");
+            s.tx.try_send(Input::Screen(frame.into())).unwrap();
+            sent += 1;
+        }
+        // Include packets still in transit without extending the sampling window.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let decoded = loop {
+            let received = b.metrics.snapshot().frames.saturating_sub(initial_frames);
+            if received >= u64::from(sent) || Instant::now() >= deadline {
+                break received;
+            }
+            sleep(Duration::from_millis(10)).await;
+        };
+        println!("sent={sent} decoded={decoded} reports={reports} highest_budget={high}");
+        assert!(decoded > 300 && decoded <= u64::from(sent) && reports >= 6 && high <= q.kbps);
+        assert!(
+            decoded * 10 >= u64::from(sent) * 9,
+            "relay delivered less than 90%"
+        );
+        throughput.sort_unstable();
+        let median =
+            (throughput[(throughput.len() - 1) / 2] + throughput[throughput.len() / 2]) / 2;
+        println!("key_interval={key_interval} receiver_median_kbps={median}");
+        if key_interval == 60 {
+            assert!(high > 24_000);
+        } else {
+            assert!(median >= 12_000 && throughput.iter().filter(|v| **v >= 16_000).count() >= 3);
+        }
+        Ok(())
+    }
+
     async fn exercise_tunnel(s: &Session, b: &Session) -> Result<()> {
         for client in [s, b] {
             wait(client,"tunnel",|e|matches!(e,Output::Report(Event::State(r)) if r.members.len()==2 && r.members.values().filter(|m|m.volunteer && m.hybrid).count()==1)).await?;
@@ -1147,8 +1258,11 @@ mod tests {
             |e| matches!(e,Output::Report(Event::State(r)) if r.sharing.is_some() && r.sound),
         )
         .await?;
-        s.tx.try_send(Input::Sound(vec![12; crate::app_sound::BYTES]))
-            .unwrap();
+        s.tx.try_send(Input::Sound(
+            vec![12; crate::app_sound::BYTES],
+            crate::metrics::clock::micros(),
+        ))
+        .unwrap();
         let mut enc = crate::video::Compressor::new(crate::video::Quality::default())?;
         let raw = crate::video::sample(640, 360);
         let frame = enc.encode(&raw, true)?;

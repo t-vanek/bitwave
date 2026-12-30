@@ -1,4 +1,4 @@
-use crate::video::Color;
+use crate::video::{Color, VideoCodec};
 use anyhow::{Result, bail, ensure};
 use eframe::egui;
 use eframe::egui_wgpu::RenderState;
@@ -8,21 +8,44 @@ use wgpu::hal::api::Dx12;
 use windows58::{Win32::Graphics::Direct3D12::ID3D12Resource, core::Interface};
 
 pub mod benchmark;
+pub mod recording;
+// Used only by the independent resolution inspector binary.
+#[allow(dead_code)]
+pub(crate) mod probe;
 
 type Handle = *mut c_void;
+type OpenEncoder = unsafe extern "C" fn(u32, u32, u32, u32, u32) -> Handle;
+type OpenDecoder = unsafe extern "C" fn() -> Handle;
+#[derive(Clone, Copy)]
+struct PatchApi {
+    begin: unsafe extern "C" fn(Handle, *const u32, u32) -> Handle,
+    poll: unsafe extern "C" fn(Handle, *mut u8, u32) -> i32,
+    release: unsafe extern "C" fn(Handle),
+}
 struct Api {
+    ffmpeg: u32,
+    probes: Option<PatchApi>,
+    scene: Option<unsafe extern "C" fn(Handle, *const u8, u32, u32, u32) -> i32>,
     bind: unsafe extern "C" fn(Handle, Handle) -> i32,
     rebind: unsafe extern "C" fn(Handle, Handle) -> i32,
     unbind: unsafe extern "C" fn() -> i32,
     health: unsafe extern "C" fn() -> i32,
     stats: unsafe extern "C" fn(*mut u64),
     request_hdr: unsafe extern "C" fn(Handle, u32),
-    reconfigure: unsafe extern "C" fn(Handle, u32) -> i32,
-    encoder: unsafe extern "C" fn(u32, u32, u32, u32, u32) -> Handle,
-    decoder: unsafe extern "C" fn() -> Handle,
+    encoder: OpenEncoder,
+    backend: Option<unsafe extern "C" fn(Handle) -> u32>,
+    preferred_encoder: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32, u32, u32) -> Handle>,
+    vendor_encoder: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32, u32) -> Handle>,
+    decoder: OpenDecoder,
+    h26x_encoder: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32, u32) -> Handle>,
+    decoder_software: Option<unsafe extern "C" fn(Handle) -> i32>,
+    h26x_decoder: Option<unsafe extern "C" fn(u32) -> Handle>,
+    codec_rates: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> u32>,
+    cpu_encoder: Option<OpenEncoder>,
+    cpu_decoder: Option<OpenDecoder>,
     drop_encoder: unsafe extern "C" fn(Handle),
     drop_decoder: unsafe extern "C" fn(Handle),
-    push: unsafe extern "C" fn(Handle, Handle, i32, u32) -> i32,
+    push: unsafe extern "C" fn(Handle, Handle, i32) -> i32,
     pop: unsafe extern "C" fn(Handle, *mut *const u8, *mut i32) -> i32,
     input: unsafe extern "C" fn(Handle, *const u8, i32, i32, u32, u32, u32) -> i32,
     output: unsafe extern "C" fn(Handle, *mut Handle, *mut Handle) -> i32,
@@ -40,11 +63,13 @@ struct Api {
     capture: unsafe extern "C" fn(Handle, u32, u32, u32) -> Handle,
     drop_capture: unsafe extern "C" fn(Handle),
     frame: unsafe extern "C" fn(Handle, Handle, u32, u32, *mut Handle, *mut i32) -> Handle,
+    effect: Option<unsafe extern "C" fn(Handle, u32)>,
     drop_frame: unsafe extern "C" fn(Handle),
     #[cfg(test)]
     noise: unsafe extern "C" fn(u32) -> Handle,
     #[cfg(test)]
     pixel: unsafe extern "C" fn(Handle, u32, u32, *mut u8) -> i32,
+    patches: Option<unsafe extern "C" fn(Handle, *const u32, u32, *mut u8, u32) -> i32>,
     _lib: Library,
 }
 
@@ -60,10 +85,7 @@ fn api() -> Option<&'static Api> {
             root
         };
         let media = root.join("media");
-        let mut path = media.join("BitWave.Media.dll");
-        if !path.try_exists().ok()? {
-            path = media.join("ozmedia.dll");
-        }
+        let path = media.join("BitWave.Media.dll");
         // SAFETY: the installed bridge is built from media/dx12.cpp. Resolve only
         // from its absolute location and System32, never the current directory.
         unsafe {
@@ -73,19 +95,35 @@ fn api() -> Option<&'static Api> {
                     eprintln!("loading {path:?}: {_e}");
                 })
                 .ok()?;
+            // The old native bridge uses a different rate-control ABI.
+            let ffmpeg = lib
+                .get::<unsafe extern "C" fn() -> u32>(b"bw_ffmpeg_av1")
+                .ok()?();
+            if ffmpeg == 0 {
+                return None;
+            }
             Some(Api {
+                ffmpeg,
                 bind: *lib.get(b"oz_set_device").ok()?,
                 rebind: *lib.get(b"oz_rebind71").ok()?,
                 unbind: *lib.get(b"oz_unbind71").ok()?,
                 health: *lib.get(b"oz_health71").ok()?,
                 stats: *lib.get(b"oz_stats71").ok()?,
                 request_hdr: *lib.get(b"oz_hdr71").ok()?,
-                reconfigure: *lib.get(b"oz_reconfigure").ok()?,
-                encoder: *lib.get(b"oz_encoder17").ok()?,
+                encoder: *lib.get(b"bw_av1_encoder").ok()?,
                 decoder: *lib.get(b"oz_decoder").ok()?,
+                backend: lib.get(b"bw_encoder_backend").ok().map(|s| *s),
+                preferred_encoder: lib.get(b"bw_preferred_encoder").ok().map(|s| *s),
+                vendor_encoder: lib.get(b"bw_vendor_encoder").ok().map(|s| *s),
+                h26x_encoder: lib.get(b"bw_h26x_encoder").ok().map(|s| *s),
+                decoder_software: lib.get(b"bw_decoder_software").ok().map(|s| *s),
+                h26x_decoder: lib.get(b"bw_h26x_decoder").ok().map(|s| *s),
+                codec_rates: lib.get(b"bw_codec_rates").ok().map(|s| *s),
+                cpu_encoder: lib.get(b"bw_cpu_encoder963").ok().map(|s| *s),
+                cpu_decoder: lib.get(b"bw_cpu_decoder963").ok().map(|s| *s),
                 drop_encoder: *lib.get(b"oz_drop_encoder").ok()?,
                 drop_decoder: *lib.get(b"oz_drop_decoder").ok()?,
-                push: *lib.get(b"oz_push19").ok()?,
+                push: *lib.get(b"bw_av1_push").ok()?,
                 pop: *lib.get(b"oz_pop19").ok()?,
                 input: *lib.get(b"oz_input19").ok()?,
                 output: *lib.get(b"oz_output19").ok()?,
@@ -103,11 +141,21 @@ fn api() -> Option<&'static Api> {
                 capture: *lib.get(b"oz_capture17").ok()?,
                 drop_capture: *lib.get(b"oz_drop_capture").ok()?,
                 frame: *lib.get(b"oz_frame18").ok()?,
+                effect: lib.get(b"bw_effect").ok().map(|s| *s),
                 drop_frame: *lib.get(b"oz_drop_frame").ok()?,
                 #[cfg(test)]
                 noise: *lib.get(b"oz_noise18").ok()?,
                 #[cfg(test)]
                 pixel: *lib.get(b"oz_pixel").ok()?,
+                scene: lib.get(b"oz_benchmark_scene899").ok().map(|symbol| *symbol),
+                probes: (|| {
+                    Some(PatchApi {
+                        begin: *lib.get(b"oz_benchmark_begin898").ok()?,
+                        poll: *lib.get(b"oz_benchmark_poll898").ok()?,
+                        release: *lib.get(b"oz_benchmark_drop898").ok()?,
+                    })
+                })(),
+                patches: lib.get(b"oz_benchmark_patches").ok().map(|symbol| *symbol),
                 _lib: lib,
             })
         }
@@ -118,6 +166,45 @@ pub fn rates(w: u32, h: u32, color: Color, encode: bool) -> u8 {
     api().map_or(0, |a| unsafe {
         (a.rates)(w, h, color as u32, encode as u32) as u8
     })
+}
+pub fn codec_rates(kind: VideoCodec, w: u32, h: u32, color: Color, encode: bool) -> u8 {
+    if kind == VideoCodec::Av1 {
+        return effective_rates(w, h, color, encode);
+    }
+    if !kind.supports(color) {
+        return 0;
+    }
+    let Some(api) = api().filter(|a| a.h26x_encoder.is_some() && a.h26x_decoder.is_some()) else {
+        return 0;
+    };
+    let mask = api.codec_rates.map_or(0, |f| unsafe {
+        f(kind as u32, w, h, color as u32, encode as u32) as u8
+    });
+    if !encode
+        && mask == 0
+        && api.decoder_software.is_some()
+        && matches!(kind, VideoCodec::H264 | VideoCodec::Hevc)
+    {
+        cpu_rates(w, h, color)
+    } else {
+        mask
+    }
+}
+pub fn cpu_rates(w: u32, h: u32, color: Color) -> u8 {
+    if color == Color::Sdr8
+        && (16..=4096).contains(&w)
+        && (16..=1080).contains(&h)
+        && api().is_some_and(|a| a.cpu_encoder.is_some() && a.cpu_decoder.is_some())
+        && !device_lost()
+    {
+        0b00111 // 15 / 24 / 30; the CPU path is never advertised as 4K HDR.
+    } else {
+        0
+    }
+}
+pub fn effective_rates(w: u32, h: u32, color: Color, encode: bool) -> u8 {
+    let hw = rates(w, h, color, encode);
+    if hw == 0 { cpu_rates(w, h, color) } else { hw }
 }
 pub fn hdr_active() -> bool {
     api().is_some_and(|a| unsafe { (a.hdr_active)() != 0 })
@@ -130,13 +217,24 @@ pub fn available() -> bool {
     if device_lost() {
         return false;
     }
-    *SUPPORTED
-        .lock()
-        .unwrap()
-        .get_or_insert_with(|| Codec::decoder().is_some())
+    *SUPPORTED.lock().unwrap().get_or_insert_with(|| {
+        // libavcodec negotiates hardware only on the first packet. Don't
+        // advertise AV1 from a successfully allocated context alone.
+        effective_rates(1920, 1080, Color::Sdr8, false) != 0 && Codec::decoder().is_some()
+    })
 }
 
 static RENDER: std::sync::Mutex<Option<RenderState>> = std::sync::Mutex::new(None);
+// A recovered renderer may have the same LUID. Probes belong to one binding,
+// including any work that was still queued when the device was replaced.
+static BINDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn adapter_epoch() -> u64 {
+    BINDING.load(std::sync::atomic::Ordering::Acquire)
+}
+fn binding_changed() {
+    *SUPPORTED.lock().unwrap() = None;
+    BINDING.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
 fn render_state() -> Option<RenderState> {
     RENDER.lock().unwrap().clone()
 }
@@ -153,9 +251,13 @@ pub fn unbind() -> Result<()> {
         );
         thread::sleep(std::time::Duration::from_millis(10));
     }
-    let old = RENDER.lock().unwrap().take();
+    let old = {
+        let mut slot = RENDER.lock().unwrap();
+        windows_capture::d3d11::clear_capture_adapter();
+        binding_changed();
+        slot.take()
+    };
     drop(old);
-    *SUPPORTED.lock().unwrap() = None;
     Ok(())
 }
 pub fn bind(render: &RenderState, recovering: bool) -> Result<()> {
@@ -170,17 +272,22 @@ pub fn bind(render: &RenderState, recovering: bool) -> Result<()> {
             .as_hal::<Dx12>()
             .ok_or_else(|| anyhow::anyhow!("Vyžadováno DirectX 12"))?;
         let luid = d.raw_device().GetAdapterLuid();
-        windows_capture::d3d11::set_capture_adapter(luid.LowPart, luid.HighPart);
         let attach = if recovering { api.rebind } else { api.bind };
         ensure!(
             attach(d.raw_device().as_raw(), d.raw_queue().as_raw()) == 1,
             "Nelze připojit video ke grafickému zařízení."
         );
+        windows_capture::d3d11::set_capture_adapter(luid.LowPart, luid.HighPart);
     }
     *slot = Some(render.clone());
+    binding_changed();
     Ok(())
 }
 pub struct Surface {
+    pub codec: VideoCodec,
+    pub captured: Option<u64>,
+    #[cfg(test)]
+    pub(crate) packet_seq: Option<u32>,
     pub received: Option<std::time::Instant>,
     pub color: Color,
     hdr: Option<ID3D12Resource>,
@@ -192,9 +299,13 @@ impl Surface {
     // SAFETY: Each returned texture pointer carries one owned COM reference.
     unsafe fn take(ptr: Handle, w: u32, h: u32, source_size: (u32, u32)) -> Self {
         Self {
+            codec: VideoCodec::Av1,
             color: Color::Sdr8,
             hdr: None,
             received: None,
+            captured: None,
+            #[cfg(test)]
+            packet_seq: None,
             raw: unsafe { ID3D12Resource::from_raw(ptr) },
             size: [w as usize, h as usize],
             source_size,
@@ -235,6 +346,7 @@ impl HdrWindow {
 // The native shader writes this resource on wgpu's own direct queue. Retain
 // one registration across frames, release it on resize or when the view closes.
 pub struct Texture {
+    pub codec: VideoCodec,
     serial: u64,
     pub color: Color,
     hdr: Option<ID3D12Resource>,
@@ -247,6 +359,7 @@ impl Texture {
     #[cfg(test)]
     pub fn stub() -> Self {
         Self {
+            codec: VideoCodec::Av1,
             serial: 0,
             id: egui::TextureId::User(99),
             size: egui::vec2(160., 90.),
@@ -278,6 +391,7 @@ impl Texture {
             && t.color == image.color
         {
             t.serial = serial;
+            t.codec = image.codec;
             t.hdr.clone_from(&image.hdr);
             return;
         }
@@ -321,6 +435,7 @@ impl Texture {
             wgpu::FilterMode::Linear,
         );
         *target = Some(Self {
+            codec: image.codec,
             serial,
             id,
             size: egui::vec2(w as f32, h as f32),
@@ -339,6 +454,15 @@ impl Drop for Texture {
         if let Some(render) = render_state() {
             render.renderer.write().free_texture(&self.id);
         }
+    }
+}
+pub fn native_encoder() -> Option<crate::video::EncoderChoice> {
+    use crate::video::EncoderChoice::*;
+    match render_state()?.adapter.get_info().vendor {
+        0x10de => Some(Nvenc),
+        0x1002 => Some(Amf),
+        0x8086 => Some(Qsv),
+        _ => None,
     }
 }
 pub fn adapter_name() -> Option<String> {
@@ -364,6 +488,10 @@ pub fn stats() -> [u64; 8] {
 }
 pub fn device_lost() -> bool {
     api().is_some_and(|api| unsafe { (api.health)() != 0 })
+}
+pub fn ffmpeg_version() -> Option<String> {
+    let v = api()?.ffmpeg;
+    Some(format!("{}.{}.{}", v >> 16, (v >> 8) & 255, v & 255))
 }
 pub fn memory_pressure() -> bool {
     api().is_some_and(|api| unsafe { (api.pressure)() != 0 })
@@ -403,10 +531,73 @@ impl Alarm {
     }
 }
 pub struct Codec {
+    pub(crate) kind: VideoCodec,
+    pub(crate) software: bool,
     alarm: Arc<Alarm>,
     api: &'static Api,
     handle: Handle,
     size: (u32, u32),
+}
+// Only drained or not-yet-used encoders cross threads. DeviceUser owns
+// the D3D12 lifetime and the encoder has its own internal FFmpeg thread.
+// Never transfer a decoder or move the active worker's wake-up destination.
+struct IdleEncoder(Codec);
+unsafe impl Send for IdleEncoder {}
+
+pub(super) struct PreparedEncoder {
+    qindex: u32,
+    slot: Arc<std::sync::Mutex<Option<IdleEncoder>>>,
+    retire: std::sync::mpsc::SyncSender<()>,
+    started: std::time::Instant,
+}
+
+impl PreparedEncoder {
+    pub fn spawn(q: crate::video::Quality, (w, h): (u32, u32), qindex: u32) -> Option<Self> {
+        use std::sync::mpsc::sync_channel;
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let shared = slot.clone();
+        let (retire, done) = sync_channel(1);
+        let alarm = Alarm::new();
+        thread::Builder::new()
+            .name("av1-prepare".into())
+            .spawn(move || {
+                if let Some(mut next) = Codec::encoder(q, w, h, qindex) {
+                    next.alarm = alarm;
+                    *shared.lock().unwrap() = Some(IdleEncoder(next));
+                    // Bound residency even when a window is minimized or capture stops.
+                    let _ = done.recv_timeout(std::time::Duration::from_millis(300));
+                    let idle = shared.lock().unwrap().take();
+                    drop(idle);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            qindex,
+            slot,
+            retire,
+            started: std::time::Instant::now(),
+        })
+    }
+
+    pub fn expired(&self) -> bool {
+        self.started.elapsed() > std::time::Duration::from_millis(300)
+    }
+
+    pub fn swap(self, active: &mut Option<Codec>, qindex: u32) -> bool {
+        if self.qindex != qindex || self.expired() || device_lost() || memory_pressure() {
+            return false;
+        }
+        let Ok(mut slot) = self.slot.try_lock() else {
+            return false;
+        };
+        let Some(next) = slot.take() else {
+            return false;
+        };
+        *slot = active.replace(next.0).map(IdleEncoder);
+        drop(slot);
+        let _ = self.retire.try_send(());
+        true
+    }
 }
 impl Drop for Codec {
     fn drop(&mut self) {
@@ -419,24 +610,122 @@ impl Drop for Codec {
         }
     }
 }
+pub fn backend_label(id: u32) -> &'static str {
+    match id {
+        0 => "D3D12VA",
+        1 => "CPU",
+        2 => "NVIDIA NVENC",
+        3 => "AMD AMF",
+        4 => "Intel QSV",
+        _ => "Auto",
+    }
+}
+enum Encoding {
+    Auto,
+    Cpu,
+    Vendor,
+    Preferred(crate::video::EncoderChoice),
+}
 impl Codec {
-    pub fn encoder(q: crate::video::Quality, w: u32, h: u32, qp: u32) -> Option<Self> {
+    pub fn backend(&self) -> u32 {
+        debug_assert_ne!(self.size.0, 0);
+        // Only query a live encoder. Older bridges expose the CPU flag only.
+        self.api
+            .backend
+            .map_or(u32::from(self.software), |query| unsafe {
+                query(self.handle)
+            })
+    }
+    pub fn encoder(q: crate::video::Quality, w: u32, h: u32, qindex: u32) -> Option<Self> {
+        use crate::video::EncoderChoice;
+        if q.encoder != EncoderChoice::Auto && q.encoder.supports(q.codec) {
+            let path = match q.encoder {
+                EncoderChoice::Cpu if q.codec == VideoCodec::Av1 => Encoding::Cpu,
+                EncoderChoice::Cpu => Encoding::Auto, // VP8 and VP9 always use libvpx.
+                choice => Encoding::Preferred(choice),
+            };
+            if let Some(selected) = Self::open_encoder(q, w, h, qindex, path) {
+                return Some(selected);
+            }
+        }
+        Self::open_encoder(q, w, h, qindex, Encoding::Auto)
+            .or_else(|| Self::open_encoder(q, w, h, qindex, Encoding::Cpu))
+    }
+    fn open_encoder(
+        q: crate::video::Quality,
+        w: u32,
+        h: u32,
+        qindex: u32,
+        path: Encoding,
+    ) -> Option<Self> {
+        let software = matches!(path, Encoding::Cpu);
         let api = api()?;
-        let handle = unsafe { (api.encoder)(w, h, q.fps, qp, q.color as u32) };
+        let kind = q.codec;
+        if !kind.supports(q.color) {
+            return None;
+        }
+        let handle = if let Encoding::Preferred(choice) = path {
+            unsafe {
+                (api.preferred_encoder?)(
+                    choice as u32,
+                    kind as u32,
+                    w,
+                    h,
+                    q.fps,
+                    qindex,
+                    q.color as u32,
+                )
+            }
+        } else if matches!(path, Encoding::Vendor) {
+            unsafe { (api.vendor_encoder?)(kind as u32, w, h, q.fps, qindex, q.color as u32) }
+        } else if software {
+            if kind != VideoCodec::Av1 || q.fps > 30 || cpu_rates(w, h, q.color) == 0 {
+                return None;
+            }
+            unsafe { (api.cpu_encoder?)(w, h, q.fps, qindex, q.color as u32) }
+        } else if kind == VideoCodec::Av1 {
+            unsafe { (api.encoder)(w, h, q.fps, qindex, q.color as u32) }
+        } else {
+            unsafe { (api.h26x_encoder?)(kind as u32, w, h, q.fps, qindex, q.color as u32) }
+        };
         (!handle.is_null()).then(|| Self {
+            kind,
+            software: software || matches!(kind, VideoCodec::Vp8 | VideoCodec::Vp9),
             alarm: Alarm::new(),
             api,
             handle,
             size: (w, h),
         })
     }
-    pub fn reconfigure(&mut self, qp: u32) -> bool {
-        self.size.0 != 0 && unsafe { (self.api.reconfigure)(self.handle, qp) == 1 }
-    }
     pub fn decoder() -> Option<Self> {
+        Self::open_decoder(false)
+    }
+    pub fn decoder_for(kind: VideoCodec) -> Option<Self> {
+        if kind == VideoCodec::Av1 {
+            return Self::decoder();
+        }
         let api = api()?;
-        let handle = unsafe { (api.decoder)() };
+        let handle = unsafe { (api.h26x_decoder?)(kind as u32) };
         (!handle.is_null()).then(|| Self {
+            kind,
+            software: false,
+            alarm: Alarm::new(),
+            api,
+            handle,
+            size: (0, 0),
+        })
+    }
+    fn open_decoder(software: bool) -> Option<Self> {
+        let api = api()?;
+        let open = if software {
+            api.cpu_decoder?
+        } else {
+            api.decoder
+        };
+        let handle = unsafe { open() };
+        (!handle.is_null()).then(|| Self {
+            kind: VideoCodec::Av1,
+            software,
             alarm: Alarm::new(),
             api,
             handle,
@@ -463,10 +752,14 @@ impl Codec {
         }
         Ok(())
     }
-    pub fn push(&mut self, frame: &Pixels, force: bool, growth: u32) -> Result<bool> {
+    pub fn push(&mut self, frame: &Pixels, force: bool) -> Result<bool> {
         ensure!(self.size.0 != 0 && self.size == (frame.width, frame.height));
-        let rc = unsafe { (self.api.push)(self.handle, frame.raw, force.into(), growth) };
-        ensure!(rc >= 0, "Odeslání snímku do enkodéru AV1 selhalo.");
+        let rc = unsafe { (self.api.push)(self.handle, frame.raw, force.into()) };
+        ensure!(
+            rc >= 0,
+            "Odeslání snímku do enkodéru {} selhalo.",
+            self.kind.label()
+        );
         Ok(rc == 1)
     }
     pub fn pop(&mut self, color: Color, seq: u32) -> Result<Option<Vec<u8>>> {
@@ -477,18 +770,22 @@ impl Codec {
         if len == 0 {
             return Ok(None);
         }
-        // Empty means retry this same input at a higher QP. Never send
+        // Empty means retry this same input at a higher AV1 qindex. Never send
         // a delta referencing a reconstruction that did not fit the wire.
-        if len == -2 || len > (crate::net::MAX_FRAME - 9) as i32 {
+        if len > (crate::net::MAX_FRAME - 9) as i32 {
             return Ok(Some(Vec::new()));
         }
         ensure!(
             len > 0 && !data.is_null(),
-            "Selhalo kódování AV1 přes DirectX 12."
+            "Selhalo kódování {} přes {}.",
+            self.kind.label(),
+            backend_label(self.backend())
         );
-        let mut packet = Vec::with_capacity(len as usize + 9);
+        // Header plus optional capture time. Avoid reallocating the entire
+        // AV1 frame on the screen thread just to append eight bytes.
+        let mut packet = Vec::with_capacity(len as usize + 9 + 8);
         packet.extend_from_slice(&seq.to_be_bytes());
-        packet.push(color.flags() | u8::from(key != 0));
+        packet.push(self.kind.flags(color) | u8::from(key != 0));
         packet.extend_from_slice(&(w as u16).to_be_bytes());
         packet.extend_from_slice(&(h as u16).to_be_bytes());
         packet.extend_from_slice(unsafe { std::slice::from_raw_parts(data, len as usize) });
@@ -513,7 +810,7 @@ impl Codec {
                 color as u32,
             )
         };
-        ensure!(rc >= 0, "Neplatný snímek AV1.");
+        ensure!(rc >= 0, "Neplatný snímek {}.", self.kind.label());
         Ok(rc == 1)
     }
     pub fn output(&mut self, [w, h]: [u32; 2], color: Color) -> Result<Option<Surface>> {
@@ -523,8 +820,17 @@ impl Codec {
         if rc == 0 {
             return Ok(None);
         }
-        ensure!(rc == 1 && !gpu.is_null(), "Dekódování AV1 selhalo.");
+        ensure!(
+            rc == 1 && !gpu.is_null(),
+            "Dekódování {} selhalo.",
+            self.kind.label()
+        );
         let mut surface = unsafe { Surface::take(gpu, w, h, (w, h)) };
+        if let Some(query) = self.api.decoder_software {
+            // The decoder handle stays live and is exclusively borrowed here.
+            self.software = unsafe { query(self.handle) != 0 };
+        }
+        surface.codec = self.kind;
         surface.color = color;
         surface.hdr = (!hdr.is_null()).then(|| unsafe { ID3D12Resource::from_raw(hdr) });
         // An HDR input can be tone mapped directly to SDR. Queued frames
@@ -534,6 +840,7 @@ impl Codec {
     }
 }
 pub struct Pixels {
+    pub captured: Option<u64>,
     pub color: Color,
     raw: Handle,
     pub width: u32,
@@ -546,6 +853,7 @@ impl Pixels {
         assert!(!raw.is_null());
         Self {
             raw,
+            captured: self.captured,
             color: self.color,
             width: self.width,
             height: self.height,
@@ -562,6 +870,7 @@ impl Drop for Pixels {
 }
 #[derive(Default)]
 pub struct Filter {
+    effect: u32,
     raw: Handle,
     size: (u32, u32, u32, u32, Color),
 }
@@ -582,7 +891,9 @@ impl Filter {
         h: u32,
         preview: bool,
         color: Color,
+        effect: u32,
     ) -> Result<(Option<Pixels>, Option<Surface>)> {
+        self.effect = effect;
         use windows_core::Interface;
         self.run(
             frame.as_raw_texture().as_raw(),
@@ -608,6 +919,7 @@ impl Filter {
         if self.size != size || self.raw.is_null() {
             *self = Self {
                 raw: unsafe { (api.capture)(tex, w, h, color as u32) },
+                effect: self.effect,
                 size,
             };
             ensure!(!self.raw.is_null(), "Nelze sdílet texturu s DirectX 12.");
@@ -619,9 +931,18 @@ impl Filter {
         };
         let mut image = ptr::null_mut();
         let mut busy = 0;
+        if let Some(set) = api.effect {
+            unsafe { set(self.raw, self.effect) }
+        } else {
+            ensure!(
+                self.effect == 0,
+                "Filtry vyžadují aktualizaci BitWave.Media.dll."
+            );
+        }
         let raw = unsafe { (api.frame)(self.raw, tex, tw, th, &mut image, &mut busy) };
         let surface = (!image.is_null()).then(|| unsafe { Surface::take(image, tw, th, source) });
         let pixels = (!raw.is_null()).then(|| Pixels {
+            captured: None,
             color,
             raw,
             width: w,
@@ -663,6 +984,7 @@ pub fn noise(color: Color) -> Pixels {
     let raw = unsafe { (api().unwrap().noise)(color as u32) };
     assert!(!raw.is_null());
     Pixels {
+        captured: None,
         raw,
         width: 3840,
         height: 2160,

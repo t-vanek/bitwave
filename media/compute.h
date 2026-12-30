@@ -36,7 +36,7 @@ struct Compute {
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             params[0].DescriptorTable = {2, ranges};
             params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            params[1].Constants = {0, 0, 8};
+            params[1].Constants = {0, 0, 9};
             D3D12_ROOT_SIGNATURE_DESC rd = {2, params};
             ComPtr<ID3DBlob> sig, err;
             CHECK(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err));
@@ -127,15 +127,15 @@ struct Compute {
         }
     }
     void dispatch(UINT width, UINT height, UINT sw, UINT sh, UINT pitch = 0, UINT plane = 0,
-                  UINT synthetic = 0, UINT mode = 0) {
+                  UINT synthetic = 0, UINT mode = 0, UINT effect = 0) {
         ID3D12DescriptorHeap *heaps[] = {heap.Get()};
         auto l = cmd.list.Get();
         l->SetDescriptorHeaps(1, heaps);
         l->SetPipelineState(pipeline.Get());
         l->SetComputeRootSignature(root.Get());
         l->SetComputeRootDescriptorTable(0, heap->GetGPUDescriptorHandleForHeapStart());
-        UINT args[] = {width, height, sw, sh, pitch, plane, synthetic, mode};
-        l->SetComputeRoot32BitConstants(1, 8, args, 0);
+        UINT args[] = {width, height, sw, sh, pitch, plane, synthetic, mode, effect};
+        l->SetComputeRoot32BitConstants(1, 9, args, 0);
         l->Dispatch(pitch ? (width + 63) / 64 * 2 : (width + 15) / 16, (height + 15) / 16, 1);
     }
 };

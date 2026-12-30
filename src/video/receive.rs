@@ -3,6 +3,10 @@
 use super::{Duration, Instant, Packet, VecDeque};
 
 const CAPACITY: usize = 5;
+// A reordered GOP may arrive in one poll. Preserve short bursts of
+// small frames without increasing the normal GPU admission window.
+const BURST: usize = 18;
+const BURST_BYTES: usize = 2 * 1024 * 1024;
 
 struct Arrival {
     packet: Packet,
@@ -27,6 +31,7 @@ pub(super) struct Waiting {
 pub(super) struct ReceiveQueue {
     frames: VecDeque<Arrival>,
     last: Option<Instant>,
+    batch: Option<Instant>,
     period: Duration,
     jitter: Duration,
     skipped: usize,
@@ -37,6 +42,7 @@ impl Default for ReceiveQueue {
         Self {
             frames: VecDeque::new(),
             last: None,
+            batch: None,
             period: Duration::from_secs_f64(1. / 60.),
             jitter: Duration::ZERO,
             skipped: 0,
@@ -97,15 +103,44 @@ impl ReceiveQueue {
     }
 
     pub(super) fn push(&mut self, packet: Packet, now: Instant) -> Result<(), Packet> {
+        self.enqueue(packet, now, false)
+    }
+    pub(super) fn enqueue(
+        &mut self,
+        packet: Packet,
+        now: Instant,
+        burst: bool,
+    ) -> Result<(), Packet> {
+        // Keep accepting the tail of a reordered batch even when the next
+        // in-order QUIC read arrives before the decoder has drained it.
+        if burst
+            || self
+                .last
+                .is_some_and(|t| now.saturating_duration_since(t) > Duration::from_millis(32))
+        {
+            self.batch = Some(now);
+        }
+        let burst = self
+            .batch
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(45));
         self.observe(now);
         let frame = Arrival { packet, at: now };
-        if self.frames.len() == CAPACITY {
+        if self.frames.len() >= CAPACITY {
             if frame.is_key() {
                 self.skipped += self.frames.len();
                 self.frames.clear();
             } else {
                 self.trim_to_key();
-                if self.frames.len() == CAPACITY {
+                if self.frames.len() >= CAPACITY
+                    && (!burst
+                        || self.frames.len() >= BURST
+                        || self.frames.front().is_none_or(|f| {
+                            now.saturating_duration_since(f.at) > Duration::from_millis(45)
+                        })
+                        || self.frames.iter().map(|f| f.packet.1.len()).sum::<usize>()
+                            + frame.packet.1.len()
+                            > BURST_BYTES)
+                {
                     return Err(frame.packet);
                 }
             }
@@ -163,6 +198,41 @@ mod tests {
         assert_eq!(q.pop(now).unwrap().packet.1[3], 7);
     }
 
+    #[test]
+    fn delayed_key_preserves_the_next_normal_delta_after_a_reordered_batch() {
+        let mut q = ReceiveQueue::default();
+        let now = Instant::now();
+        q.push(packet(0, true), now).unwrap();
+        for i in 1..11 {
+            q.enqueue(packet(i, false), now, true).unwrap();
+        }
+        q.push(packet(11, false), now + Duration::from_millis(2))
+            .unwrap();
+        assert_eq!(q.len(), 12);
+        assert!(
+            q.push(packet(12, false), now + Duration::from_millis(90))
+                .is_err()
+        );
+    }
+    #[test]
+    fn burst_is_bounded_by_bytes_and_length_and_drains_in_order() {
+        let mut q = ReceiveQueue::default();
+        let now = Instant::now();
+        for i in 0..BURST {
+            q.enqueue(packet(i as u8, i == 0), now, true).unwrap();
+        }
+        assert!(q.enqueue(packet(19, false), now, true).is_err());
+        for i in 0..BURST {
+            assert_eq!(q.pop(now).unwrap().packet.1[3], i as u8);
+        }
+        for i in 0..5 {
+            q.push(packet(i, false), now).unwrap();
+        }
+        assert!(
+            q.enqueue((7, Arc::new(vec![0; BURST_BYTES])), now, true)
+                .is_err()
+        );
+    }
     #[test]
     fn a_recovery_key_can_always_replace_a_full_inbox() {
         let mut q = ReceiveQueue::default();

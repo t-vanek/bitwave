@@ -358,7 +358,8 @@ mod tests {
             assert!(Instant::now() < deadline, "missing paired voice");
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(bob.mixer.first(caller), Some(0x2a2a as f32 / 32768.));
+        assert!(bob.mixer.first(caller).unwrap() > 0.01);
+        assert!(bob.mixer.stats(caller).is_some());
         control(&bob, &alice, kb, ka, Signal::Hangup(42));
     }
 }

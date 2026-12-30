@@ -11,7 +11,7 @@ static_assert(sizeof(bytecode) / sizeof(bytecode[0]) == count);
 // Input coordinates refer to the unpadded source. Encoder padding
 // replicates the last visible column/row without changing the aspect.
 static const char shader[] = R"hlsl(
-cbuffer Params:register(b0){uint w,h,sw,sh,pitch,plane,pattern,colorMode;};
+cbuffer Params:register(b0){uint w,h,sw,sh,pitch,plane,pattern,colorMode,effect;};
 // Capture owns its pipeline for exactly one source size, output size and color.
 // Compile out the resampler and the unused color paths at native resolution.
 #ifdef NATIVE_COLOR
@@ -24,12 +24,27 @@ Texture2D<float4> src:register(t0);
 Texture2D<float2> uv:register(t1);
 RWByteAddressBuffer nv:register(u0);
 RWTexture2D<unorm float4> rgb:register(u1);
+float3 grade(float3 c){
+    float y=dot(c,float3(.2126,.7152,.0722));
+    if(effect==1)return y.xxx;
+    if(effect==2)return max(0.,lerp(y.xxx,c,1.30)*1.08-.008);
+    if(effect==3)return c*float3(1.08,1.,.80);
+    return c;
+}
 float3 area(uint2 p){
 #ifdef NATIVE_COLOR
     return src.Load(int3(p,0)).rgb;
 #else
     // Benchmark scene 1 scrolls the entire image. Use integer phases so
     // long runs remain reproducible and motion stays smooth across wraps.
+    if((synthetic>>28u)==3u){
+        // Scroll a selected local image 1:1, preserving fine strokes.
+        uint t=synthetic&0x0fffffffu;
+        uint2 pos=(p+uint2(3u*t,t))%uint2(sw,sh);
+        float3 c=src.Load(int3(pos,0)).rgb;
+        if(mode!=2)return c;
+        return lerp(c/12.92,pow((c+.055)/1.055,2.4),step(.04045,c));
+    }
     if((synthetic>>28u)==1u){
         uint frameId=synthetic&0x0fffffffu;
         uint x=p.x+frameId*21u, y=p.y+frameId*11u;
@@ -39,7 +54,20 @@ float3 area(uint2 p){
         return base*light*(mode==2?7.5:1.);
     }
     if(synthetic>=4u){
-        uint frameId=synthetic-4u;
+        // Switch benchmark only. Repeated 5x7 AV1 glyphs use one- and
+        // two-pixel strokes to expose damage to fine text during adaptation.
+        uint frameId=(synthetic&0x0fffffffu)-4u;
+        if((synthetic>>28u)==2u && p.y>=h-64u){
+            uint scale=(p.y>=h-32u)?2u:1u;
+            uint gx=(p.x/scale)%8u, gy=((p.y-(h-64u))/scale)%8u;
+            uint glyph=(p.x/(8u*scale))%3u;
+            uint a=gy==0u?14u:(gy==3u?31u:17u);
+            uint v=gy<4u?17u:(gy<6u?10u:4u);
+            uint one=gy==1u?6u:(gy==6u?14u:4u);
+            uint row=glyph==0u?a:(glyph==1u?v:one);
+            float value=(gy<7u && ((row>>gx)&1u)!=0u)?.94:.015;
+            return float3(value,value,value);
+        }
         float2 position=float2(p)/float2(w,h);
         float3 backdrop=float3(.05+.35*position.x,.12+.50*position.y,.66-.30*position.x);
         uint x=(p.x+w-(frameId*13u)%w)%w;
@@ -108,9 +136,10 @@ float luma(float3 c){return dot(c,mode==2?float3(.2627,.678,.0593):float3(.2126,
         uint hi[2]={0,0};
         [unroll]for(uint j=0;j<4;j++){
             uint x=pair*2+(j%2),y=j/2;
-            float3 c=area(min(p+uint2(x,y),uint2(w-1,h-1)));
+            float3 c=grade(area(min(p+uint2(x,y),uint2(w-1,h-1))));
             if(mode==2)c=pq(c);
             else if(!synthetic)c=previewSDR(c);
+            else c=saturate(c);
             avg+=.25*c;
             float Y=luma(c);
             if(mode) hi[y]|=uint(round(64.+876.*Y))<<((j%2)*16+6);
@@ -143,8 +172,8 @@ float luma(float3 c){return dot(c,mode==2?float3(.2627,.678,.0593):float3(.2126,
         [unroll]for(uint y=0;y<6;++y)
             [unroll]for(uint x=0;x<6;++x)
                 sum+=src.Load(int3(id.xy*6+uint2(x,y),0)).rgb;
-        rgb[id.xy]=float4(previewSDR(sum/36.),1);
-    }else rgb[id.xy]=float4(previewSDR(area(id.xy)),1);
+        rgb[id.xy]=float4(previewSDR(grade(sum/36.)),1);
+    }else rgb[id.xy]=float4(previewSDR(grade(area(id.xy))),1);
 }
 [numthreads(16,16,1)]void display(uint3 id:SV_DispatchThreadID){
     if(id.x>=w||id.y>=h)return;

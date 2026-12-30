@@ -97,7 +97,10 @@ pub(super) struct AudioReceiver {
 impl AudioReceiver {
     pub(super) fn packet(&mut self, bytes: &[u8]) -> Option<(Id, Vec<u8>)> {
         let len = bytes.len().checked_sub(PREFIX + TAG + 4)?;
-        if bytes[0] != AUDIO || !matches!(len, VOICE_BYTES | crate::app_sound::BYTES) {
+        use crate::audio::opus;
+        if bytes[0] != AUDIO
+            || !matches!(len, 2..=opus::MAX | opus::LEGACY | crate::app_sound::LEGACY)
+        {
             return None;
         }
         let seq = u64::from_be_bytes(bytes[1..PREFIX].try_into().ok()?);
@@ -106,6 +109,12 @@ impl AudioReceiver {
             return None;
         }
         let data = self.key.open(seq, bytes[PREFIX..].to_vec()).ok()?;
+        if len <= opus::MAX
+            && !matches!(data[4], opus::VOICE | opus::SOUND)
+            && !(data[4] == opus::TIMED_SOUND && len >= 10)
+        {
+            return None;
+        }
         // Never advance the receive window on an unauthenticated datagram.
         if seq > self.top {
             let shift = seq - self.top;
@@ -259,11 +268,51 @@ mod tests {
     }
 
     #[test]
+    fn opus_record_keeps_kind_sequence_and_replay_protection() -> Result<()> {
+        use crate::audio::opus;
+        let (mut a, _) = derive(&EXPORTER, &ROOM, true)?;
+        let (_, mut b) = derive(&EXPORTER, &ROOM, false)?;
+        let mut encoder = opus::Senders::default();
+        for (i, (kind, n)) in [
+            (opus::VOICE, VOICE_BYTES),
+            (opus::SOUND, crate::app_sound::BYTES),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bytes = encoder.encode(&vec![19; n], kind).unwrap();
+            let wire = a.audio.packet(i as Id, &bytes)?;
+            let mut corrupted = wire.clone();
+            corrupted[PREFIX + 4] ^= 1;
+            assert!(b.audio.packet(&corrupted).is_none());
+            assert_eq!(b.audio.packet(&wire), Some((i as Id, bytes)));
+            assert!(b.audio.packet(&wire).is_none());
+        }
+        let sound = encoder
+            .encode(&vec![19; crate::app_sound::BYTES], opus::SOUND)
+            .unwrap();
+        let timed = opus::with_timestamp(&sound, 123_456).unwrap();
+        let wire = a.audio.packet(77, &timed)?;
+        assert_eq!(b.audio.packet(&wire), Some((77, timed)));
+        assert!(b.audio.packet(&wire).is_none());
+        for bytes in [
+            vec![opus::TIMED_SOUND; 9],
+            vec![opus::VOICE],
+            vec![0; 30],
+            vec![opus::VOICE; opus::MAX + 1],
+        ] {
+            let wire = a.audio.packet(0, &bytes)?;
+            assert!(b.audio.packet(&wire).is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn encrypted_audio_allows_reordering_without_replay() -> Result<()> {
         let (mut a, _) = derive(&EXPORTER, &ROOM, true)?;
         let (_, mut b) = derive(&EXPORTER, &ROOM, false)?;
-        let mic = vec![17; VOICE_BYTES];
-        let sound = vec![39; crate::app_sound::BYTES];
+        let mic = vec![17; crate::audio::opus::LEGACY];
+        let sound = vec![39; crate::app_sound::LEGACY];
         let first = a.audio.packet(11, &mic)?;
         let second = a.audio.packet(12, &sound)?;
         assert!(!first.starts_with(RELAY_PREFIX) && !second.starts_with(RELAY_PREFIX));

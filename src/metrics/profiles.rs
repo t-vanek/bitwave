@@ -1,6 +1,8 @@
 //! Desktop-wide video preferences. A running stream always keeps its own
 //! negotiated format and its original user-selected ceiling.
 use std::sync::atomic::{AtomicU8, Ordering};
+pub(crate) static PREPARE_ENCODER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]

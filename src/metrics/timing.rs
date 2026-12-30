@@ -49,6 +49,7 @@ pub enum Stage {
     Repeat,
     Replaced,
     CaptureBusy,
+    InputDrop,
     NetworkDrop,
     DecodeDrop,
     Oversize,
@@ -165,8 +166,8 @@ impl Metrics {
         t.record(stage, Instant::now(), None);
     }
 
-    pub fn content(&self, qp: u32, kind: &'static str) {
-        self.timing.lock().unwrap().content = Some((qp, kind));
+    pub fn content(&self, qindex: u32, kind: &'static str) {
+        self.timing.lock().unwrap().content = Some((qindex, kind));
     }
 }
 

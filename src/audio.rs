@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::Sender;
 pub use trial::Trial;
 
-const RATE: u32 = 16000;
+const RATE: u32 = 48_000;
 const PACKET: usize = VOICE_BYTES / 2;
+const _: () = assert!(PACKET == RATE as usize / 50);
+pub(crate) mod opus;
 
 mod balance;
 mod health;
@@ -40,19 +42,116 @@ type Pending = VecDeque<(Id, Option<u16>, Block)>;
 const MAX_PENDING: usize = crate::room::CAPACITY * 8;
 #[derive(Default)]
 struct Inbox {
+    streams: BTreeMap<Id, Arc<Mutex<opus::Stream>>>,
+    legacy: BTreeMap<Id, Converter>,
     profiles: BTreeMap<Id, balance::Tag>,
     temporary: BTreeMap<balance::Tag, Placement>,
     speakers: BTreeSet<Id>,
     queued: Pending,
 }
+/// Session-local attenuation, independent of the output device and microphone.
+pub(crate) struct Fader(std::sync::atomic::AtomicU8);
+impl Default for Fader {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicU8::new(100))
+    }
+}
+impl Fader {
+    pub fn percent(&self) -> u8 {
+        self.0.load(Ordering::Relaxed)
+    }
+    pub fn set(&self, value: u8) {
+        self.0.store(value.min(100), Ordering::Relaxed);
+    }
+    fn gain(&self) -> f32 {
+        f32::from(self.percent()) / 100.
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Mixer {
+    pub(crate) voices: Arc<Fader>,
     pub ambient: Arc<Ambient>,
     levels: Arc<Mutex<BTreeMap<Id, (Instant, f32)>>>,
     sources: Arc<Mutex<Inbox>>,
     reference: Reference,
 }
 impl Mixer {
+    pub(crate) fn diagnostics(&self) -> Vec<(Id, Option<opus::Stats>)> {
+        let Ok(inbox) = self.sources.try_lock() else {
+            return Vec::new();
+        };
+        inbox
+            .speakers
+            .iter()
+            .filter_map(|&id| {
+                let stats = match inbox.streams.get(&id) {
+                    Some(s) => Some(s.try_lock().ok()?.stats()),
+                    None => None,
+                };
+                Some((id, stats))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self, id: Id) -> Option<opus::Stats> {
+        let stream = self.sources.try_lock().ok()?.streams.get(&id)?.clone();
+        Some(stream.try_lock().ok()?.stats())
+    }
+
+    pub(crate) fn push_opus(&self, id: Id, seq: u16, data: Vec<u8>) {
+        let now = Instant::now();
+        let mut inbox = self.sources.lock().unwrap();
+        if inbox.speakers.len() >= crate::room::CAPACITY && !inbox.speakers.contains(&id) {
+            return;
+        }
+        if let Some(stream) = inbox.streams.get(&id).cloned() {
+            drop(inbox);
+            stream.lock().unwrap().push(seq, data, now);
+        } else if let Some(mut stream) = opus::Stream::new(opus::VOICE)
+            && stream.push(seq, data, now)
+        {
+            inbox.queued.retain(|p| p.0 != id);
+            inbox.legacy.remove(&id);
+            inbox.speakers.insert(id);
+            inbox.streams.insert(id, Arc::new(Mutex::new(stream)));
+        }
+    }
+
+    pub(crate) fn push_legacy(&self, id: Id, seq: Option<u16>, pcm: &[u8]) {
+        if pcm.len() != opus::LEGACY {
+            return;
+        }
+        let mut inbox = self.sources.lock().unwrap();
+        if inbox.streams.contains_key(&id)
+            || (inbox.legacy.len() >= crate::room::CAPACITY && !inbox.legacy.contains_key(&id))
+        {
+            return;
+        }
+        if let std::collections::btree_map::Entry::Vacant(slot) = inbox.legacy.entry(id) {
+            let Ok(converter) = Converter::new(16_000, RATE) else {
+                return;
+            };
+            slot.insert(converter);
+        }
+        let mut input = [0.; opus::LEGACY / 2];
+        for (x, b) in input.iter_mut().zip(pcm.as_chunks::<2>().0) {
+            *x = f32::from(i16::from_le_bytes(*b)) / 32768.;
+        }
+        let mut block = [0.; PACKET];
+        if inbox
+            .legacy
+            .get_mut(&id)
+            .unwrap()
+            .process(&input, &mut block)
+            != (input.len(), PACKET)
+        {
+            return;
+        }
+        drop(inbox);
+        self.enqueue(id, seq, block);
+    }
     // Voice PCM after input processing, never microphone state or shared application audio.
     pub fn observe(&self, id: Id, pcm: &[u8]) {
         if pcm.len() != VOICE_BYTES {
@@ -68,13 +167,17 @@ impl Mixer {
             })
             .sum::<f32>()
             / PACKET as f32;
-        let rms = power.sqrt();
+        self.note_level(id, power.sqrt());
+    }
+    fn note_level(&self, id: Id, rms: f32) {
         if rms < 0.010 {
             return;
         }
         self.ambient.speech();
         let now = Instant::now();
-        let mut levels = self.levels.lock().unwrap();
+        let Ok(mut levels) = self.levels.try_lock() else {
+            return;
+        };
         levels.retain(|_, (t, _)| now.saturating_duration_since(*t) < Duration::from_millis(300));
         if levels.len() < crate::room::CAPACITY || levels.contains_key(&id) {
             let previous = levels.get(&id).map_or(0., |(_, x)| *x * 0.75);
@@ -90,15 +193,22 @@ impl Mixer {
                 volume * ((0.26 - t.elapsed().as_secs_f32()) / 0.16).clamp(0., 1.)
             })
     }
+    #[cfg(test)]
     pub fn push(&self, id: Id, seq: Option<u16>, pcm: &[u8]) {
         if pcm.len() != VOICE_BYTES {
             return;
         }
-        self.observe(id, pcm);
         let mut block = [0.; PACKET];
         for (v, b) in block.iter_mut().zip(pcm.as_chunks::<2>().0) {
             *v = i16::from_le_bytes(*b) as f32 / 32768.;
         }
+        self.enqueue(id, seq, block);
+    }
+    fn enqueue(&self, id: Id, seq: Option<u16>, block: Block) {
+        self.note_level(
+            id,
+            (block.iter().map(|x| x * x).sum::<f32>() / PACKET as f32).sqrt(),
+        );
         let mut sources = self.sources.lock().unwrap();
         if sources.speakers.len() < crate::room::CAPACITY || sources.speakers.contains(&id) {
             sources.speakers.insert(id);
@@ -112,8 +222,7 @@ impl Mixer {
         let tag = balance::tag(profile);
         let mut inbox = self.sources.lock().unwrap();
         if inbox.profiles.insert(id, tag) != Some(tag) {
-            inbox.speakers.remove(&id);
-            inbox.queued.retain(|(who, _, _)| *who != id);
+            inbox.remove(id);
             drop(inbox);
             self.levels.lock().unwrap().remove(&id);
         }
@@ -152,6 +261,7 @@ impl Mixer {
             for id in &inbox.speakers {
                 let profile = inbox.profiles.get(id).copied();
                 let ch = local.entry(*id).or_default();
+                ch.stream = inbox.streams.get(id).cloned();
                 ch.profile = profile;
                 ch.voice.placement = profile
                     .map(|tag| {
@@ -173,11 +283,18 @@ impl Mixer {
             }
         }
         playout::mix(local, dst, stereo);
+        for (id, ch) in local {
+            if let Some(level) = ch.level() {
+                self.note_level(*id, level);
+            }
+        }
     }
     pub(crate) fn clear(&self) {
         self.levels.lock().unwrap().clear();
         let mut inbox = self.sources.lock().unwrap();
         inbox.speakers.clear();
+        inbox.streams.clear();
+        inbox.legacy.clear();
         inbox.queued.clear();
         drop(inbox);
         self.reference.reset();
@@ -186,21 +303,35 @@ impl Mixer {
         self.levels.lock().unwrap().remove(&id);
         let mut inbox = self.sources.lock().unwrap();
         inbox.profiles.remove(&id);
-        inbox.speakers.remove(&id);
-        inbox.queued.retain(|(who, _, _)| *who != id);
+        inbox.remove(id);
+    }
+    pub(crate) fn stop_speaker(&self, id: Id) {
+        self.sources.lock().unwrap().remove(id);
+        self.levels.lock().unwrap().remove(&id);
     }
     pub fn app_tap(&self) -> Tap {
         self.reference.app.clone()
     }
     #[cfg(test)]
     pub fn first(&self, id: Id) -> Option<f32> {
-        self.sources
-            .lock()
-            .unwrap()
+        let inbox = self.sources.lock().unwrap();
+        if let Some(stream) = inbox.streams.get(&id) {
+            return stream.lock().unwrap().test_peak();
+        }
+        inbox
             .queued
             .iter()
             .find(|p| p.0 == id)
-            .map(|p| p.2[0])
+            .map(|p| p.2.iter().copied().map(f32::abs).fold(0., f32::max))
+    }
+}
+
+impl Inbox {
+    fn remove(&mut self, id: Id) {
+        self.streams.remove(&id);
+        self.legacy.remove(&id);
+        self.speakers.remove(&id);
+        self.queued.retain(|(who, _, _)| *who != id);
     }
 }
 
@@ -234,6 +365,8 @@ impl Call {
             // Profile bindings arrive during the handshake, before joining a call.
             let mut inbox = mixer.sources.lock().unwrap();
             inbox.speakers.clear();
+            inbox.streams.clear();
+            inbox.legacy.clear();
             inbox.queued = VecDeque::with_capacity(MAX_PENDING);
         }
         let speaker = Speaker::open(port, Feed::Room(mixer.clone()), controls.clone())?;
@@ -292,6 +425,8 @@ impl Call {
     pub fn retain(&self, keep: impl Fn(Id) -> bool) {
         let mut inbox = self.mixer.sources.lock().unwrap();
         inbox.speakers.retain(|id| keep(*id));
+        inbox.streams.retain(|id, _| keep(*id));
+        inbox.legacy.retain(|id, _| keep(*id));
         inbox.queued.retain(|(id, _, _)| keep(*id));
     }
 }
@@ -401,7 +536,10 @@ impl Feed {
         {
             ambience.mix(&mut bed, bus, controls.silent());
         }
-        let gain = controls.output_gain();
+        let gain = controls.output_gain() * match self {
+            Feed::Room(mixer) => mixer.voices.gain(),
+            _ => 1.,
+        };
         for channel in src.iter_mut() {
             for (s, bg) in channel.iter_mut().zip(&bed) {
                 *s = (*s * gain + bg).clamp(-0.99, 0.99);

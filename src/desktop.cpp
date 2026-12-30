@@ -3,12 +3,14 @@
 #define NOMINMAX
 #include <windows.h>
 #include <commctrl.h>
+#include <dwmapi.h>
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <roapi.h>
 #include <commdlg.h>
 #include <cderr.h>
 #include <shellapi.h>
+#include <shellscalingapi.h>
 #include <mmsystem.h>
 #include <wtsapi32.h>
 #include <userconsentverifierinterop.h>
@@ -93,7 +95,7 @@ namespace {
 // The mesh can request a UI pass without touching the window from its thread.
 // Hidden Win32 windows do not receive ordinary invalidation paints.
 constexpr UINT BackgroundEvent = WM_APP + 0x318;
-std::atomic<HWND> background{};
+std::atomic<HWND> wakeWindow{};
 std::atomic_bool queued{};
 std::atomic<unsigned> resumeCount{};
 #if BITWAVE_MSIX
@@ -244,10 +246,11 @@ bool shortcutMessage(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     // egui-winit consumes these keystrokes even if the clipboard has no text.
     // Leave text input untouched. Only remember a gesture in our foreground
     // window, never clipboard bytes or a global shortcut.
-    if (msg == WM_KEYDOWN && !(lp & (1LL << 30)) && GetForegroundWindow() == w &&
+    if (GetForegroundWindow() == w && (msg == WM_PASTE ||
+        (msg == WM_KEYDOWN && !(lp & (1LL << 30)) &&
         GetKeyState(VK_MENU) >= 0 && GetKeyState(VK_LWIN) >= 0 && GetKeyState(VK_RWIN) >= 0 &&
         ((wp == 'V' && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) >= 0) ||
-         (wp == VK_INSERT && GetKeyState(VK_SHIFT) < 0 && GetKeyState(VK_CONTROL) >= 0))) {
+         (wp == VK_INSERT && GetKeyState(VK_SHIFT) < 0 && GetKeyState(VK_CONTROL) >= 0))))) {
         keys.pasteSequence = GetClipboardSequenceNumber();
         PostMessageW(w, BackgroundEvent, 0, 0);
     }
@@ -389,7 +392,6 @@ bool focused() { return !tray.hidden && !IsIconic(tray.window) && GetForegroundW
 void restore(bool jump) {
     tray.jump |= jump;
     tray.hidden = false;
-    background = nullptr;
     if (tray.waiting)
         return;
     ShowWindow(tray.window, IsIconic(tray.window) ? SW_RESTORE : SW_SHOW);
@@ -515,23 +517,22 @@ void endpointEvent(HWND w, UINT msg, WPARAM wp) {
             PostMessageW(w, BackgroundEvent, 0, 0);
     }
 }
+#include "desktop_menu.h"
+
 void menu(POINT p) {
+    if (activeMenu) return;
     auto m = CreatePopupMenu();
     if (!m)
         return;
-    AppendMenuW(m, MF_STRING, Open, L"Otevřít BitWave");
-    SetMenuDefaultItem(m, Open, FALSE);
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING | (tray.quiet ? 0 : MF_CHECKED), Alerts, L"Zobrazovat oznámení");
-    AppendMenuW(m, MF_STRING | (tray.muted ? 0 : MF_CHECKED), Sounds, L"Zvuky příchodů a odchodů");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, Options, L"Nastavení BitWave…");
-    AppendMenuW(m, MF_STRING, Quit, L"Ukončit BitWave");
     SetForegroundWindow(tray.window);
     if (p.x == -1 && p.y == -1)
         GetCursorPos(&p);
+    TrayMenu appearance(m, p);
+    SetMenuDefaultItem(m, Open, FALSE);
+    activeMenu = &appearance;
     auto cmd =
         TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, p.x, p.y, 0, tray.window, nullptr);
+    activeMenu = nullptr;
     DestroyMenu(m);
     PostMessageW(tray.window, WM_NULL, 0, 0);
     switch (cmd) {
@@ -566,6 +567,10 @@ void menu(POINT p) {
 }
 LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR) {
     endpointEvent(w, msg, wp);
+    if (activeMenu && lp && msg == WM_MEASUREITEM &&
+        activeMenu->measure(*reinterpret_cast<MEASUREITEMSTRUCT*>(lp))) return TRUE;
+    if (activeMenu && lp && msg == WM_DRAWITEM &&
+        activeMenu->draw(*reinterpret_cast<DRAWITEMSTRUCT*>(lp))) return TRUE;
     if (msg == attention.taskbarCreated && msg) {
         attention.ready = true;
         toolbar.added = false;
@@ -641,8 +646,6 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
         InvalidateRect(w, nullptr, FALSE);
         return 0;
     }
-    if (msg == WM_SIZE && !tray.hidden)
-        background = wp == SIZE_MINIMIZED ? w : nullptr;
     if (msg == TrayEvent) {
         switch (LOWORD(lp)) {
         case NIN_SELECT:
@@ -664,7 +667,6 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
             if (endpoint.lockOnHide && !privateDesktop())
                 requestLock(w);
             tray.hidden = true;
-            background = w;
             ShowWindow(w, SW_HIDE);
             PostMessageW(w, BackgroundEvent, 0, 0);
             if (!tray.explained) {
@@ -707,7 +709,7 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
             if (keyId)
                 UnregisterHotKey(w, keyId);
         keys = {};
-        background = nullptr;
+        wakeWindow = nullptr;
         queued = false;
         RemovePropW(w,InstanceTag);
         RemovePropW(w,L"BitWave.Setup.RequestExit");
@@ -729,11 +731,17 @@ LRESULT CALLBACK procedure(HWND w, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR id, 
 }
 
 } // namespace
+extern "C" void bw_menu_palette(COLORREF panel, COLORREF text, COLORREF accent,
+                                COLORREF edge, COLORREF danger) {
+    if (endpointThread == GetCurrentThreadId())
+        menuColors = {panel, text, accent, edge, danger};
+}
 // Session protection must work even when the shell icon is unavailable.
 extern "C" int wr_watch_endpoint(HWND hwnd) {
     if (!hwnd || tray.window || !SetWindowSubclass(hwnd, procedure, TrayId, 0))
         return 0;
     tray.window = hwnd;
+    wakeWindow = hwnd;
     endpointThread = GetCurrentThreadId();
     // Leave the gate closed across a graphics restart until Rust has
     // rechecked session and endpoint policy on the new window.
@@ -764,7 +772,6 @@ extern "C" int wr_install(HWND hwnd) {
         tray.minimizeOnShow = !tray.hidden && previous.minimized;
         if (tray.hidden) {
             tray.explained = true;
-            background = hwnd;
             PostMessageW(hwnd, BackgroundEvent, 0, 0);
         }
     }
@@ -894,6 +901,80 @@ extern "C" void wr_hello_wake(HWND owner) {
     if (ownsHelloWindow(owner))
         PostMessageW(owner, BackgroundEvent, 0, 0);
 }
+// The UI thread takes a short-lived snapshot of visible screen regions.
+// No pixels, window titles, or process data are read. Ignore translucent
+// and shaped overlay windows rather than hiding a partially visible movie.
+namespace {
+struct ExposedRegion {
+    HWND owner{};
+    ULONGLONG updated{};
+    HRGN visible{};
+    POINT origin{};
+    bool usable{};
+    ~ExposedRegion() { if (visible) DeleteObject(visible); }
+};
+thread_local ExposedRegion exposure;
+BOOL CALLBACK addMonitor(HMONITOR, HDC, LPRECT monitor, LPARAM data) {
+    auto region = reinterpret_cast<HRGN>(data);
+    auto part = CreateRectRgnIndirect(monitor);
+    if (!part) return FALSE;
+    const auto result = CombineRgn(region, region, part, RGN_OR);
+    DeleteObject(part);
+    return result != ERROR;
+}
+bool cloaked(HWND w) {
+    DWORD value{};
+    return SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_CLOAKED, &value, sizeof(value))) && value;
+}
+bool refreshRegion(HWND w) {
+    auto &s = exposure;
+    if (!s.visible) s.visible = CreateRectRgn(0,0,0,0);
+    if (!s.visible || !SetRectRgn(s.visible,0,0,0,0)) return false;
+    s.origin = {};
+    if (!ClientToScreen(w,&s.origin)) return false;
+    if (cloaked(w)) return true;
+    if (!EnumDisplayMonitors(nullptr,nullptr,addMonitor,reinterpret_cast<LPARAM>(s.visible))) return false;
+    auto part = CreateRectRgn(0,0,0,0);
+    if (!part) return false;
+    auto other = w;
+    bool ok = true;
+    for (int i=0; i<96 && (other=GetWindow(other,GW_HWNDPREV)); ++i) {
+        if (other == w) break;
+        if (!IsWindowVisible(other) || IsIconic(other)) continue;
+        if (GetWindowLongPtrW(other,GWL_EXSTYLE) & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) continue;
+        RECT rect{};
+        if (cloaked(other) || FAILED(DwmGetWindowAttribute(other,DWMWA_EXTENDED_FRAME_BOUNDS,&rect,sizeof(rect)))) continue;
+        if (GetWindowRgn(other,part) != ERROR) continue;
+        if (!SetRectRgn(part,rect.left,rect.top,rect.right,rect.bottom)
+            || CombineRgn(s.visible,s.visible,part,RGN_DIFF)==ERROR) {
+            ok = false;
+            break;
+        }
+    }
+    DeleteObject(part);
+    return ok;
+}
+}
+extern "C" int bw_exposed(int left,int top,int right,int bottom) {
+    if (endpointThread != GetCurrentThreadId() || !tray.window) return 1;
+    auto w = tray.window;
+    auto &s = exposure;
+    if (tray.hidden || IsIconic(w) || !IsWindowVisible(w)) {
+        s.owner = nullptr;
+        return 0;
+    }
+    const auto now = GetTickCount64();
+    if (s.owner != w || now - s.updated >= 180) {
+        s.owner = w;
+        s.updated = now;
+        s.usable = refreshRegion(w);
+    }
+    if (!s.usable) return 1;
+    RECT rect{left,top,right,bottom};
+    OffsetRect(&rect,s.origin.x,s.origin.y);
+    return RectInRegion(s.visible,&rect);
+}
+
 extern "C" UINT wr_state() {
     UINT state = (focused() ? 1 : 0) | (tray.hidden ? 2 : 0) | (tray.jump ? 4 : 0) | (tray.quiet ? 8 : 0);
     state |= (tray.muted ? 16 : 0) | (tray.options ? 32 : 0);
@@ -980,7 +1061,7 @@ extern "C" unsigned wr_resume_count() {
     return resumeCount.load(std::memory_order_relaxed);
 }
 extern "C" void wr_wake() {
-    if (auto w = background.load(); w && !queued.exchange(true)) {
+    if (auto w = wakeWindow.load(); w && !queued.exchange(true)) {
         if (!PostMessageW(w, BackgroundEvent, 0, 0))
             queued = false;
     }
@@ -1003,9 +1084,15 @@ extern "C" LONG wr_startup(int action, int *enabled) {
         return GetLastError();
     // Register the stable launcher, never the transient version directory.
     if (GetEnvironmentVariableW(L"BITWAVE_SUPERVISED", nullptr, 0)) {
-        auto slot = wcsstr(exe, L"\\versions\\");
+        constexpr auto suffix = L"\\current\\BitWave.exe";
+        const size_t n = wcslen(suffix);
+        auto slot = len >= n && !_wcsicmp(exe + len - n, suffix) ? exe + len - n : nullptr;
+        if (!slot) {
+            slot = wcsstr(exe, L"\\versions\\");
+            if (slot)
+                while (auto next = wcsstr(slot + 1, L"\\versions\\")) slot = next;
+        }
         if (slot) {
-            while (auto next = wcsstr(slot + 1, L"\\versions\\")) slot = next;
             wcscpy_s(slot, MAX_PATH + 1 - (slot - exe), L"\\BitWave.exe");
             len = DWORD(wcslen(exe));
         }

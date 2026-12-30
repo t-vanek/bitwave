@@ -271,9 +271,12 @@ fn relay_blocked_pair_failover_and_recovery() {
         "avatar over relay",
         |o| matches!(o,Output::Names(n) if n.avatars().any(|r|r.pixels()==portrait)),
     );
-    a.tx.try_send(Input::Sound(vec![12; crate::app_sound::BYTES]))
-        .unwrap();
-    until("shared sound", || b.track.len() == 240);
+    a.tx.try_send(Input::Sound(
+        vec![12; crate::app_sound::BYTES],
+        crate::metrics::clock::micros(),
+    ))
+    .unwrap();
+    until("shared sound", || b.track.len() == 960);
     let mut enc = crate::video::Compressor::new(crate::video::Quality::default()).unwrap();
     let raw = crate::video::sample(1920, 1080);
     for _ in 0..6 {
@@ -380,8 +383,11 @@ fn media_reconnect_preserves_mute_audio_and_manual_stop() {
     }
     let voice = |s: &Session| s.tx.try_send(Input::Voice(vec![22; VOICE_BYTES])).unwrap();
     let sound = || {
-        a.tx.try_send(Input::Sound(vec![12; crate::app_sound::BYTES]))
-            .unwrap()
+        a.tx.try_send(Input::Sound(
+            vec![12; crate::app_sound::BYTES],
+            crate::metrics::clock::micros(),
+        ))
+        .unwrap()
     };
     voice(&a);
     sound();
@@ -486,8 +492,11 @@ fn reconnect_after_one_stop(stop: Action) {
     // Both streams are synthetic. Session never opens a microphone or a window.
     let send_audio = || {
         b.tx.try_send(Input::Voice(vec![22; VOICE_BYTES])).unwrap();
-        a.tx.try_send(Input::Sound(vec![12; crate::app_sound::BYTES]))
-            .unwrap();
+        a.tx.try_send(Input::Sound(
+            vec![12; crate::app_sound::BYTES],
+            crate::metrics::clock::micros(),
+        ))
+        .unwrap();
     };
     send_audio();
     until("both audio streams", || {
@@ -581,7 +590,8 @@ fn full_mesh_media_and_same_invite() {
     until("missing PCM", || {
         b.mixer.first(alice).is_some() && c.mixer.first(alice).is_some()
     });
-    assert_eq!(b.mixer.first(alice), Some(0x2a2a as f32 / 32768.));
+    assert!(b.mixer.first(alice).unwrap() > 0.01);
+    assert!(b.mixer.stats(alice).is_some());
     assert!(h.mixer.first(alice).is_none());
     action(&a, Action::ShareWithSound);
     for s in [&h, &a, &b, &c] {
@@ -592,10 +602,16 @@ fn full_mesh_media_and_same_invite() {
         matches!(o, Output::Report(Event::Notice(_)))
     });
     b.tx.try_send(Input::Screen(vec![9; 256].into())).unwrap();
-    b.tx.try_send(Input::Sound(vec![12; crate::app_sound::BYTES]))
-        .unwrap();
-    a.tx.try_send(Input::Sound(vec![13; crate::app_sound::BYTES]))
-        .unwrap();
+    b.tx.try_send(Input::Sound(
+        vec![12; crate::app_sound::BYTES],
+        crate::metrics::clock::micros(),
+    ))
+    .unwrap();
+    a.tx.try_send(Input::Sound(
+        vec![13; crate::app_sound::BYTES],
+        crate::metrics::clock::micros(),
+    ))
+    .unwrap();
     let mut enc = crate::video::Compressor::new(crate::video::Quality::default()).unwrap();
     let raw = crate::video::sample(1920, 1080);
     for _ in 0..6 {
@@ -610,7 +626,7 @@ fn full_mesh_media_and_same_invite() {
         let (id, frame) = who.latest.borrow().clone().unwrap();
         assert_eq!(id, alice);
         assert_eq!(frame.size, [1920, 1080]);
-        assert_eq!(who.track.len(), 240);
+        assert_eq!(who.track.len(), 960);
         let sent = stats(who).1;
         println!("viewer forwarded {sent} bytes");
         assert!(sent > 0);
@@ -846,6 +862,524 @@ fn discovery_private_saved_and_public_lan_without_approval() {
 }
 
 #[test]
+#[ignore = "90 s isolated local QUIC mesh with two shaped video writers and real AV1 hardware"]
+fn hardware_av1_adaptive_mesh() -> anyhow::Result<()> {
+    shaped_stream(false, false)
+}
+
+#[test]
+#[ignore = "90 s isolated local QUIC mesh with negotiated 4K60 format changes"]
+fn hardware_av1_full_mesh_recovery() -> anyhow::Result<()> {
+    shaped_stream(true, false)
+}
+
+#[test]
+#[ignore = "90 s isolated QUIC mesh with uncapped keyframe serialization time"]
+fn hardware_av1_strict_mesh_recovery() -> anyhow::Result<()> {
+    shaped_stream(true, true)
+}
+
+#[test]
+#[ignore = "30 s GPU simulcast: restrict both last hops to only one viewer"]
+fn hardware_av1_mixed_viewers() -> anyhow::Result<()> {
+    use crate::{
+        metrics::Rate,
+        video::{Compressor, Quality, ladder::Ladder, negotiation::Offer},
+    };
+    let (a, who, code) = open("Zdroj", None);
+    let (b, id, _) = open("Pomalejší", Some(&code));
+    let (c, _, _) = open("Rychlejší", Some(&code));
+    for s in [&a, &b, &c] {
+        full(s, 3);
+    }
+    action(&a, Action::Share(true));
+    for s in [&a, &b, &c] {
+        state(s, "start", |r| r.sharing == Some(who));
+    }
+    let q = Quality {
+        height: 2160,
+        kbps: 25_000,
+        ..Default::default()
+    };
+    let spec = Offer::new((3840, 2160), q);
+    assert_eq!(a.metrics.video.negotiate(spec), Some(Some(spec)));
+    let mut enc = Compressor::new(q)?;
+    let mut ladder = Ladder::default();
+    let mut moving = crate::av1::benchmark::moving_video(q)?;
+    let small = Quality { height: 1080, ..q };
+    let mut small_frames = crate::av1::benchmark::moving_video(small)?;
+    let mut reduced = false;
+    let mut onset = [0; 2];
+    let mut rate = Rate::default();
+    let mut paired = 0;
+    let mut hits = 0;
+    let mut sample = None;
+    let mut baseline = [0; 2];
+    let mut gain = [0; 2];
+    let mut tier_bytes = [0u64; 2];
+    let mut total = 0;
+    let start = Instant::now();
+    let mut next = start;
+    let mut key_time = start;
+    while start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        next = now + q.period();
+        let sec = start.elapsed().as_secs();
+        let counters = a.metrics.snapshot();
+        let status = rate.update(q, spec, counters, now);
+        a.metrics.rate_status(status);
+        if sample != Some(sec) {
+            if [4, 20].contains(&sec) {
+                for s in [&a, &c] {
+                    s.tx.try_send(Input::VideoBudget(
+                        id,
+                        if sec == 4 { 1100 } else { 0 },
+                        true,
+                    ))
+                    .unwrap();
+                }
+            }
+            let frames = [b.metrics.snapshot().frames, c.metrics.snapshot().frames];
+            if sec == 4 {
+                onset = frames;
+            }
+            if sec == 10 {
+                onset = [frames[0] - onset[0], frames[1] - onset[1]];
+                baseline = frames;
+            }
+            if sec == 20 {
+                gain = [frames[0] - baseline[0], frames[1] - baseline[1]];
+            }
+            hits += usize::from(counters.link.economy_viewers == 1);
+            println!(
+                "mixed t={sec} target={} requested={} economy={} frames={frames:?} bytes={tier_bytes:?} drops={}",
+                status.target,
+                a.metrics.video.economy(),
+                counters.link.economy_viewers,
+                counters.link.economy_drops
+            );
+            sample = Some(sec);
+        }
+        if a.metrics.video.paced() {
+            continue;
+        }
+        let main = Quality {
+            kbps: status.target,
+            ..q
+        };
+        enc.limit_refresh(status, counters.link);
+        assert!(enc.reconfigure(main)?);
+        let key = a.metrics.video.take_key()
+            || key_time.elapsed() >= Duration::from_secs(1)
+            || total == 0;
+        let raw = moving(total)?;
+        assert!(enc.submit(raw.clone(), key, "test")?);
+        if enc.submitted_key() {
+            key_time = now;
+        }
+        let budget = a.metrics.video.economy();
+        if budget > 0 {
+            assert_eq!(
+                a.metrics
+                    .video
+                    .forecast(Offer {
+                        height: 1080,
+                        ..spec
+                    })
+                    .unwrap()
+                    .height,
+                1080
+            );
+        }
+        let scaled = if budget > 0 || ladder.active() {
+            Some(small_frames(total)?)
+        } else {
+            None
+        };
+        ladder.submit(scaled, main, enc.submitted_key(), budget);
+        reduced |=
+            b.metrics.snapshot().size == (1920, 1080) && c.metrics.snapshot().size == (3840, 2160);
+        let bytes = loop {
+            if !ladder.pending()
+                && let Some((bytes, _)) = enc.poll(&a.metrics)?
+            {
+                break bytes;
+            }
+            enc.arm()?;
+            std::thread::park_timeout(Duration::from_millis(5));
+            assert!(now.elapsed() < Duration::from_secs(5));
+        };
+        let len = bytes.len();
+        let msg = if let Some(low) = ladder.take(&bytes) {
+            paired += 1;
+            tier_bytes[0] += low.len() as u64;
+            tier_bytes[1] += len as u64;
+            Input::ScreenPair(bytes.into(), low.into())
+        } else {
+            Input::Screen(bytes.into())
+        };
+        a.tx.try_send(msg).unwrap();
+        a.metrics.frame(spec.dimensions(), len, main.kbps, "test");
+        total += 1;
+    }
+    println!(
+        "mixed onset6={onset:?} paired={paired} active_seconds={hits} frames10={gain:?} bytes={tier_bytes:?}"
+    );
+    assert!(paired > 60 && hits >= 2 && tier_bytes[0] < tier_bytes[1] && reduced);
+    assert_eq!(b.metrics.snapshot().size, spec.dimensions());
+    assert!(gain[0] > 100 && gain[1] > 400);
+    assert_eq!(a.metrics.snapshot().link.economy_viewers, 0);
+    assert_eq!(a.metrics.video.economy(), 0);
+    Ok(())
+}
+
+fn shaped_stream(adapt_format: bool, strict: bool) -> anyhow::Result<()> {
+    shaped_color(adapt_format, strict, crate::video::Color::Sdr8)
+}
+#[test]
+#[ignore = "90 s 4K HDR with strict serialization and linear light probes"]
+fn hardware_av1_hdr_mesh_recovery() -> anyhow::Result<()> {
+    shaped_color(true, true, crate::video::Color::Hdr10)
+}
+fn shaped_color(
+    adapt_format: bool,
+    strict: bool,
+    color: crate::video::Color,
+) -> anyhow::Result<()> {
+    use crate::{
+        metrics::Rate,
+        video::{Compressor, Quality, negotiation::Offer},
+    };
+    let (a, who, code) = open("Zdroj", None);
+    let (b, b_id, _) = open("Divák B", Some(&code));
+    let (c, c_id, _) = open("Divák C", Some(&code));
+    for s in [&a, &b, &c] {
+        full(s, 3);
+    }
+    action(&a, Action::Share(true));
+    for s in [&a, &b, &c] {
+        state(s, "start", |r| r.sharing == Some(who));
+    }
+    if color == crate::video::Color::Hdr10 {
+        for viewer in [&b, &c] {
+            viewer
+                .metrics
+                .hdr_requested
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let quality = Quality {
+        color,
+        height: 2160,
+        kbps: 25_000,
+        ..Default::default()
+    };
+    let spec = Offer::new((3840, 2160), quality);
+    assert_eq!(a.metrics.video.negotiate(spec), Some(Some(spec)));
+    let mut encoder = Compressor::new(quality)?;
+    let mut moving = crate::av1::benchmark::moving_video(quality)?;
+    let mut rate = Rate::default();
+    let mut adaptation = crate::video::adapt::Adaptation::default();
+    let mut mode = spec;
+    let mut requested = spec;
+    let mut switches = 0;
+    let mut phase = None;
+    let mut last_tick = None;
+    let mut sent = 0u32;
+    let mut paired_samples = 0;
+    let mut paired_windows = 0;
+    let mut min_both = quality.kbps;
+    let mut min_one = quality.kbps;
+    let mut end_rate = 0;
+    let mut last = [0u64; 2];
+    let mut recovered = [0u64; 2];
+    let mut gaps = [Duration::ZERO; 2];
+    let mut clean_gaps = [Duration::ZERO; 2];
+    let mut probes = crate::av1::benchmark::NetworkProbes::default();
+    let mut sampled = [None; 2];
+    let mut gap_log = [Vec::new(), Vec::new()];
+    let start = Instant::now();
+    let mut changed = [start; 2];
+    let mut next = start;
+    let mut last_key = start;
+    while start.elapsed() < Duration::from_secs(90) {
+        std::thread::sleep(next.saturating_duration_since(Instant::now()));
+        let now = Instant::now();
+        next = now + mode.apply(quality).period();
+        let sec = start.elapsed().as_secs();
+        let budgets = match sec {
+            10..=29 => (1_500, 0),
+            30..=44 => (0, 2_000),
+            45..=59 => (1_000, 1_500),
+            _ => (0, 0),
+        };
+        if phase != Some(budgets) {
+            for (id, limit) in [(b_id, budgets.0), (c_id, budgets.1)] {
+                a.tx.try_send(Input::VideoBudget(id, limit, strict))
+                    .unwrap();
+            }
+            phase = Some(budgets);
+        }
+        let mut counters = a.metrics.snapshot();
+        let result = rate.update(quality, mode, counters, now);
+        if adapt_format {
+            counters.rate = result;
+            let proposal = adaptation.update_projected(
+                now,
+                spec,
+                (Some(mode), |candidate| a.metrics.video.forecast(candidate)),
+                crate::metrics::Priority::Fixed,
+                counters,
+                false,
+            );
+            if proposal != requested {
+                requested = proposal;
+                let previous = mode;
+                mode = a
+                    .metrics
+                    .video
+                    .negotiate(proposal)
+                    .flatten()
+                    .expect("common AV1 mode");
+                if previous.height != mode.height {
+                    moving = crate::av1::benchmark::moving_video(mode.apply(quality))?;
+                }
+                switches += 1;
+                println!(
+                    "format t={sec} {}p{} negotiation={:?}",
+                    mode.height,
+                    mode.fps,
+                    now.elapsed()
+                );
+            }
+        }
+        if (10..45).contains(&sec) {
+            min_one = min_one.min(result.target);
+        }
+        if (45..60).contains(&sec) {
+            min_both = min_both.min(result.target);
+        }
+        if sec >= 85 {
+            end_rate = result.target;
+        }
+        let viewers = [b.metrics.snapshot().frames, c.metrics.snapshot().frames];
+        for i in 0..2 {
+            let gap = now.duration_since(changed[i]);
+            gaps[i] = gaps[i].max(gap);
+            if sec >= 70 {
+                clean_gaps[i] = clean_gaps[i].max(gap);
+            }
+            if viewers[i] > last[i] {
+                if gap >= Duration::from_millis(170) {
+                    println!(
+                        "stall t={:.3} viewer={i} ms={:.2}",
+                        start.elapsed().as_secs_f64(),
+                        gap.as_secs_f64() * 1000.
+                    );
+                }
+                gap_log[i].push(gap);
+                if adapt_format
+                    && (matches!(sec, 5 | 20 | 40 | 64 | 72 | 84) || (45..60).contains(&sec))
+                    && sampled[i] != Some(sec)
+                {
+                    let mut request = [&b, &c][i].metrics.probe_request.lock().unwrap();
+                    assert!(request.replace((sec, i)).is_none(), "outstanding probe");
+                    sampled[i] = Some(sec);
+                }
+                changed[i] = now;
+                if sec >= 80 {
+                    recovered[i] += viewers[i] - last[i];
+                }
+                last[i] = viewers[i];
+            }
+        }
+        if last_tick != Some(result.tick) {
+            println!(
+                "t={sec} budgets={budgets:?} target={} written={} busy={} isolated={} drops={} received={viewers:?}",
+                result.target,
+                counters.link.served_bytes,
+                counters.link.busy,
+                counters.link.isolated_paths,
+                counters.link.network_drops
+            );
+            println!(
+                "video t={sec} span={} gaps={} coverage={} probe={:?} quic_loss={:?}",
+                counters.link.expected_frames,
+                counters.link.skipped_frames,
+                counters.link.coverage_viewers,
+                result.recovery_ceiling,
+                counters.link.loss
+            );
+            if counters.link.receivers == 2 {
+                paired_samples += 1;
+                if counters.link.coverage_viewers == 2 && counters.link.expected_frames > 0 {
+                    paired_windows += 1;
+                }
+            }
+            println!(
+                "delivery t={sec} n={} kbps={:?} fps={:?} paced={}",
+                counters.link.receivers,
+                counters.link.received_kbps,
+                counters.link.received_fps,
+                counters.link.paced_ticks
+            );
+            println!(
+                "decode t={sec} skipped=[{},{}] urgent={:?}",
+                b.metrics.snapshot().skipped,
+                c.metrics.snapshot().skipped,
+                counters.emergency
+            );
+            last_tick = Some(result.tick);
+        }
+        if a.metrics.video.paced() {
+            continue;
+        }
+        assert!(encoder.reconfigure(Quality {
+            kbps: result.target,
+            ..mode.apply(quality)
+        })?);
+        let key =
+            a.metrics.video.take_key() || last_key.elapsed() >= Duration::from_secs(1) || sent == 0;
+        if key {
+            last_key = now;
+        }
+        encoder.limit_refresh(result, counters.link);
+        let raw = moving(sent)?;
+        let bytes = encoder.encode(&raw, key)?;
+        let len = bytes.len();
+        assert_eq!(u32::from_be_bytes(bytes[..4].try_into().unwrap()), sent);
+        if key && (43..63).contains(&sec) {
+            println!(
+                "intra t={:.3} seq={sent} bytes={len} drain={:?}",
+                start.elapsed().as_secs_f64(),
+                counters.link.slow_write_kbps
+            );
+        }
+        a.tx.try_send(Input::Screen(bytes.into())).unwrap();
+        a.metrics
+            .frame(mode.dimensions(), len, result.target, "test");
+        sent += 1;
+    }
+    let forwarded = [stats(&b).1, stats(&c).1];
+    println!(
+        "frames={sent} one={min_one} min={min_both} end={end_rate} max_gap={gaps:?} clean_gap={clean_gaps:?} last10={recovered:?} forwarded={forwarded:?}"
+    );
+    for (i, samples) in gap_log.iter_mut().enumerate() {
+        samples.sort_unstable();
+        println!(
+            "continuity viewer={i} p99={:?} above250={}",
+            samples[samples.len() * 99 / 100],
+            samples
+                .iter()
+                .filter(|v| **v >= Duration::from_millis(250))
+                .count()
+        );
+    }
+    if adapt_format {
+        for s in [&b, &c] {
+            probes.append(&mut s.metrics.network_probes.lock().unwrap());
+        }
+        probes.verify()?;
+    }
+    assert!(forwarded.iter().all(|n| *n > 0));
+    assert!(
+        paired_samples >= 50,
+        "only {paired_samples} paired receiver reports"
+    );
+    if adapt_format {
+        assert!(
+            paired_windows >= 30,
+            "only {paired_windows} paired frame windows"
+        );
+    }
+    assert!(min_one >= quality.kbps * 9 / 10);
+    assert!(min_both < quality.kbps && end_rate >= quality.kbps * 9 / 10);
+    let min_tail = if adapt_format { 450 } else { 300 };
+    assert!(recovered.iter().all(|n| *n >= min_tail));
+    let max_stall = if !adapt_format {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_millis(500)
+    };
+    assert!(gaps.iter().all(|gap| *gap < max_stall));
+    assert!(
+        clean_gaps
+            .iter()
+            .all(|gap| *gap < Duration::from_millis(500))
+    );
+    if adapt_format {
+        assert!(switches >= 2);
+        assert_eq!(mode, spec);
+        for viewer in [&b, &c] {
+            assert_eq!(viewer.metrics.snapshot().size, spec.dimensions());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Two local peers, synthetic D3D12 frames, H.264 and HEVC hardware"]
+fn hardware_codec_selection_over_mesh() -> anyhow::Result<()> {
+    use crate::video::{Color, Compressor, Quality, VideoCodec, negotiation::Offer};
+    let (a, who, invite) = open("Zdroj", None);
+    let (b, _, _) = open("Divák", Some(&invite));
+    for session in [&a, &b] {
+        full(session, 2);
+    }
+    action(&a, Action::Share(true));
+    for session in [&a, &b] {
+        state(session, "start", |room| room.sharing == Some(who));
+    }
+    let mut enc = Compressor::new(Quality::default())?;
+    for (codec, color) in [
+        (VideoCodec::H264, Color::Sdr8),
+        (VideoCodec::Vp8, Color::Sdr8),
+        (VideoCodec::Vp9, Color::Sdr8),
+        (VideoCodec::Hevc, Color::Hdr10),
+        (VideoCodec::Av1, Color::Sdr8),
+    ] {
+        let q = Quality {
+            codec,
+            color,
+            fps: 30,
+            ..Default::default()
+        };
+        let offer = Offer::new((1920, 1080), q);
+        assert_eq!(a.metrics.video.negotiate(offer), Some(Some(offer)));
+        assert!(enc.reconfigure(q)?);
+        let source = crate::av1::sample_color(1920, 1080, color);
+        for i in 0..3 {
+            let frames = b.metrics.snapshot().frames;
+            let data = enc.encode(&source, i == 0)?;
+            a.tx.try_send(Input::Screen(data.into())).unwrap();
+            until(codec.label(), || b.metrics.snapshot().frames > frames);
+            until("decoded format", || {
+                b.latest.borrow().as_ref().is_some_and(|(id, image)| {
+                    *id == who && image.codec == codec && image.color == color
+                })
+            });
+        }
+        if codec == VideoCodec::Hevc {
+            assert!(a.metrics.video.fallback_to_av1(q));
+            until("AV1 after failed HEVC", || {
+                a.metrics
+                    .video
+                    .applied()
+                    .flatten()
+                    .is_some_and(|o| o.codec == VideoCodec::Av1)
+            });
+            let recovered = a.metrics.video.negotiate(offer).flatten().unwrap();
+            assert_eq!(recovered.codec, VideoCodec::Av1);
+            assert!(!a.metrics.video.fallback_to_av1(q));
+        }
+    }
+    action(&a, Action::Share(false));
+    state(&b, "stopped", |r| r.sharing.is_none());
+    Ok(())
+}
+
+#[test]
 #[ignore = "AV1 D3D12 encode and decode hardware"]
 fn hardware_av1_repair_over_mesh() {
     use crate::video::{Compressor, Quality, negotiation::Offer};
@@ -864,8 +1398,30 @@ fn hardware_av1_repair_over_mesh() {
     let mut enc = Compressor::new(quality).unwrap();
     let pixels = crate::av1::sample(1920, 1080);
     let send = |data: Vec<u8>| a.tx.try_send(Input::Screen(data.into())).unwrap();
-    send(enc.encode(&pixels, true).unwrap());
+    // Let both encrypted control channels agree on a timing sample. No wall
+    // clock or test-only bypass is used on either end of this loopback link.
+    until("timing agreement", || {
+        let now = crate::metrics::clock::micros();
+        b.metrics
+            .clock
+            .lock()
+            .unwrap()
+            .latency(now.saturating_sub(50_000), now)
+            .is_some()
+    });
+    let captured = crate::metrics::clock::micros();
+    let mut packet = enc.encode(&pixels, true).unwrap();
+    crate::video::stamp(&mut packet, captured);
+    send(packet);
     until("initial frame", || b.metrics.snapshot().frames == 1);
+    until("timestamp through transport and decoder", || {
+        b.latest
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, image)| image.captured == Some(captured))
+    });
+    b.metrics.handed_to_ui(Duration::ZERO, 0, Some(captured));
+    assert!(b.metrics.snapshot().capture_to_ui.is_some());
     let _lost = enc.encode(&pixels, false).unwrap();
     let delta = enc.encode(&pixels, false).unwrap();
     assert_eq!(delta[4] & 1, 0);
@@ -894,13 +1450,12 @@ fn hardware_av1_repair_over_mesh() {
 }
 
 #[test]
-fn klipy_reference_and_reply_survive_history_without_a_file() {
+fn legacy_media_reference_and_reply_survive_history_without_a_file() {
     let (a, _, code) = open("Jan", None);
     let (b, _, _) = open("Eva", Some(&code));
     full(&a, 2);
     full(&b, 2);
-    let id = crate::klipy::Id::new(crate::klipy::Kind::Gif, "hello--ktag").unwrap();
-    let text = id.message("Na zdraví!");
+    let text = String::from("KLIPY · GIF · hello--ktag\nNa zdraví!");
     action(&a, Action::Chat(text.clone()));
     let Output::Post(original) = wait(
         &b,
@@ -911,9 +1466,7 @@ fn klipy_reference_and_reply_survive_history_without_a_file() {
     };
     assert!(!original.historical && original.image.is_none() && original.details.file.is_none());
     let target = original.details.id;
-    let reply = crate::klipy::Id::new(crate::klipy::Kind::Meme, "party")
-        .unwrap()
-        .message("");
+    let reply = String::from("KLIPY · Mem · party");
     b.tx.try_send(Input::Change(archive::Change::Reply(
         target,
         reply.clone(),

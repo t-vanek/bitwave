@@ -8,6 +8,8 @@ struct Frame {
     data: Block,
 }
 pub(super) struct Channel {
+    pub stream: Option<std::sync::Arc<std::sync::Mutex<super::opus::Stream>>>,
+    level: Option<f32>,
     pub profile: Option<super::balance::Tag>,
     pub voice: super::balance::Voice,
     queue: VecDeque<Frame>,
@@ -23,6 +25,8 @@ pub(super) struct Channel {
 impl Default for Channel {
     fn default() -> Self {
         Self {
+            stream: None,
+            level: None,
             profile: None,
             voice: Default::default(),
             queue: VecDeque::with_capacity(9),
@@ -38,6 +42,9 @@ impl Default for Channel {
     }
 }
 impl Channel {
+    pub fn level(&self) -> Option<f32> {
+        self.level
+    }
     pub fn push(&mut self, seq: Option<u16>, data: Block) {
         let n = seq.unwrap_or(self.legacy);
         self.legacy = n.wrapping_add(1);
@@ -74,6 +81,22 @@ impl Channel {
     }
 
     fn next_block(&mut self) -> bool {
+        self.level = None;
+        if let Some(stream) = &self.stream {
+            let Ok(mut stream) = stream.try_lock() else {
+                return false;
+            };
+            let before = stream.stats().plc;
+            if !stream.render_voice(&mut self.last) {
+                return false;
+            }
+            self.conceal = stream.stats().plc != before;
+            if !self.conceal {
+                self.level =
+                    Some((self.last.iter().map(|x| x * x).sum::<f32>() / PACKET as f32).sqrt());
+            }
+            return true;
+        }
         if !self.playing {
             return false;
         }

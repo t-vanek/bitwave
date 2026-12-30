@@ -6,6 +6,17 @@ static std::atomic_uint64_t hdrHeld, hdrAllocated, hdrReleased, sdrOnly;
 static std::atomic_uint64_t waitCreated, waitReused, outstanding, losses;
 static std::atomic_bool lost;
 static bool detached = false; // protected by initLock
+// Only change while no DeviceUser exists. A re-created device can have
+// the same LUID after driver recovery but different encoder capabilities.
+static UINT64 binding = 0;
+static bool matchingQueue(ID3D12Device *d, ID3D12CommandQueue *q) {
+    ComPtr<ID3D12Device> parent;
+    ComPtr<IUnknown> owner, expected;
+    return d && q && SUCCEEDED(d->GetDeviceRemovedReason()) &&
+        q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+        SUCCEEDED(q->GetDevice(IID_PPV_ARGS(&parent))) && SUCCEEDED(parent.As(&owner)) &&
+        SUCCEEDED(d->QueryInterface(IID_PPV_ARGS(&expected))) && owner.Get() == expected.Get();
+}
 static void removed() noexcept {
     if (!lost.exchange(true))
         ++losses;
@@ -32,15 +43,10 @@ API int oz_rebind71(ID3D12Device *d, ID3D12CommandQueue *q) {
     std::lock_guard lock(initLock);
     if (media71::busy())
         return 0;
-    ComPtr<ID3D12Device> parent;
-    ComPtr<IUnknown> owner, expected;
-    if (!d || !q || FAILED(d->GetDeviceRemovedReason()) ||
-        q->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT ||
-        FAILED(q->GetDevice(IID_PPV_ARGS(&parent))) || FAILED(parent.As(&owner)) ||
-        FAILED(d->QueryInterface(IID_PPV_ARGS(&expected))) ||
-        owner.Get() != expected.Get())
+    if (!media71::matchingQueue(d, q))
         return -1;
     vram::reset();
+    ++media71::binding;
     boundDevice = d;
     boundQueue = q;
     media71::detached = false;

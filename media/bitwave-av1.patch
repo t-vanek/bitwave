@@ -1,0 +1,128 @@
+--- a/libavcodec/d3d12va_encode_av1.c
++++ b/libavcodec/d3d12va_encode_av1.c
+@@ -40,6 +40,9 @@
+ #include <d3d12.h>
+ #include <d3d12video.h>
+ 
++// BitWave 0.96.3: AV1 capability negotiation and segmentation metadata.
++#include "bw_av1_policy.h"
++
+ /* Added in Windows SDK 10.0.26100.0; define fallbacks for older SDKs. */
+ #ifndef D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_UNIFORM_GRID_PARTITION
+ #define D3D12_VIDEO_ENCODER_FRAME_SUBREGION_LAYOUT_MODE_UNIFORM_GRID_PARTITION \
+@@ -114,6 +117,8 @@
+     CodedBitstreamContext              *cbc;
+     CodedBitstreamFragment      current_obu;
+     D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAGS post_encode_values_flag;
++    D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION_SUPPORT bw_caps;
++    int bw_auto_segments;
+     AVFifo             *picture_header_list;
+ 
+     int                   tile_cols;
+@@ -291,14 +296,16 @@
+         fh->loop_filter_sharpness = post_encode_values->LoopFilter.LoopFilterSharpnessLevel;
+         fh->loop_filter_delta_enabled = post_encode_values->LoopFilter.LoopFilterDeltaEnabled;
+         if (fh->loop_filter_delta_enabled) {
+-            for (int i = 0; i < AV1_TOTAL_REFS_PER_FRAME; i++) {
+-                fh->loop_filter_ref_deltas[i] = post_encode_values->LoopFilter.RefDeltas[i];
+-                fh->update_ref_delta[i]       = post_encode_values->LoopFilter.RefDeltas[i];
+-            }
+-            for (int i = 0; i < 2; i++) {
+-                fh->loop_filter_mode_deltas[i] = post_encode_values->LoopFilter.ModeDeltas[i];
+-                fh->update_mode_delta[i]       = post_encode_values->LoopFilter.ModeDeltas[i];
+-            }
++            // AV1 update flags are booleans, not signed delta values.
++            fh->loop_filter_delta_update = 1;
++            for (int i = 0; i < AV1_TOTAL_REFS_PER_FRAME; i++) {
++                fh->loop_filter_ref_deltas[i] = post_encode_values->LoopFilter.RefDeltas[i];
++                fh->update_ref_delta[i] = 1;
++            }
++            for (int i = 0; i < 2; i++) {
++                fh->loop_filter_mode_deltas[i] = post_encode_values->LoopFilter.ModeDeltas[i];
++                fh->update_mode_delta[i] = 1;
++            }
+         }
+     }
+     if (priv->post_encode_values_flag & D3D12_VIDEO_ENCODER_AV1_POST_ENCODE_VALUES_FLAG_CDEF_DATA) {
+@@ -332,6 +339,13 @@
+         fh->primary_ref_frame = post_encode_values->PrimaryRefFrame;
+     }
+ 
++    if (priv->bw_auto_segments &&
++        bw_av1_segments(fh, &post_encode_values->SegmentationConfig, priv->cbc->priv_data) < 0) {
++        av_log(avctx, AV_LOG_ERROR, "Invalid D3D12 AV1 segmentation metadata.\n");
++        ID3D12Resource_Unmap(pic->resolved_metadata, 0, NULL);
++        return AVERROR_INVALIDDATA;
++    }
++
+     ID3D12Resource_Unmap(pic->resolved_metadata, 0, NULL);
+     return 0;
+ }
+@@ -771,6 +785,14 @@
+         .SubregionFrameEncodingData.pTilesPartition_AV1 = ctx->subregions_layout.pTilesPartition_AV1,
+     };
+ 
++    av_log(avctx, AV_LOG_VERBOSE,
++           "BWAV1 Main %ux%u format=%u required=%#x supported=%#x requested=%#x missing=%#x orderMinus1=%u filters=%#x tx=%#x/%#x\n",
++           ctx->resolution.Width, ctx->resolution.Height, hwctx->format,
++           priv->bw_caps.RequiredFeatureFlags, priv->bw_caps.SupportedFeatureFlags,
++           ctx->codec_conf.pAV1Config->FeatureFlags,
++           priv->bw_caps.RequiredFeatureFlags & ~ctx->codec_conf.pAV1Config->FeatureFlags,
++           ctx->codec_conf.pAV1Config->OrderHintBitsMinus1, priv->bw_caps.SupportedInterpolationFilters,
++           priv->bw_caps.SupportedTxModes[0], priv->bw_caps.SupportedTxModes[1]);
+     hr = ID3D12VideoDevice3_CheckFeatureSupport(ctx->video_device3, D3D12_FEATURE_VIDEO_ENCODER_SUPPORT1,
+                                                 &support, sizeof(support));
+ 
+@@ -1016,7 +1038,7 @@
+     D3D12VAEncodeAV1Context   *priv = avctx->priv_data;
+ 
+     D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION *config;
+-    D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION_SUPPORT av1_caps;
++    D3D12_VIDEO_ENCODER_AV1_CODEC_CONFIGURATION_SUPPORT av1_caps = { 0 };
+ 
+     D3D12_FEATURE_DATA_VIDEO_ENCODER_CODEC_CONFIGURATION_SUPPORT codec_caps = {
+         .NodeIndex                   = 0,
+@@ -1037,6 +1059,9 @@
+     if (!ctx->codec_conf.pAV1Config)
+         return AVERROR(ENOMEM);
+ 
++    priv->bw_caps = av1_caps;
++    // Some drivers report mandatory features separately from optional ones.
++    av1_caps.SupportedFeatureFlags |= av1_caps.RequiredFeatureFlags;
+     priv->post_encode_values_flag = av1_caps.PostEncodeValuesFlags;
+     config = ctx->codec_conf.pAV1Config;
+ 
+@@ -1112,6 +1137,20 @@
+         priv->unit_opts.enable_interintra_compound = 1;
+     }
+ 
++    config->FeatureFlags = bw_av1_features(av1_caps.SupportedFeatureFlags,
++                                          av1_caps.RequiredFeatureFlags, config->FeatureFlags);
++    if (av1_caps.RequiredFeatureFlags & ~config->FeatureFlags) {
++        av_log(avctx, AV_LOG_ERROR, "BWAV1 required=%#x supported=%#x requested=%#x missing=%#x\n",
++               av1_caps.RequiredFeatureFlags, priv->bw_caps.SupportedFeatureFlags, config->FeatureFlags,
++               av1_caps.RequiredFeatureFlags & ~config->FeatureFlags);
++        return AVERROR(ENOSYS);
++    }
++    if (config->FeatureFlags & D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_ORDER_HINT_TOOLS)
++        config->OrderHintBitsMinus1 = 7;
++    priv->bw_auto_segments = !!(config->FeatureFlags & D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_AUTO_SEGMENTATION);
++    // Per-plane restoration types stay NONE (zeroed picture controls and lr_type).
++    priv->unit_opts.enable_restoration = !!(config->FeatureFlags & D3D12_VIDEO_ENCODER_AV1_FEATURE_FLAG_LOOP_RESTORATION_FILTER);
++
+     return 0;
+ }
+ 
+@@ -1426,6 +1465,12 @@
+     if (fh->frame_type == AV1_FRAME_KEY || fh->error_resilient_mode)
+         fh->primary_ref_frame = AV1_PRIMARY_REF_NONE;
+ 
++    const int tx = bw_av1_tx_mode(priv->bw_caps.SupportedTxModes[fh->frame_type], fh->tx_mode);
++    if (tx < 0)
++        return AVERROR(ENOSYS);
++    fh->tx_mode = tx;
++    if (priv->bw_auto_segments)
++        d3d12va_pic->pic_ctl.pAV1PicData->Flags |= D3D12_VIDEO_ENCODER_AV1_PICTURE_CONTROL_FLAG_ENABLE_FRAME_SEGMENTATION_AUTO;
+     d3d12va_pic->pic_ctl.pAV1PicData->FrameType = fh->frame_type;
+     d3d12va_pic->pic_ctl.pAV1PicData->TxMode = fh->tx_mode;
+     d3d12va_pic->pic_ctl.pAV1PicData->RefreshFrameFlags = fh->refresh_frame_flags;

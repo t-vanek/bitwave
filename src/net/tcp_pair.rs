@@ -96,13 +96,49 @@ impl Drop for Member<'_> {
 fn number(data: &[u8]) -> Id {
     Id::from_be_bytes(data[..4].try_into().unwrap())
 }
+// Charge every packet against one shared virtual clock. A coarse
+// Windows wakeup can overshoot by a timer tick. Carry at most 16 ms
+// (64 kB) of credit so that a late wakeup does not permanently lower BPS.
+fn reserve_packet(next: &mut Instant, now: Instant, len: usize) -> Instant {
+    let at = (*next).max(now.checked_sub(Duration::from_millis(16)).unwrap_or(now));
+    *next = at + Duration::from_nanos(((len as u64 + 2) * 1_000_000_000).div_ceil(BPS));
+    at
+}
+
+// Coalesce only already queued records. Preserve length prefixes and
+// ordering and never wait for the next video packet before flushing audio.
+async fn send_ready(
+    w: &mut (impl AsyncWriteExt + Unpin),
+    first: &[u8],
+    queue: &mut mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    if queue.is_empty() {
+        return send(w, first).await;
+    }
+    let mut batch = Vec::with_capacity(16 * 1024);
+    let mut add = |bytes: &[u8]| -> Result<()> {
+        ensure!((16..=2048).contains(&bytes.len()));
+        batch.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        batch.extend_from_slice(bytes);
+        Ok(())
+    };
+    add(first)?;
+    for _ in 1..8 {
+        let Ok(next) = queue.try_recv() else {
+            break;
+        };
+        add(&next)?;
+    }
+    w.write_all(&batch).await?;
+    w.flush().await?;
+    Ok(())
+}
+
 impl Pool {
     pub(super) async fn throttle(&self, len: usize) {
         let at = {
             let mut next = self.next.lock().unwrap();
-            let at = Instant::now().max(*next);
-            *next = at + Duration::from_nanos((len as u64 + 2) * 1_000_000_000 / BPS);
-            at
+            reserve_packet(&mut next, Instant::now(), len)
         };
         if at.saturating_duration_since(Instant::now()) >= Duration::from_millis(3) {
             tokio::time::sleep_until(at).await;
@@ -169,7 +205,11 @@ impl Pool {
                 }
                 Some(data)=queue.recv()=>data
                 };
-                timeout(Duration::from_secs(6), send(&mut writer, &packet)).await??;
+                timeout(
+                    Duration::from_secs(6),
+                    send_ready(&mut writer, &packet, &mut queue),
+                )
+                .await??;
             }
         };
         tokio::select! {r=read=>r,r=write=>r}
@@ -296,7 +336,11 @@ pub(in crate::net) async fn connect_mesh(
                 },
                 Some(data)=rx.recv()=>data
             };
-            timeout(Duration::from_secs(6), send(&mut writer, &frame)).await??;
+            timeout(
+                Duration::from_secs(6),
+                send_ready(&mut writer, &frame, &mut rx),
+            )
+            .await??;
         }
     };
     tokio::select! {r=read=>r,r=write=>r}
@@ -305,6 +349,43 @@ pub(in crate::net) async fn connect_mesh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relay_clock_limits_idle_credit_and_compensates_a_late_wakeup() {
+        let base = Instant::now();
+        let mut next = base;
+        for _ in 0..40 {
+            reserve_packet(&mut next, base, 998);
+        }
+        assert_eq!(next - base, Duration::from_millis(10));
+        assert_eq!(
+            reserve_packet(&mut next, base + Duration::from_millis(18), 998),
+            base + Duration::from_millis(10)
+        );
+        let idle = base + Duration::from_secs(60);
+        let at = reserve_packet(&mut next, idle, 998);
+        assert_eq!(idle - at, Duration::from_millis(16));
+        for _ in 0..3999 {
+            reserve_packet(&mut next, idle, 998);
+        }
+        assert_eq!(next - at, Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn relay_batch_preserves_boundaries_and_limits_work() -> Result<()> {
+        let (tx, mut rx) = mpsc::channel(10);
+        for n in 1..=9u8 {
+            tx.try_send(vec![n; 17 + n as usize]).unwrap();
+        }
+        let mut data = Vec::new();
+        send_ready(&mut data, &[0; 17], &mut rx).await?;
+        let mut bytes = &data[..];
+        for n in 0..8u8 {
+            assert_eq!(recv(&mut bytes).await?, vec![n; 17 + n as usize]);
+        }
+        assert!(bytes.is_empty());
+        assert_eq!(rx.len(), 2);
+        Ok(())
+    }
     #[test]
     fn referrals_filter_invalid_targets_and_duplicates() -> Result<()> {
         let addr = "1.2.3.4:42541".parse()?;

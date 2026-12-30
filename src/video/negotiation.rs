@@ -1,7 +1,7 @@
 //! Probe the actual padded sizes, not a single "AV1 supported" bit.
 //! A mask bit identifies an FPS from RATES for one size and color.
 use super::{BOUNDS, Color, MIN_FRAME, MIN_HEIGHT, Quality, RATES, fit, valid_frame};
-use crate::{av1, room::Id};
+use crate::{av1, room::Id, video::VideoCodec};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     Condvar, Mutex,
@@ -11,6 +11,10 @@ use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Offer {
+    // Keep postcard's legacy AV1 layout. New peers transport codec preferences
+    // and confirmations in the authenticated optional control-message tail.
+    #[serde(skip)]
+    pub codec: VideoCodec,
     pub native: (u32, u32),
     pub height: u32,
     pub fps: u32,
@@ -18,17 +22,31 @@ pub struct Offer {
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Caps {
+    #[serde(skip)]
+    pub additional: Option<(VideoCodec, [u8; 8])>,
     pub rates: [u8; 8],
     pub hdr_display: bool,
     pub tone_map: bool,
 }
 impl Offer {
-    pub fn new(native: (u32, u32), q: Quality) -> Self {
+    pub fn new(native: (u32, u32), mut q: Quality) -> Self {
+        if q.encoder == super::EncoderChoice::Cpu && q.encoder.supports(q.codec) {
+            q.height = q.height.min(1080);
+            q.fps = q.fps.min(30);
+            q.color = Color::Sdr8;
+        }
         Self {
+            codec: q.codec,
             native,
             height: q.height.min(native.1) & !1,
             fps: q.fps,
-            color: q.color,
+            // H.264 uses SDR8. Keep the saved 10-bit preference in Quality,
+            // but never propose HDR or silently enable it on an AV1 fallback.
+            color: if q.codec.supports(q.color) {
+                q.color
+            } else {
+                Color::Sdr8
+            },
         }
     }
     // Only the sender knows whether WGC is capturing a monitor or a window.
@@ -59,7 +77,7 @@ impl Offer {
             && RATES.contains(&self.fps)
             && valid_frame(self.dimensions().0, self.height)
     }
-    fn choices(self) -> impl Iterator<Item = (usize, Self)> {
+    pub(crate) fn choices(self) -> impl Iterator<Item = (usize, Self)> {
         [self.height, 2160, 1440, MIN_HEIGHT]
             .into_iter()
             .enumerate()
@@ -90,10 +108,16 @@ impl Offer {
         let _keep = av1::Codec::decoder();
         caps.hdr_display = !encode && self.color == Color::Hdr10 && av1::hdr_active();
         caps.tone_map = !encode;
+        if self.codec != VideoCodec::Av1 {
+            caps.additional = Some((self.codec, [0; 8]));
+        }
         for (i, s) in self.choices() {
             let (w, h) = s.dimensions();
             if valid_frame(w, h) {
-                caps.rates[i] = av1::rates(w, h, s.color, encode);
+                caps.rates[i] = av1::effective_rates(w, h, s.color, encode);
+                if let Some((kind, extra)) = &mut caps.additional {
+                    extra[i] = av1::codec_rates(*kind, w, h, s.color, encode);
+                }
             }
         }
         caps
@@ -101,31 +125,88 @@ impl Offer {
     pub fn legacy(self) -> Caps {
         let mut caps = Caps::default();
         for (i, s) in self.choices() {
+            // Legacy viewers never advertised support for small windows.
             if s.height == MIN_HEIGHT && s.color == Color::Sdr8 {
                 caps.rates[i] = 0b111;
             }
         }
         caps
     }
+    pub fn common(self, encoder: Caps, viewers: &[Caps]) -> Caps {
+        let mut common = encoder;
+        common.additional = common
+            .additional
+            .filter(|(c, _)| *c == self.codec && *c != VideoCodec::Av1);
+        for (i, s) in self.choices() {
+            for c in viewers {
+                if let Some((kind, extra)) = &mut common.additional {
+                    extra[i] &= c
+                        .additional
+                        .filter(|(k, _)| k == kind)
+                        .map_or(0, |(_, r)| r[i]);
+                    if s.color == Color::Hdr10 && !c.hdr_display && !c.tone_map {
+                        extra[i] = 0;
+                    }
+                }
+                if s.color == Color::Hdr10 && !c.hdr_display && !c.tone_map {
+                    common.rates[i] = 0;
+                } else {
+                    common.rates[i] &= c.rates[i];
+                }
+            }
+        }
+        common
+    }
+    // A cached mask is indexed by the original offer's choices. Never
+    // assume support for an unprobed intermediate size such as 1800p.
+    pub fn project(self, probed: Offer, caps: Caps) -> Option<Self> {
+        // SDR is explicitly probed as a fallback in every HDR survey.
+        if probed.codec != self.codec
+            || probed.native != self.native
+            || (probed.color != self.color && self.color != Color::Sdr8)
+        {
+            return None;
+        }
+        let mut remapped = Caps::default();
+        remapped.additional = caps.additional.map(|(kind, _)| (kind, [0; 8]));
+        for (i, f) in self.choices() {
+            let j = probed
+                .choices()
+                .find(|(_, old)| old.height == f.height && old.color == f.color)?
+                .0;
+            remapped.rates[i] = caps.rates[j];
+            if let (Some((_, src)), Some((_, dst))) = (caps.additional, &mut remapped.additional) {
+                dst[i] = src[j];
+            }
+        }
+        self.select(remapped, &[])
+    }
     pub fn select(self, encoder: Caps, viewers: &[Caps]) -> Option<Self> {
         // Respect the user's resolution limit, then color, then frame rate.
+        let common = self.common(encoder, viewers);
+        if let Some((kind, rates)) = common.additional
+            && let Some(chosen) = self.best(kind, rates)
+        {
+            return Some(chosen);
+        }
+        self.best(VideoCodec::Av1, common.rates)
+    }
+    fn best(self, codec: VideoCodec, rates: [u8; 8]) -> Option<Self> {
         for (i, s) in self.choices() {
-            let mask = viewers.iter().fold(encoder.rates[i], |m, c| {
-                if s.color == Color::Hdr10 && !c.hdr_display && !c.tone_map {
-                    0
-                } else {
-                    m & c.rates[i]
-                }
-            });
+            if !codec.supports(s.color) {
+                continue;
+            }
+            let mask = rates[i];
             for (j, &fps) in RATES.iter().enumerate().rev() {
                 if fps <= self.fps && mask & (1 << j) != 0 {
-                    return Some(Self { fps, ..s });
+                    return Some(Self { fps, codec, ..s });
                 }
             }
         }
         None
     }
     pub fn apply(self, mut q: Quality) -> Quality {
+        q.codec = self.codec;
         q.height = self.height;
         q.color = self.color;
         q.fps = self.fps;
@@ -134,21 +215,61 @@ impl Offer {
 }
 #[derive(Default)]
 struct State {
+    failed_codec: Option<VideoCodec>,
     generation: u64,
     desired: Option<Offer>,
     // None = pending, Some(None) = no common mode.
     agreed: Option<Option<Offer>>,
+    forecast: Option<(Offer, Caps)>,
 }
 #[derive(Default)]
 pub struct Shared {
+    pub(crate) changed: tokio::sync::Notify,
+    pub(crate) encoding_economy: AtomicBool,
+    critical: Mutex<Option<(std::time::Instant, u32)>>,
+    economy: Mutex<Option<(std::time::Instant, u32)>>,
     state: Mutex<State>,
     ready: Condvar,
     force: AtomicBool,
     suspended: AtomicBool,
     repair: Mutex<Option<Id>>,
+    backpressure: Mutex<Option<std::time::Instant>>,
 }
 impl Shared {
+    pub fn warn_congestion(&self, kbps: u32) {
+        *self.critical.lock().unwrap() = Some((std::time::Instant::now(), kbps));
+    }
+    pub fn emergency(&self) -> Option<u32> {
+        self.critical
+            .lock()
+            .unwrap()
+            .filter(|(at, _)| at.elapsed() < Duration::from_millis(500))
+            .map(|(_, k)| k)
+    }
+    pub fn request_economy(&self, kbps: u32) {
+        *self.economy.lock().unwrap() = (kbps > 0).then(|| (std::time::Instant::now(), kbps));
+    }
+    pub fn economy(&self) -> u32 {
+        self.economy
+            .lock()
+            .unwrap()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(3))
+            .map_or(0, |(_, k)| k)
+    }
+    pub fn set_backpressure(&self, blocked: bool) {
+        *self.backpressure.lock().unwrap() = blocked.then(std::time::Instant::now);
+    }
+    pub fn paced(&self) -> bool {
+        self.backpressure
+            .lock()
+            .unwrap()
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(80))
+    }
     pub fn clear(&self) {
+        self.set_backpressure(false);
+        self.request_economy(0);
+        self.encoding_economy.store(false, Ordering::Relaxed);
+        *self.critical.lock().unwrap() = None;
         self.suspended.store(false, Ordering::Release);
         self.invalidate_adapter();
     }
@@ -167,6 +288,13 @@ impl Shared {
     pub fn applied(&self) -> Option<Option<Offer>> {
         self.state.lock().unwrap().agreed
     }
+    pub fn agreed_for(&self, generation: u64) -> Option<Offer> {
+        let s = self.state.lock().unwrap();
+        if s.generation != generation {
+            return None;
+        }
+        s.agreed.flatten()
+    }
     // A replacement adapter may support different formats even when the
     // window, offered resolution and complete list of viewers are identical.
     pub fn proposal(&self) -> Option<(u64, Offer)> {
@@ -174,20 +302,94 @@ impl Shared {
         Some((s.generation, s.desired?))
     }
     pub fn resolve(&self, generation: u64, offer: Offer, result: Option<Option<Offer>>) -> bool {
+        self.resolve_modes(generation, offer, result, None)
+    }
+    pub fn forecast(&self, candidate: Offer) -> Option<Offer> {
+        let s = self.state.lock().unwrap();
+        let (basis, caps) = s.forecast?;
+        let candidate = if s.failed_codec == Some(candidate.codec) {
+            Offer {
+                codec: VideoCodec::Av1,
+                ..candidate
+            }
+        } else {
+            candidate
+        };
+        // A lower rendition of an agreed AV1 fallback is also AV1.
+        // Reuse only the AV1 masks, never a preferred codec's rates.
+        if candidate.codec == VideoCodec::Av1
+            && s.agreed
+                .flatten()
+                .is_some_and(|o| o.codec == VideoCodec::Av1)
+        {
+            candidate.project(
+                Offer {
+                    codec: VideoCodec::Av1,
+                    ..basis
+                },
+                Caps {
+                    additional: None,
+                    ..caps
+                },
+            )
+        } else {
+            candidate.project(basis, caps)
+        }
+    }
+    // Called by the encoder worker. Re-propose immediately even if Windows
+    // has stopped supplying new frames for a static desktop.
+    pub fn fallback_to_av1(&self, failed: Quality) -> bool {
+        let mut s = self.state.lock().unwrap();
+        let (Some(mut desired), Some(active)) = (s.desired, s.agreed.flatten()) else {
+            return false;
+        };
+        if failed.codec == VideoCodec::Av1
+            || desired.codec != failed.codec
+            || (active.codec, active.height, active.color, active.fps)
+                != (failed.codec, failed.height, failed.color, failed.fps)
+        {
+            return false;
+        }
+        desired.codec = VideoCodec::Av1;
+        s.failed_codec = Some(failed.codec);
+        s.desired = Some(desired);
+        s.generation = s.generation.wrapping_add(1);
+        s.agreed = None;
+        s.forecast = None;
+        self.ready.notify_all();
+        self.changed.notify_one();
+        true
+    }
+    pub fn resolve_modes(
+        &self,
+        generation: u64,
+        offer: Offer,
+        result: Option<Option<Offer>>,
+        forecast: Option<(Offer, Caps)>,
+    ) -> bool {
         let mut s = self.state.lock().unwrap();
         if s.generation != generation || s.desired != Some(offer) {
             return false;
         }
         s.agreed = result;
+        s.forecast = forecast;
         self.ready.notify_all();
         true
     }
-    pub fn negotiate(&self, offer: Offer) -> Option<Option<Offer>> {
+    pub fn negotiate(&self, mut offer: Offer) -> Option<Option<Offer>> {
         let mut s = self.state.lock().unwrap();
+        if s.failed_codec == Some(offer.codec) {
+            offer.codec = VideoCodec::Av1;
+        } else {
+            s.failed_codec = None;
+        }
         if s.desired != Some(offer) {
             s.generation = s.generation.wrapping_add(1);
             s.desired = Some(offer);
+            // Wake the mesh immediately without counting another pacing tick.
+            self.changed.notify_one();
             s.agreed = None;
+            s.forecast = None;
         }
         let generation = s.generation;
         // Keep the first WGC frame of a static window while peers respond.
@@ -338,6 +540,185 @@ mod tests {
     }
 
     #[test]
+    fn codec_failure_reproposes_av1_and_rejects_stale_results() {
+        let shared = Shared::default();
+        let pref = Quality {
+            codec: VideoCodec::Hevc,
+            height: 2160,
+            color: Color::Hdr10,
+            ..Default::default()
+        };
+        let original = Offer::new((3840, 2160), pref);
+        let active = Offer {
+            height: 1080,
+            fps: 30,
+            color: Color::Sdr8,
+            ..original
+        };
+        {
+            let mut s = shared.state.lock().unwrap();
+            s.desired = Some(original);
+            s.agreed = Some(Some(active));
+        }
+        assert!(!shared.fallback_to_av1(pref));
+        assert!(shared.fallback_to_av1(active.apply(pref)));
+        assert!(!shared.resolve(0, original, Some(Some(active))));
+        let (generation, offer) = shared.proposal().unwrap();
+        assert_eq!(
+            offer,
+            Offer {
+                codec: VideoCodec::Av1,
+                ..original
+            }
+        );
+        assert_eq!(shared.applied(), None);
+        let av1 = Offer {
+            codec: VideoCodec::Av1,
+            ..active
+        };
+        let caps = Caps {
+            rates: [7; 8],
+            ..Default::default()
+        };
+        assert!(shared.resolve_modes(generation, offer, Some(Some(av1)), Some((offer, caps))));
+        assert_eq!(shared.agreed_for(0), None);
+        assert_eq!(shared.agreed_for(generation), Some(av1));
+        assert_eq!(shared.negotiate(original), Some(Some(av1)));
+        assert_eq!(shared.forecast(active), Some(av1));
+        assert!(!shared.fallback_to_av1(av1.apply(pref)));
+        shared.clear();
+        assert!(shared.state.lock().unwrap().failed_codec.is_none());
+    }
+
+    #[test]
+    fn codec_avc_small_window_requires_confirmation_and_keeps_sdr() {
+        let q = Quality {
+            codec: VideoCodec::H264,
+            color: Color::Hdr10,
+            ..Default::default()
+        };
+        let offer = Offer::new((1000, 700), q);
+        assert_eq!(offer.color, Color::Sdr8);
+        assert_eq!(q.color, Color::Hdr10);
+        let caps = Caps {
+            rates: [31; 8],
+            additional: Some((q.codec, [31; 8])),
+            ..Default::default()
+        };
+        assert!(offer.select(caps, &[offer.legacy()]).is_none());
+        let av1_only = Caps {
+            additional: None,
+            ..caps
+        };
+        let chosen = offer.select(caps, &[av1_only]).unwrap();
+        assert_eq!(
+            (chosen.codec, chosen.color, chosen.fps, chosen.height),
+            (VideoCodec::Av1, Color::Sdr8, q.fps, 700)
+        );
+    }
+
+    #[test]
+    fn codec_requires_matching_support_from_every_viewer() {
+        let offer = Offer::new(
+            (3840, 2160),
+            Quality {
+                codec: VideoCodec::Hevc,
+                height: 2160,
+                color: Color::Hdr10,
+                ..Default::default()
+            },
+        );
+        let original = Offer {
+            codec: VideoCodec::Av1,
+            ..offer
+        };
+        let all = Caps {
+            rates: [31; 8],
+            additional: Some((VideoCodec::Hevc, [31; 8])),
+            tone_map: true,
+            ..Default::default()
+        };
+        let legacy = Caps {
+            additional: None,
+            ..all
+        };
+        assert_eq!(
+            postcard::to_allocvec(&offer).unwrap(),
+            postcard::to_allocvec(&original).unwrap()
+        );
+        assert_eq!(
+            postcard::to_allocvec(&all).unwrap(),
+            postcard::to_allocvec(&legacy).unwrap()
+        );
+        assert_eq!(offer.select(all, &[all, all]), Some(offer));
+        assert_eq!(offer.select(all, &[all, legacy]), Some(original));
+        assert_eq!(offer.select(legacy, &[all]), Some(original));
+        for codec in [VideoCodec::Vp8, VideoCodec::Vp9] {
+            let vpx = Offer { codec, ..offer };
+            let caps = Caps {
+                additional: Some((codec, [7; 8])),
+                ..all
+            };
+            let chosen = vpx.select(caps, &[caps]).unwrap();
+            assert_eq!(
+                (chosen.codec, chosen.color, chosen.fps),
+                (codec, Color::Sdr8, 30)
+            );
+            assert_eq!(vpx.select(caps, &[caps, legacy]), Some(original));
+            assert_eq!(vpx.select(caps, &[all]), Some(original));
+        }
+        let avc = Offer {
+            codec: VideoCodec::H264,
+            ..offer
+        };
+        let support = Caps {
+            additional: Some((VideoCodec::H264, [31; 8])),
+            ..all
+        };
+        assert_eq!(
+            avc.select(support, &[support]),
+            Some(Offer {
+                color: Color::Sdr8,
+                ..avc
+            })
+        );
+        assert_eq!(offer.select(all, &[support]), Some(original));
+        assert!(offer.project(avc, support).is_none());
+        assert_eq!(
+            offer.select(all, &[offer.legacy()]).unwrap().codec,
+            VideoCodec::Av1
+        );
+    }
+
+    #[test]
+    fn software_sender_or_viewer_limits_only_the_common_stream() {
+        let offer = Offer::new(
+            (3840, 2160),
+            Quality {
+                height: 2160,
+                color: Color::Hdr10,
+                fps: 60,
+                ..Default::default()
+            },
+        );
+        let hw = Caps {
+            rates: [31; 8],
+            tone_map: true,
+            ..Default::default()
+        };
+        let mut cpu = Caps::default();
+        cpu.rates[7] = 7;
+        for selected in [offer.select(cpu, &[hw]), offer.select(hw, &[hw, cpu])] {
+            let mode = selected.unwrap();
+            assert_eq!(
+                (mode.dimensions(), mode.color, mode.fps),
+                ((1920, 1080), Color::Sdr8, 30)
+            );
+        }
+        assert_eq!(offer.select(hw, &[hw]), Some(offer));
+    }
+
+    #[test]
     fn intersect_exact_formats_and_rates() {
         let o = Offer::new(
             (3840, 2160),
@@ -357,6 +738,14 @@ mod tests {
         assert_eq!(o.select(all, &[all, v]).unwrap().fps, 30);
         v.tone_map = false;
         assert_eq!(o.select(all, &[v]).unwrap().color, Color::Sdr8);
+        let small = Offer {
+            color: Color::Sdr8,
+            height: 1080,
+            ..o
+        };
+        assert_eq!(small.project(o, o.common(all, &[v])), Some(small));
+        assert_eq!(small.project(o, Caps::default()), None);
+        assert_eq!(o.project(small, all), None);
         v.rates = [0; 8];
         v.rates[5] = 3;
         let mode = o.select(all, &[v]).unwrap();

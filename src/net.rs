@@ -18,7 +18,7 @@ use tokio::{
 
 const ALPN: &[u8] = b"bitwave/room/e2ee/6";
 pub const MAX_FRAME: usize = 2_500_000;
-pub const VOICE_BYTES: usize = 640;
+pub const VOICE_BYTES: usize = 960 * 2;
 
 // Native lock events can arrive while a modal window prevents the next UI
 // update. Every capture and playback worker observes the same atomic gate.
@@ -114,6 +114,7 @@ pub(crate) mod custom;
 mod distribution;
 pub(crate) mod durable;
 pub(crate) mod epoch;
+mod flow;
 mod gossip;
 pub mod history;
 pub mod identity;
@@ -159,12 +160,15 @@ pub enum Input {
     #[cfg(test)]
     BlockDirect(Id, bool),
     Voice(Vec<u8>),
-    Sound(Vec<u8>),
+    Sound(Vec<u8>, u64),
     UpdatePeers(std::sync::mpsc::Sender<Vec<iroh::endpoint::Connection>>),
 
     #[cfg(test)]
     Stats(stdq::Sender<(usize, u64)>),
+    #[cfg(test)]
+    VideoBudget(Id, u64, bool),
     Screen(Frame),
+    ScreenPair(Frame, Frame),
     Image(String, Frame),
     // Local confirmation after the signed post has been committed, not a wire message.
     DraftImage {
@@ -183,8 +187,9 @@ impl Input {
             Self::File(..)
                 | Self::DraftImage { .. }
                 | Self::Voice(_)
-                | Self::Sound(_)
+                | Self::Sound(..)
                 | Self::Screen(_)
+                | Self::ScreenPair(..)
                 | Self::Do(
                     Action::Call {
                         listening: true,
@@ -675,7 +680,56 @@ impl Feedback {
         (rest.is_empty() && report.loss <= 1000 && report.upload <= 1_000_000).then_some(report)
     }
 }
+// Separate optional extension. Older clients still get their QOS1 report.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+struct Delivery {
+    stream: u64,
+    sample: u64,
+    millis: u16,
+    frames: u16,
+    bytes: u64,
+}
+impl Delivery {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > 40 {
+            return None;
+        }
+        let (r, rest) = postcard::take_from_bytes::<Self>(bytes).ok()?;
+        (rest.is_empty()
+            && r.sample > 0
+            && (500..=3000).contains(&r.millis)
+            && r.frames <= 600
+            && r.bytes >= 6 * u64::from(r.frames)
+            && r.bytes <= MAX_FRAME as u64 * u64::from(r.frames))
+        .then_some(r)
+    }
+}
+// Optional companion to VRC1. A cursor only has meaning together with
+// a receipt from the same authenticated viewer and sampling interval.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+struct VideoCursor {
+    stream: u64,
+    sample: u64,
+    next: u64,
+}
+impl VideoCursor {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > 30 {
+            return None;
+        }
+        let (r, rest) = postcard::take_from_bytes::<Self>(bytes).ok()?;
+        (rest.is_empty() && r.next > 0 && r.sample > 0).then_some(r)
+    }
+}
 enum Extension {
+    PreferCodec(crate::video::VideoCodec),
+    CodecRates(crate::video::VideoCodec, [u8; 8]),
+    Opus,
+    TimedMedia,
+    Clock(crate::metrics::clock::Pulse),
+    Economy(u64),
+    VideoCursor(VideoCursor),
+    Delivery(Delivery),
     Receipts(Vec<receipts::Receipt>),
     Settings(Arc<custom::Record>),
     Social(social::Signal),
@@ -687,14 +741,50 @@ enum Extension {
 }
 const RELAY_PREFIX: &[u8; 4] = b"OZR1";
 const SCREEN_LIMIT: usize = 4 + MAX_FRAME + distribution::OVERHEAD;
+#[derive(Default)]
+struct VoicePriority {
+    until: std::sync::atomic::AtomicU64,
+    yields: std::sync::atomic::AtomicU64,
+}
+impl VoicePriority {
+    fn congested(&self, now: u64) {
+        self.until.store(
+            now.saturating_add(120_000),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    fn active(&self, now: u64) -> bool {
+        now < self.until.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 struct Link<T> {
+    voice_priority: Arc<VoicePriority>,
     audio: content::AudioSender,
     history: Arc<content::History>,
     ctrl: mpsc::Sender<(T, Option<Extension>)>,
     // Only local captures carry a lock epoch. Relayed packets belong to a
     // different presenter and must not be stranded by the viewer's lock.
-    video: mpsc::Sender<(Id, Frame, Option<u64>)>,
+    video: flow::Queue,
+    // Completed video-stream writes only, never file, chat or audio traffic.
+    writes: Arc<flow::Writes>,
+    video_written: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    budget: Arc<std::sync::Mutex<(u64, bool)>>,
     conn: Connection,
+}
+#[test]
+fn pressure_expires_and_screen_pairs_are_guarded() {
+    let priority = VoicePriority::default();
+    assert!(!priority.active(10));
+    priority.congested(10);
+    assert!(priority.active(120_009));
+    assert!(!priority.active(120_010));
+    assert!(Input::ScreenPair(Default::default(), Default::default()).starts_or_carries_media());
+    assert!(matches!(
+        Extension::decode(b"AV93"),
+        Some(Extension::TimedMedia)
+    ));
+    assert!(Extension::decode(b"AV93x").is_none());
 }
 impl<T> Link<T> {
     fn control(&self, msg: T) {
@@ -709,7 +799,18 @@ impl<T> Link<T> {
         match self.audio.packet(tag, pcm) {
             Ok(bytes) => {
                 if !media_blocked() {
-                    let _ = self.conn.send_datagram(bytes.into());
+                    let microphone = pcm.len() == crate::audio::opus::LEGACY
+                        || (pcm.len() <= crate::audio::opus::MAX
+                            && pcm.first() == Some(&crate::audio::opus::VOICE));
+                    let low = microphone
+                        && (self.conn.datagram_send_buffer_space() < bytes.len() + 2 * 1200
+                            || self.video.capacity() <= 1
+                            || self.writes.load().urgent.is_some());
+                    let failed = self.conn.send_datagram(bytes.into()).is_err();
+                    if microphone && (low || failed) {
+                        self.voice_priority
+                            .congested(crate::metrics::clock::micros());
+                    }
                 }
             }
             Err(_) => self.conn.close(35u32.into(), b"audio encryption"),
@@ -724,16 +825,32 @@ fn link<T: Serialize + Send + Sync + 'static>(
     media: watch::Receiver<MediaIntent>,
 ) -> Link<T> {
     let (ctrl, mut messages) = mpsc::channel::<(T, Option<Extension>)>(64);
-    let (video, mut frames) = mpsc::channel::<(Id, Frame, Option<u64>)>(6);
+    let (video, mut frames) = flow::Queue::channel();
     let c = conn.clone();
     tokio::spawn(async move {
         while let Some((msg, extra)) = messages.recv().await {
             let encoded = match extra {
+                Some(Extension::PreferCodec(kind)) => postcard::to_allocvec(&(msg, *b"VCP1", kind)),
+                Some(Extension::CodecRates(kind, rates)) => {
+                    postcard::to_allocvec(&(msg, *b"VCR1", kind, rates))
+                }
+                Some(Extension::Opus) => postcard::to_allocvec(&(msg, *b"OPU1")),
+                Some(Extension::TimedMedia) => postcard::to_allocvec(&(msg, *b"AV93")),
+                Some(Extension::Clock(pulse)) => postcard::to_allocvec(&(msg, *b"CLK1", pulse)),
                 Some(Extension::Settings(record)) => {
                     postcard::to_allocvec(&(msg, *b"RMS1", record.as_ref()))
                 }
                 Some(Extension::Receipts(items)) => postcard::to_allocvec(&(msg, *b"ACK1", items)),
                 Some(Extension::Social(signal)) => postcard::to_allocvec(&(msg, *b"SOC1", signal)),
+                Some(Extension::Economy(stream)) => {
+                    postcard::to_allocvec(&(msg, *b"VLT1", stream.to_be_bytes()))
+                }
+                Some(Extension::VideoCursor(cursor)) => {
+                    postcard::to_allocvec(&(msg, *b"VLS1", cursor))
+                }
+                Some(Extension::Delivery(report)) => {
+                    postcard::to_allocvec(&(msg, *b"VRC1", report))
+                }
                 Some(Extension::Quality(report)) => postcard::to_allocvec(&(msg, *b"QOS1", report)),
                 Some(Extension::Hybrid(peers)) => postcard::to_allocvec(&(msg, *b"PQ01", peers)),
                 Some(Extension::Avatar(record)) => {
@@ -757,15 +874,58 @@ fn link<T: Serialize + Send + Sync + 'static>(
         }
         c.close(0u32.into(), b"bye");
     });
+    let video_written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let written = video_written.clone();
+    let writes = Arc::new(flow::Writes::default());
+    let meter = writes.clone();
+    let voice_priority = Arc::new(VoicePriority::default());
+    let priority = voice_priority.clone();
+    #[cfg(test)]
+    let budget = Arc::new(std::sync::Mutex::new((0u64, false)));
+    #[cfg(test)]
+    let test_budget = budget.clone();
     let c = conn.clone();
     tokio::spawn(async move {
         let Ok(mut s) = c.open_uni().await else {
             return;
         };
+        // Control streams outrank video, which still outranks downloads.
+        let _ = s.set_priority(-2);
         while let Some((id, frame, epoch)) = frames.recv().await {
+            if priority.active(crate::metrics::clock::micros()) {
+                priority
+                    .yields
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            meter.begin();
+            #[cfg(test)]
+            {
+                // Historical replay caps the delay per frame. The strict
+                // scenario charges all bytes, including large keyframes.
+                let mut remaining = frame.len() as u64 * 8_000;
+                while remaining > 0 {
+                    let (kbps, strict) = *test_budget.lock().unwrap();
+                    if kbps == 0 {
+                        break;
+                    }
+                    let micros =
+                        remaining
+                            .div_ceil(kbps)
+                            .min(if strict { 50_000 } else { 250_000 });
+                    let start = tokio::time::Instant::now();
+                    tokio::time::sleep(Duration::from_micros(micros)).await;
+                    if !strict {
+                        break;
+                    }
+                    remaining = remaining
+                        .saturating_sub((start.elapsed().as_micros() as u64).saturating_mul(kbps));
+                }
+            }
             if let Some(epoch) = epoch {
                 let current = *media.borrow();
                 if media_blocked() || current.locked || current.lock_epoch != epoch {
+                    meter.finish(0);
                     continue;
                 }
             }
@@ -781,10 +941,17 @@ fn link<T: Serialize + Send + Sync + 'static>(
                 c.close(35u32.into(), b"screen stream");
                 break;
             }
+            meter.finish(frame.len());
+            written.fetch_add(frame.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
     });
     Link {
+        voice_priority,
         ctrl,
+        video_written,
+        writes,
+        #[cfg(test)]
+        budget,
         video,
         conn,
         audio: keys.audio,
@@ -799,9 +966,32 @@ impl Extension {
     fn decode(tail: &[u8]) -> ControlExtra {
         let (tag, bytes) = tail.split_at_checked(4)?;
         match tag {
+            b"VCP1" | b"VCR1" => {
+                let (&id, tail) = bytes.split_first()?;
+                let kind = match id {
+                    1 => crate::video::VideoCodec::H264,
+                    2 => crate::video::VideoCodec::Hevc,
+                    3 => crate::video::VideoCodec::Vp8,
+                    4 => crate::video::VideoCodec::Vp9,
+                    _ => return None,
+                };
+                match tag {
+                    b"VCP1" if tail.is_empty() => Some(Self::PreferCodec(kind)),
+                    b"VCR1" if tail.iter().all(|r| *r <= 31) => {
+                        Some(Self::CodecRates(kind, tail.try_into().ok()?))
+                    }
+                    _ => None,
+                }
+            }
+            b"OPU1" if bytes.is_empty() => Some(Self::Opus),
+            b"AV93" if bytes.is_empty() => Some(Self::TimedMedia),
+            b"CLK1" => crate::metrics::clock::Pulse::decode(bytes).map(Self::Clock),
             b"RMS1" => custom::Record::decode(bytes).map(|r| Self::Settings(Arc::new(r))),
             b"ACK1" => receipts::Receipt::decode(bytes).map(Self::Receipts),
             b"SOC1" => social::Signal::decode(tail).map(Self::Social),
+            b"VRC1" => Delivery::decode(bytes).map(Self::Delivery),
+            b"VLT1" => Some(Self::Economy(u64::from_be_bytes(bytes.try_into().ok()?))),
+            b"VLS1" => VideoCursor::decode(bytes).map(Self::VideoCursor),
             b"QOS1" => Feedback::decode(tail).map(Self::Quality),
             b"NCK1" => {
                 let (name, rest) = postcard::take_from_bytes::<&str>(bytes).ok()?;

@@ -10,15 +10,15 @@ const PIXELS: u64 = 12_000_000;
 pub fn format(bytes: &[u8]) -> Result<ImageFormat> {
     detect(bytes, false)
 }
-fn detect(bytes: &[u8], online: bool) -> Result<ImageFormat> {
+fn detect(bytes: &[u8], local_preview: bool) -> Result<ImageFormat> {
     ensure!(
         !bytes.is_empty() && bytes.len() <= LIMIT,
         "Limit obrázku je 3 MiB."
     );
     match image::guess_format(bytes) {
         Ok(f @ (ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif)) => Ok(f),
-        Ok(ImageFormat::WebP) if online => Ok(ImageFormat::WebP),
-        _ if online => bail!("Nepodporovaný obrázek KLIPY."),
+        Ok(ImageFormat::WebP) if local_preview => Ok(ImageFormat::WebP),
+        _ if local_preview => bail!("Nepodporovaný formát obrázku."),
         _ => bail!("Podporujeme PNG, JPEG a GIF."),
     }
 }
@@ -56,7 +56,7 @@ fn scaled(frame: image::RgbaImage, s: [usize; 2]) -> Vec<u8> {
 enum View {
     Chat,
     Avatar,
-    Klipy,
+    Art,
     Thumbnail,
 }
 
@@ -73,7 +73,7 @@ fn raster_limits() -> Limits {
 pub(crate) fn clipboard_image(bytes: &[u8], dib: bool) -> Result<Vec<u8>> {
     use image::{
         DynamicImage,
-        codecs::{bmp::BmpDecoder, jpeg::JpegEncoder, png::PngDecoder},
+        codecs::{bmp::BmpDecoder, png::PngDecoder},
     };
     let limits = raster_limits();
     let source = Cursor::new(bytes);
@@ -89,6 +89,125 @@ pub(crate) fn clipboard_image(bytes: &[u8], dib: bool) -> Result<Vec<u8>> {
         dimensions(w, h)?;
         DynamicImage::from_decoder(decoder)?
     };
+    encode_inline(decoded)
+}
+
+pub(crate) const IMPORT_LIMIT: usize = 64 * 1024 * 1024;
+
+// Convert local rasters to wire formats already accepted by older peers.
+// No EXIF, path, arbitrary chunks or clipboard allocation padding are copied.
+pub(crate) fn import(bytes: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=IMPORT_LIMIT).contains(&bytes.len()),
+        "Vstupní obrázek je příliš velký."
+    );
+    let fmt = image::guess_format(bytes)?;
+    match fmt {
+        ImageFormat::Gif => return fit_animation(GifDecoder::new(Cursor::new(bytes))?),
+        ImageFormat::WebP => {
+            let decoder = WebPDecoder::new(Cursor::new(bytes))?;
+            if decoder.has_animation() {
+                return fit_animation(decoder);
+            }
+        }
+        ImageFormat::Png | ImageFormat::Bmp | ImageFormat::Jpeg => {}
+        _ => bail!("Nepodporovaný obrázek."),
+    }
+    encode_inline(bounded_raster(bytes, fmt)?)
+}
+pub(crate) fn benchmark_raster(path: &std::path::Path) -> Result<image::RgbaImage> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path)?;
+    ensure!(file.metadata()?.is_file(), "Vyber soubor PNG nebo JPEG.");
+    file.take(IMPORT_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= IMPORT_LIMIT, "Limit je 64 MiB.");
+    let fmt = image::guess_format(&bytes)?;
+    ensure!(
+        matches!(fmt, ImageFormat::Png | ImageFormat::Jpeg),
+        "Vyber soubor PNG nebo JPEG."
+    );
+    Ok(bounded_raster(&bytes, fmt)?.into_rgba8())
+}
+fn bounded_raster(bytes: &[u8], fmt: ImageFormat) -> Result<image::DynamicImage> {
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), fmt);
+    reader.limits(raster_limits());
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    dimensions(w, h)?;
+    let orientation = decoder.orientation()?;
+    let mut img = image::DynamicImage::from_decoder(decoder)?;
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
+// Bound work on large animations. Thin the frames in pairs, preserving their
+// aggregate time. Never silently turn a multi-frame GIF into a static image.
+fn fit_animation<'a>(mut decoder: impl ImageDecoder + AnimationDecoder<'a>) -> Result<Vec<u8>> {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let (w, h) = decoder.dimensions();
+    let pixels = dimensions(w, h)?;
+    decoder.set_limits(raster_limits())?;
+    let [tw, th] = size(w, h, 420);
+    let mut frames = Vec::<(image::RgbaImage, u32)>::new();
+    let mut step = 1usize;
+    for (index, frame) in decoder.into_frames().enumerate() {
+        ensure!(
+            index < 540 && pixels * (index as u64 + 1) <= 120_000_000,
+            "Animace je příliš velká. Odešli ji jako soubor."
+        );
+        let frame = frame?;
+        let (n, d) = frame.delay().numer_denom_ms();
+        let ms = (n / d.max(1)).clamp(35, 10000);
+        if index % step == 0 {
+            let rgba = frame.into_buffer();
+            let thumb = if rgba.dimensions() == (tw as u32, th as u32) {
+                rgba
+            } else {
+                image::imageops::thumbnail(&rgba, tw as u32, th as u32)
+            };
+            frames.push((thumb, ms));
+        } else if let Some((_, delay)) = frames.last_mut() {
+            *delay += ms;
+        }
+        if frames.len() > 180 || frames.len() * tw * th > 6_000_000 {
+            for i in (0..frames.len() - 1).step_by(2) {
+                frames[i].1 += frames[i + 1].1;
+            }
+            frames = frames.into_iter().step_by(2).collect();
+            step *= 2;
+        }
+    }
+    ensure!(!frames.is_empty(), "Prázdná animace.");
+    for side in [420, 320, 240, 160, 120] {
+        let mut out = Vec::new();
+        {
+            let mut enc = GifEncoder::new_with_speed(&mut out, 20);
+            enc.set_repeat(Repeat::Infinite)?;
+            for (rgba, ms) in &frames {
+                let [x, y] = size(tw as u32, th as u32, side);
+                let frame = if [x, y] == [tw, th] {
+                    rgba.clone()
+                } else {
+                    image::imageops::thumbnail(rgba, x as u32, y as u32)
+                };
+                enc.encode_frame(image::Frame::from_parts(
+                    frame,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(*ms, 1),
+                ))?;
+            }
+        }
+        if out.len() <= LIMIT {
+            return Ok(out);
+        }
+    }
+    bail!("GIF se nevejde do 3 MiB. Odešli ho jako soubor.")
+}
+
+fn encode_inline(decoded: image::DynamicImage) -> Result<Vec<u8>> {
+    use image::{DynamicImage, codecs::jpeg::JpegEncoder};
     let rgba = decoded.into_rgba8();
     let transparent = rgba.pixels().any(|p| p[3] != 255);
     let image = if transparent {
@@ -131,24 +250,47 @@ pub(crate) fn clipboard_image(bytes: &[u8], dib: bool) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Read only metadata. Reserve the same aspect ratio as the downscaled
+/// chat decoder, including phone photos with a rotated EXIF orientation.
+pub(crate) fn preview_size(bytes: &[u8]) -> Result<[usize; 2]> {
+    use image::metadata::Orientation::*;
+    let format = format(bytes)?;
+    if format == ImageFormat::Gif {
+        ensure!(bytes.len() >= 10, "Chybí rozměry GIFu.");
+        let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        dimensions(w, h)?;
+        return Ok(size(w, h, 420));
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    reader.limits(raster_limits());
+    let mut decoder = reader.into_decoder()?;
+    let (w, h) = decoder.dimensions();
+    dimensions(w, h)?;
+    Ok(match decoder.orientation()? {
+        Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH => size(h, w, 1280),
+        _ => size(w, h, 1280),
+    })
+}
+
 pub fn decode(bytes: &[u8]) -> Result<Picture> {
     read_picture(bytes, View::Chat)
 }
 
-// WebP is only accepted for transient KLIPY previews. It is never a chat attachment.
-pub(crate) fn klipy(bytes: &[u8], thumbnail: bool) -> Result<Picture> {
+// Art and local imports can decode WebP. The signed wire format stays PNG/JPEG/GIF.
+pub(crate) fn art_preview(bytes: &[u8], thumbnail: bool) -> Result<Picture> {
     read_picture(
         bytes,
         if thumbnail {
             View::Thumbnail
         } else {
-            View::Klipy
+            View::Art
         },
     )
 }
 
 fn read_picture(bytes: &[u8], view: View) -> Result<Picture> {
-    let format = detect(bytes, matches!(view, View::Klipy | View::Thumbnail))?;
+    let format = detect(bytes, matches!(view, View::Art | View::Thumbnail))?;
     let limits = raster_limits();
     if format == ImageFormat::Gif {
         return animation(GifDecoder::new(Cursor::new(bytes))?, limits, view);
@@ -175,7 +317,7 @@ fn read_picture(bytes: &[u8], view: View) -> Result<Picture> {
     };
     let side = match view {
         View::Chat | View::Avatar => 1280,
-        View::Klipy => 420,
+        View::Art => 420,
         View::Thumbnail => 180,
     };
     let size = size(image.width(), image.height(), side);
@@ -204,8 +346,8 @@ fn animation<'a>(
             || pixels * count as u64 > 36_000_000
             || size[0] * size[1] * count > 6_000_000
         {
-            // Only a remote preview may fall back to the already decoded poster.
-            ensure!(view == View::Klipy, "GIF je příliš dlouhý nebo velký.");
+            // Only a local art preview may fall back to the already decoded poster.
+            ensure!(view == View::Art, "GIF je příliš dlouhý nebo velký.");
             frames.truncate(1);
             break;
         }
@@ -223,6 +365,30 @@ fn animation<'a>(
     ensure!(!frames.is_empty(), "Prázdná animace.");
     Ok(Picture { size, frames })
 }
+#[cfg(test)]
+pub fn square_gif() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    {
+        let mut writer = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for x in [80, 170] {
+            let frame = image::RgbaImage::from_fn(96, 96, |u, v| {
+                image::Rgba([x, (u * 2) as u8, (v * 2) as u8, 255])
+            });
+            writer.encode_frame(image::Frame::new(frame)).unwrap();
+        }
+    }
+    bytes
+}
+
+#[test]
+fn chat_header_matches_decoded_preview() {
+    for data in [fixture(false), fixture(true), square_gif()] {
+        assert_eq!(preview_size(&data).unwrap(), decode(&data).unwrap().size);
+    }
+    assert!(preview_size(b"GIF89a").is_err());
+    assert!(preview_size(b"GIF89a\x01\x00\x00\x00").is_err());
+}
+
 #[cfg(test)]
 pub fn fixture(gif: bool) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -261,11 +427,11 @@ fn raster_limits_and_animation() {
 }
 
 #[test]
-fn klipy_thumbnails_and_frame_budget_do_not_change_attachment_limits() {
+fn art_preview_thumbnails_and_frame_budget_do_not_change_attachment_limits() {
     let gif = fixture(true);
-    let preview = klipy(&gif, false).unwrap();
+    let preview = art_preview(&gif, false).unwrap();
     assert_eq!(preview.frames.len(), 2);
-    let thumbnail = klipy(&gif, true).unwrap();
+    let thumbnail = art_preview(&gif, true).unwrap();
     assert_eq!(thumbnail.frames.len(), 1);
     assert_eq!(thumbnail.frames[0].pixels, preview.frames[0].pixels);
 
@@ -278,21 +444,21 @@ fn klipy_thumbnails_and_frame_budget_do_not_change_attachment_limits() {
         }
     }
     assert!(decode(&long).is_err());
-    let poster = klipy(&long, false).unwrap();
+    let poster = art_preview(&long, false).unwrap();
     assert_eq!(poster.frames.len(), 1);
     assert_eq!(poster.frames[0].pixels, [0, 0, 0, 255]);
-    assert!(klipy(b"<svg></svg>", true).is_err());
-    assert!(klipy(&vec![0; LIMIT + 1], false).is_err());
+    assert!(art_preview(b"<svg></svg>", true).is_err());
+    assert!(art_preview(&vec![0; LIMIT + 1], false).is_err());
 }
 
 #[test]
-fn klipy_still_preview_size_and_webp_isolation() {
+fn art_preview_still_preview_size_and_webp_isolation() {
     let image = image::RgbImage::new(480, 240);
     for kind in [ImageFormat::Png, ImageFormat::Jpeg, ImageFormat::WebP] {
         let mut bytes = vec![];
         image.write_to(&mut Cursor::new(&mut bytes), kind).unwrap();
-        assert_eq!(klipy(&bytes, false).unwrap().size, [420, 210]);
-        assert_eq!(klipy(&bytes, true).unwrap().size, [180, 90]);
+        assert_eq!(art_preview(&bytes, false).unwrap().size, [420, 210]);
+        assert_eq!(art_preview(&bytes, true).unwrap().size, [180, 90]);
         if kind == ImageFormat::WebP {
             assert!(format(&bytes).is_err());
             assert!(decode(&bytes).is_err());
@@ -304,7 +470,7 @@ fn klipy_still_preview_size_and_webp_isolation() {
 }
 
 #[test]
-fn klipy_animated_webp_preserves_timing_and_transparency() {
+fn art_preview_animated_webp_preserves_timing_and_transparency() {
     // Two 1x1 lossless frames in an extended WebP container.
     let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
     webp.extend_from_slice(b"VP8X");
@@ -328,12 +494,12 @@ fn klipy_animated_webp_preserves_timing_and_transparency() {
     }
     let len = (webp.len() - 8) as u32;
     webp[4..8].copy_from_slice(&len.to_le_bytes());
-    let pic = klipy(&webp, false).unwrap();
+    let pic = art_preview(&webp, false).unwrap();
     assert_eq!(pic.frames.len(), 2);
     assert_eq!(pic.frames[0].pixels, [45, 80, 120, 100]);
     assert_eq!(pic.frames[1].pixels, [45, 80, 120, 200]);
     assert_eq!(pic.frames[1].delay, 90);
-    assert_eq!(klipy(&webp, true).unwrap().frames.len(), 1);
+    assert_eq!(art_preview(&webp, true).unwrap().frames.len(), 1);
     assert!(decode(&webp).is_err());
 }
 
